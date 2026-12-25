@@ -1,0 +1,121 @@
+# Builds and tests on Linux and macOS. It has no secrets and may only read: what it builds gets into the repository by
+# hand or not at all, see vendor/quic/README.md.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.23
+  # The commit of Blood's tag v0.0.23, and its installer there.
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  INSTALLER_SHA256: efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+  # The one pkg/iroh/speed/measured.json was measured with.
+  RUST: 1.99.1
+  # ubuntu:22.04. What is compiled against a newer glibc than 2.37 can ask for functions older systems do not have.
+  BUILD_IMAGE: ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x86_64
+            runner: ubuntu-24.04
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+          - system: macos-arm64
+            runner: macos-26
+            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          SYSTEM: ${{ matrix.system }}
+          SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh" -o install.sh
+          echo "$INSTALLER_SHA256  install.sh" | shasum -a 256 -c
+          archive=blood-$BLOOD-$SYSTEM.tar.gz
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD/$archive" -o "$archive"
+          # The installer compares, with the hash from this file and not with one that lies beside the archive.
+          echo "$SHA256  $archive" > sums
+          sh install.sh --version "$BLOOD" --archive "$archive" --checksums sums
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build the C libraries twice and compare
+        if: runner.os == 'Linux'
+        run: |
+          for n in 1 2; do
+            mkdir "$RUNNER_TEMP/$n"
+            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
+            docker run --rm -v "$RUNNER_TEMP/$n:/src" "$BUILD_IMAGE" sh -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -qqy gcc make perl curl ca-certificates xz-utils > /dev/null
+              /src/native.sh
+              dpkg-query -W gcc gcc-11 binutils libc6-dev make perl curl xz-utils > /src/built-with.txt'
+          done
+          cd "$RUNNER_TEMP"
+          (cd 1/native/linux/lib && sha256sum *.a) | tee 1/SHA256SUMS
+          (cd 2/native/linux/lib && sha256sum *.a) | tee 2/SHA256SUMS
+          diff -r 1 2
+          cat 1/built-with.txt
+          echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee 1/commit.txt
+          cp -R 1/native/linux "$GITHUB_WORKSPACE/vendor/quic/native/linux"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Not from a pull request: that may have changed native.sh.
+        if: matrix.system == 'linux-x86_64' && github.event_name != 'pull_request'
+        with:
+          name: native-linux-x86_64
+          path: |
+            ${{ runner.temp }}/1/native
+            ${{ runner.temp }}/1/SHA256SUMS
+            ${{ runner.temp }}/1/built-with.txt
+            ${{ runner.temp }}/1/commit.txt
+          if-no-files-found: error
+
+      - name: Build the peer that runs iroh
+        working-directory: pkg/iroh/interop
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          cargo "+$RUST" build --release --locked
+
+      - run: blood check
+      - run: blood test
+        if: ${{ !cancelled() }}
+        env:
+          IROH_INTEROP: ${{ github.workspace }}/pkg/iroh/interop/target/release/iroh-interop
+      - run: blood lint
+        if: ${{ !cancelled() }}
+
+      - name: Build the C libraries again and compare with those in the repository
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          named() { grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c); }
+          named
+          clang --version
+          rm vendor/quic/native/macos/built
+          vendor/quic/native.sh
+          shasum -a 256 vendor/quic/native/macos/lib/*.a
+          named
+          git diff --stat --exit-code -- vendor/quic/native
