@@ -155,3 +155,41 @@ priv fn both_ways() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts 
 test "iroh's relay tells us our address, and our server tells iroh" {
     provide { std.sys.Host, quic.Native } { assert both_ways()? }
 }
+
+/// Whether iroh's endpoint, not a relay's host, says rightly where our packets come from, or there is no iroh to try it with.
+priv fn told_by_peer() -> bool needs { std.sys.Host, quic.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.KeyError, quic.Error } {
+    let .Some(path) = peer_path() else { return true }
+    let host = spawn(path, ["serve", "--observe"])?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut host, mut heard, "id")?)?
+    let to = std.sys.SocketAddr.parse(said(mut host, mut heard, "addr")?)?
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let near = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let how = transport(iroh.Config { alpns: [] })
+    how.address_discovery = true
+    let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], ["interop/1"]), id.to_bytes())?
+    defer tls.close()
+    let c = quic.Connection.client_with_tls(tls, "", how, near, to, std.sys.Clock.now())?
+    defer c.destroy()
+    for _ in 0..1_000 {
+        if c.seen_at() is .Some(_) { break }
+        let packet = std.bytes.Bytes.new()
+        while c.write_packet(mut packet, std.sys.Clock.now())? > 0 {
+            let _ = std.sys.Net.send_to(fd, to, packet.view_of())?
+            packet.clear()
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+        while (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) {
+            c.read_packet(packet.view_of(), near, to, std.sys.Clock.now())?
+            packet.clear()
+        }
+    }
+    c.seen_at() is .Some(at) && unmapped(at) == near
+}
+
+test "iroh's endpoint tells us our address, too, if both want that" {
+    provide { std.sys.Host, quic.Native } { assert told_by_peer()? }
+}

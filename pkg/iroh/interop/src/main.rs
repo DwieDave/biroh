@@ -4,7 +4,7 @@
 //!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--udp] [--classic]   accept and echo until stdin closes
 //!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
-//!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic]   send one line, print the echo
+//!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic] [--early]   send one line, print the echo
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take [--shaped] [--pauses]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
@@ -14,9 +14,14 @@
 //!
 //! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
 //!
+//! --early connects a second time with the first connection's ticket and sends another line before the handshake is over. It
+//! prints "early taken", "early refused", or "early none" when there was no ticket that allows it, and then the echo.
+//!
+//! With --observe, `serve` and `connect` tell the other end which address its packets come from, by QUIC address discovery.
+//!
 //! Key exchange is X25519MLKEM768 only, which our endpoints prefer; with --classic it is X25519 only, as in an iroh without it.
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::presets;
+use iroh::endpoint::{Connection, QuicTransportConfig, ZeroRttStatus, presets};
 use iroh::dns::DnsResolver;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use iroh_relay::server::{CertConfig, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig};
@@ -147,6 +152,9 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
     if let Some(ca) = ca {
         builder = builder.ca_tls_config(CaTlsConfig::custom_roots([ca]));
     }
+    if std::env::args().any(|a| a == "--observe") {
+        builder = builder.transport_config(QuicTransportConfig::builder().send_observed_address_reports(true).build());
+    }
     Ok(match relay {
         // Relay only unless told: no IP transport, so nothing can quietly go direct.
         Some(url) => {
@@ -230,7 +238,7 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
     Ok(())
 }
 
-async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool) -> Res<()> {
+async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, early: bool) -> Res<()> {
     let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), false).await?;
     println!("id {}", ep.id());
     let mut to = EndpointAddr::new(id);
@@ -240,14 +248,48 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     if let Some(url) = relay.filter(|_| value("--pkarr").is_none() && value("--dns").is_none()) {
         to = to.with_relay_url(url);
     }
-    let conn = ep.connect(to, ALPN).await?;
+    let conn = ep.connect(to.clone(), ALPN).await?;
     println!("connected {}", conn.remote_id());
+    echo(&conn, b"hello from rust").await?;
+    conn.close(0u32.into(), b"done");
+    if early {
+        let line = b"early from rust";
+        let conn = match ep.connect_with_opts(to, ALPN, Default::default()).await?.into_0rtt() {
+            Ok(conn) => {
+                let (mut tx, mut rx) = conn.open_bi().await?;
+                tx.write_all(line).await?;
+                tx.finish()?;
+                match conn.handshake_completed().await? {
+                    ZeroRttStatus::Accepted(conn) => {
+                        println!("early taken");
+                        println!("echo {}", String::from_utf8_lossy(&rx.read_to_end(1 << 20).await?));
+                        conn
+                    }
+                    ZeroRttStatus::Rejected(conn) => {
+                        println!("early refused");
+                        echo(&conn, line).await?;
+                        conn
+                    }
+                }
+            }
+            Err(connecting) => {
+                let conn = connecting.await?;
+                println!("early none");
+                echo(&conn, line).await?;
+                conn
+            }
+        };
+        conn.close(0u32.into(), b"done");
+    }
+    ep.close().await;
+    Ok(())
+}
+
+async fn echo(conn: &Connection, line: &[u8]) -> Res<()> {
     let (mut tx, mut rx) = conn.open_bi().await?;
-    tx.write_all(b"hello from rust").await?;
+    tx.write_all(line).await?;
     tx.finish()?;
     println!("echo {}", String::from_utf8_lossy(&rx.read_to_end(1 << 20).await?));
-    conn.close(0u32.into(), b"done");
-    ep.close().await;
     Ok(())
 }
 
@@ -489,7 +531,7 @@ async fn main() -> Res<()> {
             let id = args.get(1).ok_or("connect needs an id")?.parse()?;
             let addr = value("--addr").map(|a| a.parse()).transpose()?;
             let relay = value("--relay").map(|r| r.parse()).transpose()?;
-            connect(id, addr, relay, ca, flag("--classic")).await?
+            connect(id, addr, relay, ca, flag("--classic"), flag("--early")).await?
         }
         Some("seen") => {
             let relay = value("--relay").ok_or("--relay is missing")?.parse()?;
