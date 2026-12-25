@@ -7,11 +7,16 @@ publish = false
 
 [workspace]
 
+# iroh's lookup server for the tests. The comparison goes without it: it would count as iroh's memory.
+[features]
+default = ["lookup"]
+lookup = ["dep:iroh-dns-server"]
+
 [dependencies]
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs", "unstable-net-report"] }
-iroh-dns-server = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-dns-server = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }

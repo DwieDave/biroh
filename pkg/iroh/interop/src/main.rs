@@ -275,6 +275,7 @@ async fn seen(relay: RelayUrl, ca: CertificateDer<'static>, port: u16) -> Res<()
 }
 
 /// Nothing but 127.0.0.1: no DHT, no metrics.
+#[cfg(feature = "lookup")]
 async fn lookup() -> Res<()> {
     use iroh_dns_server::{Server, config};
     let here = Some(Ipv4Addr::LOCALHOST.into());
@@ -494,6 +495,7 @@ async fn main() -> Res<()> {
             let relay = value("--relay").ok_or("--relay is missing")?.parse()?;
             seen(relay, ca.ok_or("--ca is missing")?, value("--port").ok_or("--port is missing")?.parse()?).await?
         }
+        #[cfg(feature = "lookup")]
         Some("lookup") => lookup().await?,
         Some("take") => take(flag("--shaped"), flag("--pauses")).await?,
         Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--long") { 12 } else { 5 }).await?,
