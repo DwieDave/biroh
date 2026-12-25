@@ -23,28 +23,33 @@ priv struct Run { now: u64 = 1_000_000_000, sent: u64 = 0, read: u64 = 0, reads:
 priv fn near() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4000) }
 priv fn far() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4001) }
 
+/// Puts on the wire what may leave now, in bursts as an endpoint does: how large those are decides who waits.
+priv fn leave(mut c: quic.Connection, mut burst: quic.Burst, mut to: LongWire, now: u64) needs { quic.Native } fails { quic.Error } {
+    loop {
+        let full = c.write_burst(mut burst, now)?
+        for i in 0..burst.len() {
+            let packet = std.bytes.Bytes.new()
+            packet.push_bytes(burst.packet(i))
+            to.put(move packet, now)
+        }
+        if !full { return }
+    }
+}
+
 /// Until `c` has got `bytes` more across to `s`, or `ms` have passed.
 priv fn Run.go(mut r: Run, mut up: LongWire, mut down: LongWire, mut c: quic.Connection, mut s: quic.Connection, id: Option<quic.StreamId>, bytes: u64, ms: u64)
     needs { quic.Native } fails { quic.Error }
 {
     let (until, goal) = (r.now + ms * 1_000_000, r.read + bytes)
-    let (block, got) = (std.bytes.Bytes.zeroed(1_048_576), std.bytes.Bytes.new())
+    let (block, got, burst) = (std.bytes.Bytes.zeroed(1_048_576), std.bytes.Bytes.new(), quic.Burst.new())
     while r.now < until && r.read < goal {
         if id is .Some(stream) {
             r.sent += c.stream_write(stream, block, false)?
             got.clear()
             if r.reads && (try s.stream_read(stream, mut got, 1_048_576)) is .Ok(x) { r.read += x.bytes_read }
         }
-        loop {
-            let packet = std.bytes.Bytes.new()
-            if c.write_packet(mut packet, r.now)? == 0 { break }
-            up.put(move packet, r.now)
-        }
-        loop {
-            let packet = std.bytes.Bytes.new()
-            if s.write_packet(mut packet, r.now)? == 0 { break }
-            down.put(move packet, r.now)
-        }
+        leave(mut c, mut burst, mut up, r.now)?
+        leave(mut s, mut burst, mut down, r.now)?
         let next = std.num.min(until, std.num.min(up.due(), down.due()))
         for t in [c.next_expiry_ns(), s.next_expiry_ns()] { if t is .Some(at) { next = std.num.min(next, at) } }
         r.now = std.num.max(r.now + 1_000, next)
@@ -146,9 +151,8 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
 
 test "a key does not wait a whole round trip for a stream that has just begun" {
     provide { quic.Native } {
-        // 50 ms are the way itself. Without ngtcp2.patch the stream fills its window at once, and the next key waits for the
-        // answer to that.
-        let most = slowest_key()?
-        assert most < 80
+        // 50 ms are the way itself. Without ngtcp2.patch, or with bursts of ten from the start, the stream fills its window at
+        // once, and the next key waits for the answer to that.
+        assert slowest_key()? < 65
     }
 }

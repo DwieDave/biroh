@@ -114,7 +114,6 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **The system's roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** passes all tests in this repository's CI, on x86-64 and arm64, and has not been measured or used beyond that. For arm64 the C libraries are not here: see [`vendor/quic`](vendor/quic/README.md#the-c-libraries). Windows is not supported.
-- **The first key beside a new stream** waits on a long line. Over 100 ms there and back the slowest of 113 keys took 138 ms, with iroh 113, in every one of six rounds.
 - **Streams on a line** are 1 to 3 % slower than iroh's, over 100 ms as well as over 20 Mbit/s.
 - **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream, where the queue is short the slowest of them longer than iroh's.
 

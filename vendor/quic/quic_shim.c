@@ -2976,11 +2976,17 @@ int32_t blood_quic_conn_write_batch(
     return BQ_OK;
 }
 
-/* How many packets of the path's size may leave at once at the present pace: about a millisecond's worth. */
+/* How many packets of the path's size may leave at once at the present pace: about a millisecond's worth, and at most 64 KiB.
+ * Up to ten, fewer calls to the system are worth more than the exact pace. But on a slower path only an eighth of what the
+ * window has left: where a stream begins, all of it would leave in one burst, and what another stream says next would wait
+ * for the answer, a whole round trip. */
 size_t blood_quic_conn_send_packets(void *ptr) {
     bq_conn *c = (bq_conn *)ptr;
     if (!c || !c->conn) return 0;
-    return ngtcp2_conn_get_send_quantum2(c->conn) / bq_len(c);
+    size_t most = ngtcp2_conn_get_send_quantum2(c->conn), pace = most / bq_len(c);
+    uint64_t part = ngtcp2_conn_get_cwnd_left2(c->conn) / 8 / bq_len(c);
+    if (part > 10 || most >= 65536) part = 10;
+    return pace > part ? pace : (size_t)part;
 }
 
 uint64_t blood_quic_conn_expiry(void *ptr) {

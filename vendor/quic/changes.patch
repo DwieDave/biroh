@@ -1,9 +1,9 @@
 diff --git i/pkg/quic/burst.blood w/pkg/quic/burst.blood
 new file mode 100644
-index 0000000..370e9ac
+index 0000000..c66eee5
 --- /dev/null
 +++ w/pkg/quic/burst.blood
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,124 @@
 +/// Many packets with one call to the system.
 +namespace quic
 +
@@ -118,8 +118,7 @@ index 0000000..370e9ac
 +/// it is full, so that there may be more.
 +pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { Native } fails { Error } {
 +    b.len = 0
-+    // Ten is what RFC 9002 lets a new connection begin with.
-+    let most = std.num.clamp(Native.conn_send_packets(c.ptr).to_u64(), 10, BURST)
++    let most = std.num.clamp(Native.conn_send_packets(c.ptr).to_u64(), 2, BURST)
 +    let batch = conn_write_batch_with_remotes_into(mut c, mut b.bytes, mut b.sizes, mut b.addrs.slice_mut(0, most), most, now_ns)?
 +    let at: u64 = 0
 +    for i in 0..batch.packet_count {
@@ -667,7 +666,7 @@ index 0000000..d55545a
 +    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
 +}
 diff --git i/pkg/quic/quic_shim.c w/pkg/quic/quic_shim.c
-index fb4aa4f..bd27304 100644
+index fb4aa4f..8de723e 100644
 --- i/pkg/quic/quic_shim.c
 +++ w/pkg/quic/quic_shim.c
 @@ -17,9 +17,14 @@
@@ -1743,21 +1742,27 @@ index fb4aa4f..bd27304 100644
  
      size_t used = 0;
      size_t count = 0;
-@@ -2228,6 +2976,13 @@ int32_t blood_quic_conn_write_batch(
+@@ -2228,6 +2976,19 @@ int32_t blood_quic_conn_write_batch(
      return BQ_OK;
  }
  
-+/* How many packets of the path's size may leave at once at the present pace: about a millisecond's worth. */
++/* How many packets of the path's size may leave at once at the present pace: about a millisecond's worth, and at most 64 KiB.
++ * Up to ten, fewer calls to the system are worth more than the exact pace. But on a slower path only an eighth of what the
++ * window has left: where a stream begins, all of it would leave in one burst, and what another stream says next would wait
++ * for the answer, a whole round trip. */
 +size_t blood_quic_conn_send_packets(void *ptr) {
 +    bq_conn *c = (bq_conn *)ptr;
 +    if (!c || !c->conn) return 0;
-+    return ngtcp2_conn_get_send_quantum2(c->conn) / bq_len(c);
++    size_t most = ngtcp2_conn_get_send_quantum2(c->conn), pace = most / bq_len(c);
++    uint64_t part = ngtcp2_conn_get_cwnd_left2(c->conn) / 8 / bq_len(c);
++    if (part > 10 || most >= 65536) part = 10;
++    return pace > part ? pace : (size_t)part;
 +}
 +
  uint64_t blood_quic_conn_expiry(void *ptr) {
      bq_conn *c = (bq_conn *)ptr;
      if (!c || !c->conn) return UINT64_MAX;
-@@ -2270,7 +3025,13 @@ int32_t blood_quic_conn_close(
+@@ -2270,7 +3031,13 @@ int32_t blood_quic_conn_close(
      }
      ngtcp2_ccerr ccerr;
      ngtcp2_ccerr_default(&ccerr);
@@ -1772,7 +1777,7 @@ index fb4aa4f..bd27304 100644
  
      ngtcp2_path_storage ps;
      ngtcp2_path_storage_zero(&ps);
-@@ -2401,6 +3162,24 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
+@@ -2401,6 +3168,24 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
      return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
  }
  
@@ -1797,7 +1802,7 @@ index fb4aa4f..bd27304 100644
  int32_t blood_quic_conn_key_update(void *ptr, uint64_t now_ns) {
      bq_conn *c = (bq_conn *)ptr;
      if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
-@@ -2790,6 +3569,35 @@ int32_t blood_quic_write_version_neg(
+@@ -2790,6 +3575,35 @@ int32_t blood_quic_write_version_neg(
      return BQ_OK;
  }
  
@@ -1833,7 +1838,7 @@ index fb4aa4f..bd27304 100644
  int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
      if (fd < 0) return BQ_ERR_INVALID_ARG;
      int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
-@@ -2803,6 +3611,47 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+@@ -2803,6 +3617,47 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
      return BQ_OK;
  }
  
@@ -1881,7 +1886,7 @@ index fb4aa4f..bd27304 100644
  #define BQ_UDP_BATCH_MAX 64u
  
  #ifdef __APPLE__
-@@ -2816,10 +3665,40 @@ struct bq_msghdr_x {
+@@ -2816,10 +3671,40 @@ struct bq_msghdr_x {
      int msg_flags;
      size_t msg_datalen;
  };
@@ -1924,7 +1929,7 @@ index fb4aa4f..bd27304 100644
  int32_t blood_quic_udp_send_batch(
      int32_t fd,
      const bq_addr *remote,
-@@ -2842,6 +3721,7 @@ int32_t blood_quic_udp_send_batch(
+@@ -2842,6 +3727,7 @@ int32_t blood_quic_udp_send_batch(
      }
  
  #ifdef __APPLE__
@@ -1932,7 +1937,7 @@ index fb4aa4f..bd27304 100644
      struct iovec iovs[BQ_UDP_BATCH_MAX];
      struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
      size_t off = 0;
-@@ -2857,10 +3737,12 @@ int32_t blood_quic_udp_send_batch(
+@@ -2857,10 +3743,12 @@ int32_t blood_quic_udp_send_batch(
      }
      ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
      if (n < 0) {
@@ -1946,7 +1951,7 @@ index fb4aa4f..bd27304 100644
      }
      *sent_out = (size_t)n;
      return BQ_OK;
-@@ -2888,23 +3770,7 @@ int32_t blood_quic_udp_send_batch(
+@@ -2888,23 +3776,7 @@ int32_t blood_quic_udp_send_batch(
      *sent_out = (size_t)n;
      return BQ_OK;
  #else
@@ -1971,7 +1976,7 @@ index fb4aa4f..bd27304 100644
  #endif
  }
  
-@@ -2928,6 +3794,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2928,6 +3800,7 @@ int32_t blood_quic_udp_recv_batch(
      struct iovec iovs[BQ_UDP_BATCH_MAX];
  
  #ifdef __APPLE__
@@ -1979,7 +1984,7 @@ index fb4aa4f..bd27304 100644
      struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
      for (size_t i = 0; i < max_pkts; i++) {
          iovs[i].iov_base = buf + i * slot_stride;
-@@ -2941,6 +3808,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2941,6 +3814,7 @@ int32_t blood_quic_udp_recv_batch(
      ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
      if (n < 0) {
          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
@@ -1987,7 +1992,7 @@ index fb4aa4f..bd27304 100644
          return BQ_ERR_INTERNAL;
      }
      for (ssize_t i = 0; i < n; i++) {
-@@ -2972,20 +3840,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2972,20 +3846,7 @@ int32_t blood_quic_udp_recv_batch(
      *recv_out = (size_t)n;
      return BQ_OK;
  #else
@@ -2009,7 +2014,7 @@ index fb4aa4f..bd27304 100644
  #endif
  }
  
-@@ -3042,7 +3897,8 @@ int32_t blood_quic_conn_recv_udp_batch(
+@@ -3042,7 +3903,8 @@ int32_t blood_quic_conn_recv_udp_batch(
          path.remote.addr = (struct sockaddr *)&rss;
          path.remote.addrlen = rlen;
          path.user_data = NULL;
@@ -2019,7 +2024,7 @@ index fb4aa4f..bd27304 100644
          if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
          if (rv == 0) {
              (*read_out)++;
-@@ -3060,6 +3916,12 @@ int32_t blood_quic_conn_recv_udp_batch(
+@@ -3060,6 +3922,12 @@ int32_t blood_quic_conn_recv_udp_batch(
              return bq_map_ngtcp2_err(rv);
          }
      }

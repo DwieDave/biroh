@@ -112,8 +112,7 @@ pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { Na
 /// it is full, so that there may be more.
 pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { Native } fails { Error } {
     b.len = 0
-    // Ten is what RFC 9002 lets a new connection begin with.
-    let most = std.num.clamp(Native.conn_send_packets(c.ptr).to_u64(), 10, BURST)
+    let most = std.num.clamp(Native.conn_send_packets(c.ptr).to_u64(), 2, BURST)
     let batch = conn_write_batch_with_remotes_into(mut c, mut b.bytes, mut b.sizes, mut b.addrs.slice_mut(0, most), most, now_ns)?
     let at: u64 = 0
     for i in 0..batch.packet_count {
