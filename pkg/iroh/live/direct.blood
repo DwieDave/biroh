@@ -281,11 +281,17 @@ priv fn ask_reflector(mut e: End, now: u64) needs { std.sys.Net, std.sys.Random 
         e.socks[i].ask_at = now + (if e.socks[i].seen is .None { SECOND } else { 25 * SECOND })
         let r = std.sys.Random.bytes(12) ?? []
         if r.len() < 12 { return }
-        for k in 0..12 { e.socks[i].asked[k] = r[k] }
+        let id: [u8; 12] = [0u8; 12]
+        for k in 0..12 { id[k] = r[k] }
         let packet = std.bytes.Bytes.new()
-        iroh.push_address_request(mut packet, e.socks[i].asked)
-        // All of them: one may be dead, and the answers say the same.
-        for to in e.reflectors { if to.is_v4() == v4 { let _ = std.sys.Net.send_to(e.socks[i].fd, to, packet.view_of()) ?? 0 } }
+        iroh.push_address_request(mut packet, id)
+        // Whoever answered the last time, alone: another one may see another port of ours, which is no change. All of them
+        // when nobody did, since one may be dead.
+        let last = e.socks[i].by
+        let known = last is .Some(b) && e.reflectors.contains(b)
+        e.socks[i].asked = .Some(id)
+        e.socks[i].by = .None
+        for to in e.reflectors { if to.is_v4() == v4 && (!known || last == .Some(to)) { let _ = std.sys.Net.send_to(e.socks[i].fd, to, packet.view_of()) ?? 0 } }
     }
 }
 

@@ -434,6 +434,67 @@ test "a reflector tells an endpoint its address" {
     }
 }
 
+priv shareable service Asks {
+    fn note(to: std.sys.SocketAddr, packet: [u8])
+    /// All since the last time.
+    fn all() -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)>
+}
+
+priv fn drop_asks(move all: std.sync.Shared<std.sync.Mutex<Vec<(std.sys.SocketAddr, std.bytes.Bytes)>>>) { std.sync.Shared.release_mutex<Vec<(std.sys.SocketAddr, std.bytes.Bytes)>>(move all) }
+
+priv layer Asks.Kept: Asks {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<(std.sys.SocketAddr, std.bytes.Bytes)>>> = std.sync.Shared.new_mutex<Vec<(std.sys.SocketAddr, std.bytes.Bytes)>>([])
+    defer drop_asks(move kept)
+    fn note(to: std.sys.SocketAddr, packet: [u8]) { std.sync.Shared.with_mutex(kept) { mut k => k.push((to, std.bytes.Bytes.from_vec(packet.to_vec()))) } }
+    fn all() -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)> { std.sync.Shared.with_mutex(kept) { mut k => std.mem.take(mut k) } }
+}
+
+/// Nothing leaves.
+priv layer AskedNet: std.sys.Net needs { std.sys.Net, Asks } {
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Asks.note(addr, bytes)
+        bytes.len()
+    }
+    ..
+}
+
+/// Six rounds of questions to two reflectors that see two ports of ours. The second answers first in every other round, and
+/// the one at port `dead` says nothing in the last three. How often the app was told an address and the lookup server is to be
+/// told, and the port at the end.
+priv fn seen_by_two(mut e: End, dead: u16) -> (u64, u64, u16) needs { std.sys.Host, quic.Native, Asks } fails { std.Malformed } {
+    let (count, tells): (u64, u64) = (0, 0)
+    for round in 0..6u64 {
+        let now = (round + 1) * 25 * SECOND
+        e.told.due = NEVER - 1
+        ask_reflector(mut e, now)
+        let asks = Asks.all()
+        if round % 2 == 1 { asks.reverse() }
+        for (to, ask) in asks {
+            if round >= 3 && to.port() == dead { continue }
+            let answer = iroh.answer_address_request(ask.view_of(), std.sys.SocketAddr.parse("192.0.2.1:${to.port()}")?) ?? std.bytes.Bytes.new()
+            End.take_udp(mut e, 0, answer.view_of(), to, mut count, now)
+        }
+        if e.told.due == 0 { tells += 1 }
+    }
+    let events = e.events.filter({ x => x is .Address(_) }).len()
+    (events, tells, if e.socks[0].seen is .Some(at) { at.port() } else { 0 })
+}
+
+test "two reflectors that see two ports of ours are no change, and one that falls silent is left for the other" {
+    provide { std.sys.Host, quic.Native, Asks.Kept } { provide { AskedNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let both = [std.sys.SocketAddr.parse("192.0.2.7:1001")?, std.sys.SocketAddr.parse("192.0.2.8:1002")?]
+        for (dead, want) in [(0u16, (1u64, 1u64, 1_001u16)), (1_001, (2, 2, 1_002)), (1_002, (1, 1, 1_001))] {
+            let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
+            e.reflectors = [both[0], both[1]]
+            let got: Option<(u64, u64, u16)> = try seen_by_two(mut e, dead)
+            end_close(move e, std.sys.Clock.now())
+            assert got == .Some(want)
+        }
+    } }
+}
+
 /// What `e` learns from `r`, which is where the relay's name leads. None before somebody looked the name up.
 priv fn seen_by_name(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
