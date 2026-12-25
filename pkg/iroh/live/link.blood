@@ -26,6 +26,8 @@ priv enum Note {
     LookUp { host: str },
     /// A message with packets in it, as `iroh.RelayFrame.Packets` describes.
     Packets { message: Vec<u8>, from: [u8; 32], segment: u64, at: u64 },
+    /// The whole answer to `Link.request`, and how long it took to come once that was sent.
+    Page { reply: http.Reply, took: u64 },
 }
 
 priv linear struct Link {
@@ -68,6 +70,12 @@ priv linear struct Link {
     wants_room: bool,
     /// Random bytes for the masks of the next frames, none used twice.
     masks: Vec<u8>,
+    /// Set for a single HTTP request instead of a WebSocket: what of it is still to be sent, when the last of it was,
+    /// and what came back.
+    is_page: bool,
+    request: std.bytes.Bytes,
+    asked_at: u64,
+    got: std.bytes.Bytes,
 }
 
 /// Fails for a relay this link cannot speak to.
@@ -83,7 +91,36 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
         stage: .Waiting, due: 0, heard: 0, fails: 0, ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
+        is_page: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
+}
+
+/// More than any answer that is meant for us.
+priv const PAGE_MAX: u64 = 65_536
+
+/// A link that asks `server` for `page` once. Its URL's path comes before that.
+priv fn page_new(server: iroh.Relay, method: str, page: str, body: [u8]) -> Link fails { iroh.Error } {
+    let l = link_new(server)?
+    l.is_page = true
+    let request = "$method ${l.url.page(page)} HTTP/1.1\r\nHost: ${l.url.authority()}\r\n"
+    if server.token is .Some(token) { request.push("Authorization: Bearer $token\r\n") }
+    // A GET with a length is one that some servers wait for.
+    if method != "GET" { request.push("Content-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\n") }
+    l.request.push_str("${request}Connection: close\r\n\r\n")
+    l.request.push_bytes(body)
+    l
+}
+
+/// The answer in `got`, once it is all there. `over`: nothing more will come.
+priv fn page_in(got: [u8], over: bool) -> Option<http.Reply> fails { Broken } {
+    let nonsense = Broken { why: "that is no HTTP answer" }
+    if got.len() > PAGE_MAX { fail nonsense }
+    let end = std.bytes.find(got, 0, got.len(), "\r\n\r\n")
+    if end == got.len() { if over { fail nonsense } else { return .None } }
+    let head = http.parse_reply_head(got, false) catch { http.BadReply { .. } => fail nonsense }
+    if head.framing == .UntilClose && !over { return .None }
+    let reply: Option<http.Reply> = try http.parse_reply_bounded(got, false, PAGE_MAX)
+    if reply is .Some(_) { reply } else if over { fail nonsense } else { .None }
 }
 
 /// The next frame's mask. The system gives 64 at once: asking it for each is a good part of what a small packet costs.
@@ -203,6 +240,7 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
         l.due = now + LOGIN_NS
     }
     link_flush(mut l, mut poller)?
+    if l.is_page && l.asked_at == 0 && l.request.is_empty() && !l.has_unsent() { l.asked_at = now }
     if !l.ready { return }
     l.ready = false
     l.receive(key, now, mut notes)?
@@ -248,7 +286,7 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
     let random = nonce() catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
     let headers: Vec<(str, str)> = []
     if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
-    l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } }
+    if !l.is_page { l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } } }
     l.end_wire()
     l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy)?)
     let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)) }
@@ -277,6 +315,7 @@ priv fn Link.seal(mut l: Link) needs { quic.Native } fails { Broken } {
     if l.has_unsent() || l.wire.is_empty_linear() { return }
     l.sealed.clear()
     l.sealed_at = 0
+    if !l.request.is_empty() { l.request.consume(l.wire[0].write(l.request.view_of())?) }
     while l.ws.has_tx() {
         let n = l.wire[0].write(l.ws.tx_view())?
         if n == 0 { break }
@@ -324,9 +363,18 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
             std.sys.IoError { kind: .WouldBlock, .. } => { return },
             e => fail l.blame(.Ended, io_broken(e)),
         }
-        if n == 0 { fail l.wire[0].hung_up("the relay hung up") }
         l.heard = now
-        if l.wire[0].feed(raw.view_of(), mut bytes)? { fail l.wire[0].hung_up("the relay hung up") }
+        let over = n == 0 || l.wire[0].feed(raw.view_of(), mut bytes)?
+        if l.is_page {
+            l.got.push_bytes(bytes.view_of())
+            // Without a TLS goodbye an answer that ends with the connection may have been cut.
+            if page_in(l.got.view_of(), over && (n > 0 || !l.url.tls))? is .Some(reply) {
+                notes.push(.Page { reply, took: now - l.asked_at })
+                return
+            }
+        }
+        if over { fail l.wire[0].hung_up("the relay hung up") }
+        if l.is_page { if n < 65_536 { return } else { continue } }
         events.clear()
         l.ws.receive(bytes.view_of(), mut events) catch {
             http.WsError.BadUpgrade { status, .. } => fail Broken { why: "the relay refused the connection (HTTP $status)" },

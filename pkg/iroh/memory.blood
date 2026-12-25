@@ -64,7 +64,8 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
             direct.push(a.with_port(n.port))
         } else { direct.push(a) }
     }
-    let relay = url_of(config.relay)
+    // Nothing is measured here: the first is the nearest.
+    let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
     n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [] })
     Binding { raw: n.ends.len() - 1 }
 }

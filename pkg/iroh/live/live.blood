@@ -96,6 +96,9 @@ linear struct End {
     socks: Vec<Sock>,
     /// To relays: ours, whose number is `home` (0 without one), and those of peers.
     links: Vec<Link>,
+    /// What our relay is, or can be, and which of several it is.
+    ours: Vec<iroh.Relay>,
+    survey: Survey,
     home: u64,
     /// The last link's number.
     linked: u64,
@@ -178,7 +181,15 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
-    let links = links_to(config.relay)?
+    let ours = config.relays.clone()
+    if config.relay is .Some(r) {
+        if !ours.is_empty() { fail iroh.Error.Invalid { why: "either one relay or several to choose from" } }
+        ours = [r.clone()]
+    }
+    // Any that is wrong is said now, not when it is its turn.
+    for r in ours { drop_unopened(links_to(.Some(r.clone()))?) }
+    let only: Option<iroh.Relay> = if ours.len() == 1 { .Some(ours[0].clone()) } else { .None }
+    let links = links_to(only)?
     errdefer drop_unopened(move links)
     let seed = key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
@@ -201,14 +212,14 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), max_packet: config.max_packet, tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
     }
-    e.reflect_at(config.relay)
+    e.reflect_at(only)
     e
 }
 
 /// Asks the reflectors of `relay` from now on.
-priv fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) {
+fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) {
     e.reflectors = []
     e.mirror = .None
     for i in 0..e.socks.len_linear() {
@@ -277,7 +288,7 @@ priv fn drop_socks(move socks: Vec<Sock>) needs { std.sys.Net } {
     }
 }
 
-priv fn End.address(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
+fn End.address(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
     let relay: Option<str> = if e.relay_up && e.link(e.home) is .Some(k) { .Some(e.links.view_linear()[k].text.clone()) } else { .None }
     iroh.EndpointAddr { id: e.key.id(), relay, direct: local_addrs(e) }
 }
@@ -611,6 +622,7 @@ priv fn End.take_burst(mut e: End, b: quic.Burst, s: u64, mut count: u64, now: u
 
 /// Does what is due, and sends what there is to send.
 priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    e.survey_tick(now)
     e.drop_links(now)
     if !e.gone.is_empty_linear() { hang_up_all(move std.mem.replace(mut e.gone, Vec.new_linear()), mut poller) }
     e.step_links(mut poller, mut count, now)
@@ -692,7 +704,9 @@ priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64
             }
             e.start_by(via, now)
         },
-        .Down { why, proxy } => if via == e.home {
+        .Page { reply, took } => { let _ = e.take_survey(via, if reply.status / 100 == 2 { .Ok(took) } else { .Err("HTTP ${reply.status}") }, now) },
+        .Down { why, proxy } => if e.take_survey(via, .Err(iroh.tidy(why)), now) { () } else if via == e.home {
+            e.look_around()
             let was = e.relay_up
             e.relay_up = false
             e.events.push(.RelayFailed { why: iroh.tidy(why), proxy: proxy.clone() })
@@ -727,6 +741,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { quic.Native } {
         if l.raw != e.home { next = std.num.min(next, l.needed + KEEP_NS) }
     }
     for d in e.dials { next = std.num.min(next, d.until) }
+    if e.ours.len() > 1 { next = std.num.min(next, e.survey.due) }
     if next > now { next - now } else { 0 }
 }
 
@@ -945,6 +960,7 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
 /// The system chose the way and our address when it made the sockets for one address. `plug` makes others.
 fn End.network_changed(mut e: End) {
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
+    e.look_around()
     e.wake()
 }
 
@@ -971,6 +987,8 @@ priv fn State.write(mut s: State, stream: iroh.Stream, bytes: [u8], fin: bool) -
 priv fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) needs { quic.Native, std.sys.Net } fails { iroh.Error } {
     let e = s.end(at.raw)?
     s.ends[e].move_home(links_to(relay)?)
+    s.ends[e].ours = if relay is .Some(r) { [r.clone()] } else { [] }
+    s.ends[e].survey = Survey {}
     s.ends[e].wake()
     s.ends[e].reflect_at(relay)
     if s.ends[e].relay_up {

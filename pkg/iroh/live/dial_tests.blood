@@ -173,7 +173,10 @@ priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Assert
     let id = iroh.EndpointId.parse(said(mut far, mut theirs, "id")?)?
     let to = iroh.EndpointAddr { id, relay: .Some(said(mut far, mut theirs, "relay")?) }
     provide { Live } {
-        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: said(mut near, mut ours, "relay")? }) })?
+        // The other one in the list is not there, so this is also how iroh's relay answers when it is measured.
+        let url = said(mut near, mut ours, "relay")?
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relays: [iroh.Relay { url: "http://127.0.0.1:1" }, iroh.Relay { url: url.clone() }] })?
+        assert wait_for(a, { e => e is .Address(_) || e is .RelayFailed { .. } })? is .Address(x) && x.relay == .Some(iroh.RelayUrl.parse(url)?.canonical())
         let conn = iroh.Endpoint.connect(a, to, NET)?
         assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
         assert echo(a, conn, "hello from blood")? == "hello from blood"

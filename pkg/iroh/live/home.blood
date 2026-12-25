@@ -1,0 +1,107 @@
+/// Which of several relays is ours: the nearest, by how long each takes to answer over HTTP(S). Measured at the start,
+/// every five minutes, when the network changes and when ours goes away. The rules are iroh's.
+namespace iroh.live
+
+priv const SURVEY_NS: u64 = 300 * SECOND
+/// How long the relays get to answer.
+priv const ANSWER_NS: u64 = 3 * SECOND
+/// At least so long between two rounds, whatever happens.
+priv const REST_NS: u64 = 10 * SECOND
+
+/// By the relay's place in `End.ours`.
+struct Survey {
+    /// This round's requests that are not answered yet: a link's number, and which relay it asks.
+    asking: Vec<(u64, u64)> = []
+    /// What this round and the one before measured, 0 for no answer.
+    took: Vec<u64> = []
+    before: Vec<u64> = []
+    /// Which one is ours.
+    at: Option<u64> = .None
+    /// When this round ends or, if none is under way, when the next begins. And when the last one began.
+    due: u64 = 0
+    began: u64 = 0
+    /// Why the last that failed did.
+    why: str = ""
+}
+
+/// The one to take: the fastest that is there, by its better one of the last two rounds. But whoever has one that is still
+/// there keeps it, unless the other takes at most two thirds of its time.
+priv fn nearest(took: Vec<u64>, before: Vec<u64>, at: Option<u64>) -> Option<u64> {
+    let (best, best_ns): (Option<u64>, u64) = (.None, std.u64.MAX)
+    for i in 0..took.len() {
+        if took[i] == 0 { continue }
+        let past = before.get_cloned(i) ?? 0
+        let ns = if past > 0 { std.num.min(past, took[i]) } else { took[i] }
+        if ns < best_ns {
+            best = .Some(i)
+            best_ns = ns
+        }
+    }
+    if at is .Some(i) && took[i] > 0 && best_ns > took[i] / 3 * 2 { at } else { best }
+}
+
+/// Does what is due. Whoever has one relay measures nothing.
+fn End.survey_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
+    if e.ours.len() < 2 { return }
+    if !e.survey.asking.is_empty() {
+        if now >= e.survey.due { e.end_survey(now) }
+        return
+    }
+    if now < e.survey.due { return }
+    e.survey.before = std.mem.replace(mut e.survey.took, [])
+    e.survey.due = now + ANSWER_NS
+    e.survey.began = now
+    for i in 0..e.ours.len() {
+        e.survey.took.push(0)
+        // Those that would fail here were refused by `bind`.
+        let made = try page_new(e.ours[i], "GET", "/ping", b"")
+        if move made is .Ok(l) { e.survey.asking.push((e.add_link(move l, now), i)) }
+    }
+}
+
+/// The relay behind link `via` answered, or did not. False when nobody asked it for the survey.
+fn End.take_survey(mut e: End, via: u64, took: Result<u64, str>, now: u64) -> bool needs { quic.Native, std.sys.Net } {
+    let .Some(k) = e.survey.asking.find_index({ a => a.0 == via }) else { return false }
+    let i = e.survey.asking[k].1
+    e.survey.asking.retain() { a => a.0 != via }
+    match took {
+        .Ok(ns) => {
+            e.survey.took[i] = std.num.max(ns, 1)
+            // The first to answer is most likely the nearest, and nobody has to wait for the others.
+            if e.survey.at == .None { e.settle_at(i, now) }
+        },
+        .Err(why) => e.survey.why = why.clone(),
+    }
+    if e.survey.asking.is_empty() { e.end_survey(now) }
+    true
+}
+
+priv fn End.end_survey(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
+    e.survey.asking = []
+    e.survey.due = e.survey.began + SURVEY_NS
+    let next = nearest(e.survey.took, e.survey.before, e.survey.at)
+    match next {
+        .Some(i) => if next != e.survey.at { e.settle_at(i, now) },
+        .None => {
+            e.survey.due = now + REST_NS
+            if e.survey.at == .None { e.events.push(.RelayFailed { why: "no relay answers: ${if e.survey.why == "" { "timed out" } else { e.survey.why }}", proxy: .None }) }
+        },
+    }
+}
+
+/// Measures again soon.
+fn End.look_around(mut e: End) { if e.survey.asking.is_empty() { e.survey.due = std.num.min(e.survey.due, e.survey.began + REST_NS) } }
+
+/// Relay `i` is ours now. The one before stays as long as a connection goes through it.
+priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net } {
+    e.survey.at = .Some(i)
+    let had = try e.link_to(e.ours[i].url, now)
+    let .Ok(raw) = had else { return }
+    e.home = raw
+    e.relay_up = false
+    e.reflect_at(.Some(e.ours[i].clone()))
+    if e.is_linked(raw) {
+        e.relay_up = true
+        e.events.push(.Address(e.address()))
+    }
+}

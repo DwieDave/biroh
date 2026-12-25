@@ -102,13 +102,18 @@ fn End.lose_dial(mut e: End, raw: u64, why: str) { if !e.is_trying(raw) { e.even
 fn End.link_to(mut e: End, relay: str, now: u64) -> u64 needs { quic.Native } fails { iroh.Error } {
     let url = iroh.RelayUrl.parse(relay)?
     // Whoever has no relay wants none.
-    let .Some(h) = e.link(e.home) else { return 0 }
+    if e.ours.is_empty() { return 0 }
     let text = url.canonical()
-    for l in e.links.view_linear() { if l.text == text { return l.raw } }
+    for l in e.links.view_linear() { if l.text == text && !l.is_page { return l.raw } }
+    for r in e.ours { if (try iroh.RelayUrl.parse(r.url)) is .Ok(u) && u.canonical() == text { return e.add_link(link_new(r)?, now) } }
     // Nobody told us what to say to our proxy for this one, and going past it is not what it is there for. And a peer
     // does not get us to speak in the clear when our own relay does not.
-    if e.links.view_linear()[h].proxy is .Some(_) || (!url.tls && e.links.view_linear()[h].url.tls) { return 0 }
-    let l = link_new(iroh.Relay { url: relay.clone() })?
+    if e.ours.any({ r => r.proxy is .Some(_) }) || (!url.tls && !e.ours.any({ r => r.url.starts_with("http:") || r.url.starts_with("ws:") })) { return 0 }
+    e.add_link(link_new(iroh.Relay { url: relay.clone() })?, now)
+}
+
+/// Gives a link its number.
+fn End.add_link(mut e: End, move l: Link, now: u64) -> u64 {
     e.linked += 1
     l.raw = e.linked
     l.needed = now
@@ -135,7 +140,7 @@ fn End.drop_links(mut e: End, now: u64) {
     let k: u64 = 0
     while k < e.links.len_linear() {
         let raw = e.links[k].raw
-        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) { e.links[k].needed = now }
+        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) { e.links[k].needed = now }
         if now >= e.links[k].needed + KEEP_NS || (e.links[k].needed < now && e.links[k].stage != .Ready) { e.leave(k) } else { k += 1 }
     }
 }
@@ -156,7 +161,7 @@ fn End.move_home(mut e: End, move to: Vec<Link>) {
     let k: u64 = 0
     while k < e.links.len_linear() {
         // Not twice at one relay: the later one would oust the other.
-        let same = !to.is_empty_linear() && e.links[k].text == to.view_linear()[0].text
+        let same = !to.is_empty_linear() && e.links[k].text == to.view_linear()[0].text && !e.links[k].is_page
         let raw = e.links[k].raw
         if raw != old && !same {
             k += 1

@@ -68,6 +68,9 @@ pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
     pub relay: Option<Relay> = .None
+    /// Instead of `relay`, several to choose from: whichever answers fastest is this endpoint's. It is looked for again
+    /// every five minutes, after `network_changed`, and when that relay goes away.
+    pub relays: Vec<Relay> = []
     /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.
     pub listen: Vec<std.sys.SocketAddr> = []
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much

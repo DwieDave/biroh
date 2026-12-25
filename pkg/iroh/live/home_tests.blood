@@ -1,0 +1,103 @@
+namespace iroh.live
+
+test "the nearest relay is taken, and another only when it is much nearer or ours is gone" {
+    // The first round: whoever is there and fastest.
+    assert nearest([30, 20, 0], [], .None) == .Some(1)
+    assert nearest([0, 0, 0], [], .None) == .None
+    // Two thirds of ours is the line.
+    assert nearest([30, 21, 0], [], .Some(0)) == .Some(0)
+    assert nearest([30, 20, 0], [], .Some(0)) == .Some(1)
+    // Ours does not answer: whatever is there, and nothing if nothing is.
+    assert nearest([0, 900, 0], [30, 900, 0], .Some(0)) == .Some(1)
+    assert nearest([0, 0, 0], [30, 900, 0], .Some(0)) == .None
+    // One slow answer does not make a relay far.
+    assert nearest([30, 900], [30, 10], .Some(0)) == .Some(1)
+    assert nearest([300, 40], [30, 40], .None) == .Some(0)
+}
+
+test "an HTTP answer counts once it is all there" {
+    let whole = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    for n in 0..whole.len() { assert page_in(std.bytes.of_str(whole[0..n]), false)? is .None }
+    assert page_in(std.bytes.of_str(whole), false)? is .Some(r) && r.status == 200 && r.body == std.bytes.of_str("hello")
+    assert page_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n", false)? is .None
+    assert page_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", false)? is .Some(c) && c.body == std.bytes.of_str("abc")
+    // Without a length it ends with the connection. With one it does not.
+    assert page_in(b"HTTP/1.1 200 OK\r\n\r\nab", false)? is .None
+    assert page_in(b"HTTP/1.1 200 OK\r\n\r\nab", true)? is .Some(u) && u.body == std.bytes.of_str("ab")
+    assert (try page_in(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab", true)) is .Err(_)
+    assert (try page_in(b"HTTP/1.1 200 OK\r\n", true)) is .Err(_) && (try page_in(b"SSH-2.0-x\r\n\r\n", false)) is .Err(_)
+    assert (try page_in(std.bytes.Bytes.zeroed(PAGE_MAX + 1).view_of(), false)) is .Err(_)
+}
+
+/// Runs `e` until `done`, for five seconds at most.
+priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+    let count: u64 = 0
+    for _ in 0..500 {
+        if done(e) { return true }
+        alone(mut e, 10, mut count)?
+    }
+    done(e)
+}
+
+/// `two` and `three` end the relays at these places.
+priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+    let start = std.sys.Clock.now()
+    let up = go_on(mut e, { e => e.relay_up })?
+    // Long before the dead ones are given up.
+    let .Some(at) = e.survey.at else { return "none is ours" }
+    if !up || at < 2 || std.sys.Clock.now() > start + ANSWER_NS { return "not at once" }
+    let measured = go_on(mut e, { e => e.survey.asking.is_empty() })?
+    let took = e.survey.took.clone()
+    if !measured || took[0] != 0 || took[1] != 0 || took[2] == 0 || took[3] == 0 { return "it measured ${took}" }
+    // Nothing is left of the questions.
+    e.drop_links(std.sys.Clock.now())
+    if e.links.len_linear() > 2 { return "${e.links.len_linear()} links" }
+
+    // Ours goes away, and a round is due as soon as the last one is long enough ago.
+    let (.Some(ours), first) = (e.survey.at, e.home) else { return "none is ours" }
+    if ours == 2 { two.store(true, .Release) } else { three.store(true, .Release) }
+    if !go_on(mut e, { e => !e.relay_up })? { return "still there" }
+    e.survey.began = start - REST_NS
+    e.look_around()
+    let again = go_on(mut e, { e => e.relay_up })?
+    if !again || e.survey.at != .Some(5 - ours) || e.home == first { return "no other relay" }
+    "fine"
+}
+
+test "one of several relays becomes ours at once, and another when that goes away" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+        let (up_two, up_three) = (std.sync.Channel.new<Up>(1), std.sync.Channel.new<Up>(1))
+        defer std.sync.Channel.release(move up_two)
+        defer std.sync.Channel.release(move up_three)
+        let (stop_two, stop_three) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+        // Takes connections and says nothing.
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        scope {
+            let two = fork { serve(false, up_two, stop_two) }
+            defer two.cancel()
+            let three = fork { serve(false, up_three, stop_three) }
+            defer three.cancel()
+            defer {
+                stop_two.store(true, .Release)
+                stop_three.store(true, .Release)
+            }
+            let relays: Vec<iroh.Relay> = []
+            for at in [std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(std.sys.Net.local_port(silent)?), up_two.recv()?.relay, up_three.recv()?.relay] { relays.push(iroh.Relay { url: "http://${at.text()}" }) }
+            let e = end_bind(key, iroh.Config { alpns: ["x"], relays }, 1)?
+            let said = try settles(mut e, stop_two, stop_three)
+            end_close(move e, std.sys.Clock.now())
+            assert said? == "fine"
+        }
+    }
+}
+
+test "a relay and a list of relays do not go together, and a bad one in the list is refused" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let good = iroh.Relay { url: "http://127.0.0.1:1" }
+        assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(good.clone()), relays: [good.clone()] })) == .Err(iroh.Error.Invalid { why: "either one relay or several to choose from" })
+        assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relays: [good, iroh.Relay { url: "nonsense" }] })) is .Err(.Invalid { .. })
+    }
+}
