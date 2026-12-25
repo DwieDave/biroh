@@ -219,7 +219,7 @@ The tests against iroh itself need a small Rust program on iroh 1.7.0 in `pkg/ir
 IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
-[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. On Linux it builds the C libraries first; on macOS it uses those in the repository, then builds them again and compares.
+[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. On Linux it builds the C libraries first; on macOS it uses those in the repository. On all three it also builds them twice and compares the two.
 
 `pkg/iroh/live/testdata/key.pem` and the private keys inside `vendor/quic/*_tests.blood` and `vendor/quic/fuzz/pipe_fuzz.c` are test keys: they are used on 127.0.0.1 only and protect nothing. Secret scanners report them.
 

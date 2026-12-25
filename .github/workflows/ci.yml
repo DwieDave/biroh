@@ -109,14 +109,17 @@ jobs:
       - run: blood lint
         if: ${{ !cancelled() }}
 
-      - name: Build the C libraries again and compare with those in the repository
+      # Not with those in the repository: another compiler or SDK gives other bytes, see vendor/quic/README.md.
+      - name: Build the C libraries twice and compare
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
-          named() { grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c); }
-          named
+          grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c)
           clang --version
-          rm vendor/quic/native/macos/built
-          vendor/quic/native.sh
-          shasum -a 256 vendor/quic/native/macos/lib/*.a
-          named
-          git diff --stat --exit-code -- vendor/quic/native
+          xcrun --show-sdk-version
+          for n in 1 2; do
+            mkdir "$RUNNER_TEMP/$n"
+            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
+            "$RUNNER_TEMP/$n/native.sh"
+            (cd "$RUNNER_TEMP/$n/native/macos/lib" && shasum -a 256 *.a)
+          done
+          diff -r "$RUNNER_TEMP/1" "$RUNNER_TEMP/2"
