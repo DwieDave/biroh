@@ -284,7 +284,8 @@ fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Bro
     while l.has_unsent() {
         let n = std.sys.Net.send_vectored2(fd, l.sealed.view_of()[l.sealed_at..l.sealed.len()], b"") catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { break },
-            e => fail l.blame(.Ended, io_broken(e)),
+            // A proxy may have said no before it hung up on our hello: `receive` reads that and tells.
+            e => if l.wire[0].is_open() { fail io_broken(e) } else { break },
         }
         l.sealed_at += n
     }
@@ -312,7 +313,7 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
         bytes.clear()
         let n = std.sys.Net.recv_upto(fd, mut raw, 65_536) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { return },
-            e => fail l.blame(.Ended, io_broken(e)),
+            e => fail l.wire[0].hung_up(io_broken(e).why),
         }
         if n == 0 { fail l.wire[0].hung_up("the relay hung up") }
         l.heard = now

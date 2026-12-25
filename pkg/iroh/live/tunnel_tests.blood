@@ -90,6 +90,16 @@ test "what is not HTTP, and an end that comes too early, are no tunnel" {
         for text in ["SSH-2.0-x\r\n\r\n", "\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/2 200\r\n\r\n", "200 OK\r\n\r\n"] {
             for bit in [1u64, 65_536] { assert why_not(std.bytes.of_str(text), bit) == .Some(.NotHttp) }
         }
-        for cut in ["", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK\r\nVia: x\r\n"] { assert why_not(std.bytes.of_str(cut), 65_536) == .Some(.Ended) }
+        for cut in ["", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK\r\nVia: x\r\n", "HTTP/1.1 407", "HTTP/1.1 407 Who\r"] { assert why_not(std.bytes.of_str(cut), 65_536) == .Some(.Ended) }
+    }
+}
+
+test "a refusal counts from the end of its first line, also when the proxy hangs up before its empty line" {
+    provide { quic.Native } {
+        for rest in ["", "Proxy-Authe", "Proxy-Authenticate: Basic\r\n"] {
+            for bit in [1u64, 65_536] {
+                assert why_not(std.bytes.of_str("HTTP/1.1 407 Who\r\n$rest"), bit) == .Some(.Refused { status: 407, line: "HTTP/1.1 407 Who" })
+            }
+        }
     }
 }

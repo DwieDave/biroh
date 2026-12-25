@@ -106,9 +106,8 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **No default relay, no discovery.** There is no relay address built in and no address lookup. You name the relay, and you bring the other side's address.
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
-- **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
+- **Linux** passes all tests in this repository's CI, on x86-64 and arm64, but its C libraries are not here yet: see [`vendor/quic`](vendor/quic/README.md). Windows is not supported.
 - **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream.
-- **A proxy that refuses and hangs up** before the empty line that ends its answer is reported as having hung up; its status is lost.
 
 ### Proxies
 
@@ -197,6 +196,7 @@ To repeat it, with a quarter of an hour in which nothing else runs:
 
 ```sh
 blood build iroh_speed.main -o target/iroh_speed
+cc -O2 -o target/line pkg/iroh/speed/line.c
 (cd pkg/iroh/interop && cargo build --release --locked)
 CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=true \
     cargo install iroh-relay --version =1.7.0 --features server --locked --root target

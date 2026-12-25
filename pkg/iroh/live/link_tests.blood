@@ -106,6 +106,46 @@ priv fn fault_at(host: str, port: u16) -> Option<Note> needs { quic.Native, std.
     .None
 }
 
+/// What a link tells of a proxy that says `no` to whoever comes, reads nothing and is gone. The rest of the hello is
+/// `more` bytes long; what arrives of it is answered with a reset.
+priv fn fault_after(no: str, more: u64) -> Option<Note> needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let proxy = iroh.Proxy { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, hello: "CONNECT relay.example:80 HTTP/1.1\r\nX: ${"x".repeat(more)}\r\n\r\n" }
+    let l = link_new(iroh.Relay { url: "http://relay.example", proxy: .Some(proxy) })?
+    defer link_close(move l, mut poller)
+    let (notes, ready): (Vec<Note>, Vec<std.sys.PollEvent>) = ([], [])
+    link_step(mut l, mut poller, key, 0, mut notes)
+    let client = std.sys.Net.accept(listener)?
+    let sent = try std.sys.Net.send(client, std.bytes.of_str(no))
+    std.sys.Net.close_quiet(move client)
+    sent?
+    for _ in 0..50 {
+        if !notes.is_empty() { break }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(SECOND / 10))?
+        l.ready = true
+        link_step(mut l, mut poller, key, 1, mut notes)
+    }
+    for n in notes { if n is .Down { .. } { return .Some(n.clone()) } }
+    .None
+}
+
+test "a proxy that refuses and hangs up at once has still refused" {
+    provide { std.sys.Host, quic.Native } {
+        for more in [1u64, 20_000_000] {
+            for no in ["HTTP/1.1 403 No\r\n\r\n", "HTTP/1.1 403 No\r\nX: y"] {
+                assert fault_after(no, more)? is .Some(.Down { proxy: .Some(.Refused { status, line }), .. }) && status == 403 && line == "HTTP/1.1 403 No"
+            }
+            assert fault_after("HTTP/1.1 403", more)? is .Some(.Down { proxy: .Some(.Ended), .. })
+        }
+    }
+}
+
 test "a proxy that is not there, has no address or says nothing is named as such, and its login is not" {
     provide { std.sys.Host, quic.Native } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
