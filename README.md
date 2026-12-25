@@ -25,9 +25,9 @@ In `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -168,17 +168,18 @@ Beside it, in a task of its own and with the same certificate, `iroh.live.Discov
 
 ## Changes since 0.1
 
-New, and nothing to do for whoever does not use it: `Config.relays`, `Config.lookup`, `Config.roots` with `MOZILLA_ROOTS`, `Config.n0`, `Relay.discovery_port`, `DiscoveryServer`; dialling every address at once and reaching a peer on its own relay.
+New, and nothing to do for whoever does not use it: `Config.relays`, `Config.lookup`, `Config.roots` with `MOZILLA_ROOTS`, `Config.n0`, `Config.key_exchange`, `Relay.discovery_port`, `DiscoveryServer`; dialling every address at once and reaching a peer on its own relay.
 
 What a program written for 0.1 may have to change:
 
+- 0.1 let nobody in without post-quantum key exchange. Now a peer that lacks it gets through with X25519 alone, as with iroh. Whoever relies on the old way sets `key_exchange: .PostQuantumOnly`.
 - `iroh.live.Live` also needs `std.sys.Fs`, which `std.sys.Host` has: without name servers in the config it reads `/etc/resolv.conf`.
 - `iroh.Event` has one more case, `LookupFailed { why }`. It comes only with `Config.lookup`, but a `match` without `_` has to name it.
 - `iroh.live.Wire.new` takes one more argument, the contexts to trust: `[]` for the system's roots, as before.
 
 ## Benchmarks
 
-Everything here is one Mac talking to itself on 127.0.0.1, and where a table says "line", through a small program that holds the packets back: no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `2ecaa17`, with ngtcp2 1.27.0 and [`ngtcp2.patch`](vendor/quic/ngtcp2.patch), with other work on the machine stopped. The commits since then change nothing on a packet's way.
+Everything here is one Mac talking to itself on 127.0.0.1, and where a table says "line", through a small program that holds the packets back: no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `2ecaa17`, with ngtcp2 1.27.0 and [`ngtcp2.patch`](vendor/quic/ngtcp2.patch), with other work on the machine stopped. Not measured again yet since `37c186b`, which changes how many packets leave at once.
 
 A cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as level. iroh runs with its defaults: `pkg/iroh/interop` for the endpoints and `iroh-relay` 1.7.0, without its metrics, for the relay, both built with fat LTO and one codegen unit. Every single value is in [`measured.json`](pkg/iroh/speed/measured.json).
 
