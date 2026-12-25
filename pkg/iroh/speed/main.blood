@@ -181,7 +181,7 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { i
         took.sort()
         if took.is_empty() { fail .Io { why: "no key press came back" } }
         let what = if beside { "beside a stream of ${sent * 1_000 / (std.perf.now_ns() - start)} MB/s" } else { "alone" }
-        std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us")
+        std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us, the slowest ${took[took.len() - 1] / 1_000} us")
     }
 }
 

@@ -285,7 +285,7 @@ async fn keys(port: u16, beside: u64) -> Res<()> {
         }
         took.sort();
         let speed = sent.load(Ordering::Relaxed) as u128 / start.elapsed().as_micros();
-        println!("{} key presses {what} ({speed} MB/s): half within {} us, 99 % within {} us", took.len(), took[took.len() / 2], took[took.len() * 99 / 100]);
+        println!("{} key presses {what} ({speed} MB/s): half within {} us, 99 % within {} us, the slowest {} us", took.len(), took[took.len() / 2], took[took.len() * 99 / 100], took[took.len() - 1]);
     }
     conn.close(0u32.into(), b"done");
     ep.close().await;
