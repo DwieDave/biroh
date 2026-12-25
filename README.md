@@ -206,8 +206,11 @@ pkg/iroh/speed/measure.py 6
 ## Tests
 
 ```sh
+blood pkg fetch
 blood test
 ```
+
+The first line gets the packages of Blood that `package.lock` names; once is enough.
 
 The tests against iroh itself need a small Rust program on iroh 1.7.0 in `pkg/iroh/interop`. Without it they pass and test nothing; with `IROH_INTEROP` set they fail when it is not there:
 
