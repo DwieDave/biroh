@@ -1,0 +1,762 @@
+/// A relay: endpoints that cannot reach each other connect to it, prove their ids, and it passes their
+/// packets on. It sees who talks to whom and how much, and nothing of what: that is QUIC between them.
+namespace iroh.live
+
+/// A client that has not logged in after this long is let go.
+priv const PROVE_NS: u64 = 10 * SECOND
+/// How long a client that was turned away has to read why.
+priv const LEAVE_NS: u64 = 2 * SECOND
+/// A client that says nothing for this long is asked whether it is there.
+priv const ASK_NS: u64 = 15 * SECOND
+/// And let go when it stays silent up to here.
+priv const LOST_NS: u64 = 30 * SECOND
+priv const HEAD_MAX: u64 = 16_384
+/// The largest body of a request that `Admission.answer` gets.
+priv const BODY_MAX: u64 = 131_072
+/// How long a client has to take an answer from there.
+priv const TAKE_NS: u64 = 30 * SECOND
+/// The largest message: a packet of `iroh.RELAY_MAX_PACKET` and what goes before it.
+priv const MESSAGE_MAX: u64 = 65_536 + 36
+
+/// Clients that have not logged in have places of their own. When all are taken the first to come goes.
+const MAX_WAITING: u64 = 256
+/// Of these, those of one host. Behind a proxy on this machine all are one host, so it does not count there.
+const MAX_OF_HOST: u64 = 32
+/// How many connections one id may have. One more ends its oldest.
+priv const MAX_OF_ID: u64 = 4
+
+/// How many connections are read before what they said is done, 64 kB each.
+priv const AT_ONCE: u64 = 16
+/// One more thread for so many bytes, and how many at most. With less for each, waking them costs as much as they do.
+priv const WORTH: u64 = 131_072
+priv const MOST_HANDS: u64 = 4
+
+priv const LISTENER: u64 = 0
+priv const REFLECTOR: u64 = 1
+
+/// Decides who may use a relay. It is asked between two packets of everybody else, so it must not wait.
+pub shareable service Admission {
+    /// `id` is proven, `token` is what the client's Authorization header bears. Fails with what the client
+    /// is told.
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused };
+    /// Whether one that was admitted may still be here. Asked every second, and after every `answer`.
+    fn stays(id: iroh.EndpointId) -> bool { true }
+    /// Answers an HTTP request that is not about relaying. `None`: there is no such page.
+    fn answer(ask: Ask) -> Option<Reply> { .None }
+}
+
+/// An HTTP request, all of it.
+pub struct Ask {
+    priv rx: std.bytes.Bytes
+    priv head: http.RequestHead
+    priv end: u64
+}
+
+/// `status` as in "404 Not Found".
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: str
+    pub json: str
+}
+
+/// Reads a request that has come in full.
+pub fn Ask.read(raw: str) -> Option<Ask> {
+    let rx = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let scanned: u64 = 0
+    match http.next_head(rx.view_of(), mut scanned) {
+        .Whole { head, end } => .Some(Ask { rx, head, end }),
+        _ => .None,
+    }
+}
+
+pub fn Ask.is_post(a: Ask) -> bool { a.head.method == .Post }
+pub fn Ask.is_get(a: Ask) -> bool { a.head.method == .Get }
+pub fn Ask.path(a: Ask) -> str { http.path(a.rx.view_of(), a.head).clone() }
+/// A header's value, or nothing.
+pub fn Ask.header(a: Ask, name: str) -> str { value_of(a.rx, a.head, name) }
+pub fn Ask.body(a: Ask) -> [u8] from { a } { a.rx.view_of()[a.end..a.rx.len()] }
+
+/// What the query says about `name`, as it stands there.
+pub fn Ask.query(a: Ask, name: str) -> Option<str> {
+    let target = std.bytes.to_str(a.rx.view_span(a.head.target)) ?? ""
+    let at = (target.find("?") ?? target.len() - 1) + 1
+    let pairs = target[at..target.len()].clone().split("&")
+    for pair in pairs { if pair.starts_with("$name=") { return .Some(pair[name.len() + 1..pair.len()].clone()) } }
+    .None
+}
+
+pub struct Refused { pub why: str }
+
+/// Admits these ids, and whoever brings the token. Without either that is nobody.
+pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admission {
+    fn admit(id: iroh.EndpointId, given: Option<str>) fails { Refused } {
+        if ids.contains(id) { return }
+        if token is .Some(t) && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
+        fail Refused { why: "not admitted to this relay" }
+    }
+}
+
+/// PEM text: the certificates, the server's own first and its CA last, and the private key.
+pub struct RelayCert {
+    pub chain: std.bytes.Bytes
+    pub key: std.bytes.Bytes
+}
+
+pub struct RelayServerConfig {
+    pub listen: std.sys.SocketAddr
+    /// The URLs clients know this relay by. A login counts only for one of them. Empty: the address
+    /// it listens on.
+    pub urls: Vec<str> = []
+    /// Without a certificate it speaks http, and only to this machine.
+    pub cert: Option<RelayCert> = .None
+    /// Where a `Reflector` answers beside it.
+    pub reflector: Option<std.sys.SocketAddr> = .None
+    /// Those that are logged in. Beside them `MAX_WAITING` may be on their way in.
+    pub max_clients: u64 = 1_024
+    /// Bytes that may wait for one client. What comes on top is dropped, and QUIC sends it again.
+    pub queue: u64 = 262_144
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Asking, Proving, In, Leaving }
+
+priv linear struct Guest {
+    /// Its token at the poller.
+    n: u64,
+    fd: std.os.Fd,
+    host: Option<std.sys.SocketAddr>,
+    /// None for http, one for https.
+    tls: Vec<quic.TlsPipe>,
+    phase: Phase,
+    /// When it has to be in, or gone. Never once it is in, unless its id has too many connections.
+    due: u64,
+    heard: u64,
+    asked: u64,
+    challenge: [u8; 16],
+    token: Option<str>,
+    /// Zeros until it is in.
+    id: [u8; 32],
+    /// The same, once it is logged in.
+    who: Option<iroh.EndpointId>,
+    rx: std.bytes.Bytes,
+    scanned: u64,
+    /// The start of a message that comes in several frames.
+    part: std.bytes.Bytes,
+    /// What waits for the client, and what of it the socket gets next, sent up to `sealed_at`.
+    tx: std.bytes.Bytes,
+    sealed: std.bytes.Bytes,
+    sealed_at: u64,
+    wants_room: bool,
+    /// Is in `RelayServer.fresh`.
+    fresh: bool,
+    /// Its connection is lent to a `Work`.
+    lent: bool,
+    /// The connections it sent packets to. They hear when it leaves.
+    told: Set<u64>,
+}
+
+pub linear struct RelayServer {
+    pub addr: std.sys.SocketAddr,
+    priv urls: Vec<iroh.RelayUrl>,
+    priv max_clients: u64,
+    priv queue: u64,
+    priv listener: std.os.Fd,
+    priv listening: bool,
+    priv poller: std.sys.Poller,
+    /// One with a certificate.
+    priv tls: Vec<quic.ServerTlsCtx>,
+    priv reflectors: Vec<Reflector>,
+    priv guests: Vec<Guest>,
+    /// Where in `guests` a token's guest is.
+    priv at: Map<u64, u64>,
+    /// The connections of every id by token. The last one gets its packets.
+    priv who: std.SecureMap<Vec<u8>, Vec<u64>>,
+    /// Those with something new to send.
+    priv fresh: Vec<u64>,
+    priv next: u64,
+    priv tick: u64,
+    /// The bytes that came in the round before, which says how many threads the next is worth.
+    priv came: u64,
+}
+
+pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
+{
+    let here = config.listen.text()
+    if config.cert is .None && !here.starts_with("127.") && !here.starts_with("[::1]") { fail iroh.Error.Invalid { why: "a relay without a certificate serves this machine only" } }
+    let tls: Vec<quic.ServerTlsCtx> = Vec.new_linear()
+    errdefer std.Vec.drain_with(move tls) { move t => t.close() }
+    if config.cert is .Some(c) {
+        tls.push_linear(quic.ServerTlsCtx.new(quic.ServerConfig { cert_pem: c.chain.clone(), key_pem: c.key.clone(), alpn: ["http/1.1"] }) catch { e => fail of_quic(e) })
+    }
+    let poller = std.sys.Poll.open() catch { e => fail io(e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let listener = std.sys.Net.listen(config.listen, std.sys.ListenOptions {}) catch { e => fail io(e) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail io(e) }
+    let addr = config.listen.with_port(std.sys.Net.local_port(listener) catch { e => fail io(e) })
+    let reading = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, reading) catch { e => fail io(e) }
+    let urls: Vec<iroh.RelayUrl> = []
+    for url in config.urls { urls.push(iroh.RelayUrl.parse(url)?) }
+    if urls.is_empty() && (here.starts_with("0.0.0.0:") || here.starts_with("[::]:")) { fail iroh.Error.Invalid { why: "a relay on every address needs a URL that clients know it by" } }
+    if urls.is_empty() { urls.push(iroh.RelayUrl.parse("${if config.cert is .None { "http" } else { "https" }}://${addr.text()}")?) }
+    let who = std.SecureMap.new<Vec<u8>, Vec<u64>>() catch { e => fail io(e) }
+    let reflectors: Vec<Reflector> = Vec.new_linear()
+    errdefer std.Vec.drain_with(move reflectors) { move r => r.close() }
+    if config.reflector is .Some(at) {
+        reflectors.push_linear(Reflector.bind(at)?)
+        std.sys.Poll.register_fd(mut poller, reflectors[0].fd.borrow(), std.sys.Token { raw: REFLECTOR }, reading) catch { e => fail io(e) }
+    }
+    RelayServer {
+        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, listener: move listener, listening: true,
+        poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
+        fresh: [], next: 2, tick: 0, came: 0,
+    }
+}
+
+/// Where its `Reflector` answers.
+pub fn RelayServer.reflector(s: RelayServer) -> Option<std.sys.SocketAddr> {
+    if s.reflectors.is_empty_linear() { .None } else { .Some(s.reflectors.view_linear()[0].addr) }
+}
+
+/// Serves what has come, after waiting up to `timeout_ms` for something. Call it in a loop.
+pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
+{
+    let ready: Vec<std.sys.PollEvent> = []
+    // Deadlines are looked at once a second.
+    let wait = if !s.fresh.is_empty() { 0 } else if s.guests.is_empty_linear() && s.listening { timeout_ms } else { std.num.min(timeout_ms, 1_000) }
+    let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(wait * MILLI)) catch { e => fail io(e) }
+    let now = std.sys.Clock.now()
+    let speaking: Vec<u64> = []
+    let knocks = false
+    for event in ready {
+        let n = event.token.raw
+        if n == LISTENER { knocks = true } else if n == REFLECTOR { reflect(s.reflectors[0]) } else { speaking.push(n) }
+    }
+    let done: u64 = 0
+    while done < speaking.len() {
+        let end = std.num.min(done + AT_ONCE, speaking.len())
+        s.receive(speaking[done..end], now)
+        done = end
+    }
+    // Only now, so that no newcomer takes the place of one whose login is here already.
+    if knocks { s.accept_all(now) }
+    if now >= s.tick {
+        s.tick = now + SECOND
+        s.look_after(now)
+    }
+    let fresh = std.mem.replace(mut s.fresh, [])
+    for n in fresh { if s.at.lookup(n) is .Some(i) { s.guests[i].fresh = false } }
+    s.flush(fresh)
+}
+
+/// Ends every connection of an endpoint that may no longer be here.
+pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    for n in s.who.get_cloned(key_of(id.to_bytes())) ?? [] {
+        if s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
+    }
+}
+
+pub fn RelayServer.close(move s: RelayServer) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let RelayServer { listener, poller, tls, reflectors, guests, .. } = move s
+    std.Vec.drain_with(move guests) { move g => let_go(move g) }
+    std.Vec.drain_with(move reflectors) { move r => r.close() }
+    std.Vec.drain_with(move tls) { move t => t.close() }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Why a client is let go. Nobody is told: it hung up, or broke the rules.
+@derive(Copy)
+priv struct Over {}
+
+priv fn key_of(id: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    out.push_bytes(id)
+    out
+}
+
+priv fn let_go(move g: Guest) needs { quic.Native, std.sys.Net } {
+    let Guest { fd, tls, .. } = move g
+    std.Vec.drain_with(move tls) { move pipe => pipe.close() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    for _ in 0..64 {
+        let got = try std.sys.Net.accept_nonblocking(s.listener)
+        match move got {
+            .Ok(fd) => s.welcome(move fd, now),
+            .Err(e) => {
+                if e.kind == .WouldBlock { return }
+                // Out of files, most likely. The poller would report the listener again and again.
+                std.sys.Poll.deregister_fd(mut s.poller, s.listener.borrow()) ?? ()
+                s.listening = false
+                return
+            },
+        }
+    }
+}
+
+/// Whether `host` may have one more that is not logged in. Makes room when nobody may.
+fn RelayServer.has_place(mut s: RelayServer, host: Option<std.sys.SocketAddr>) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let waiting: u64 = 0
+    let same: u64 = 0
+    let first: Option<u64> = .None
+    for g in s.guests.view_linear() {
+        if g.phase == .In { continue }
+        waiting += 1
+        if g.host is .Some(a) && host is .Some(b) && is_one_host(a, b) { same += 1 }
+        first = .Some(std.num.min(first ?? g.n, g.n))
+    }
+    if same >= MAX_OF_HOST && !(host is .Some(a) && is_this_machine(a)) { return false }
+    if waiting >= MAX_WAITING && first is .Some(n) && s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
+    true
+}
+
+priv fn is_this_machine(a: std.sys.SocketAddr) -> bool {
+    let text = a.text()
+    text.starts_with("127.") || text.starts_with("[::1]") || text.starts_with("[::ffff:127.")
+}
+
+priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let n = s.next
+    let tls: Vec<quic.TlsPipe> = Vec.new_linear()
+    let host = quic.peer_of(fd)
+    let ok = s.has_place(host)
+    if ok && !s.tls.is_empty_linear() {
+        let made = try quic.TlsPipe.server(s.tls[0])
+        match move made { .Ok(pipe) => tls.push_linear(move pipe), .Err(_) => ok = false }
+    }
+    if ok { ok = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))) is .Ok(_) }
+    let g = Guest {
+        n, fd: move fd, host, tls: move tls, phase: .Asking, due: now + PROVE_NS, heard: now, asked: 0, challenge: [0u8; 16], token: .None, id: [0u8; 32], who: .None,
+        rx: std.bytes.Bytes.new(), scanned: 0, part: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
+        wants_room: false, fresh: false, lent: false, told: Set.new(),
+    }
+    if !ok {
+        let_go(move g)
+        return
+    }
+    s.next += 1
+    s.at.insert(n, s.guests.len_linear())
+    s.guests.push_linear(move g)
+}
+
+priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let n = s.guests[i].n
+    let id = s.guests[i].id
+    let was_in = s.guests[i].phase == .In
+    let told = std.mem.replace(mut s.guests[i].told, Set.new())
+    std.sys.Poll.deregister_fd(mut s.poller, s.guests[i].fd.borrow()) ?? ()
+    let last = s.guests.len_linear() - 1
+    let popped = try s.guests.pop_linear()
+    let .Ok(tail) = move popped else { return }
+    let _ = s.at.remove(n)
+    if i != last { s.at.insert(tail.n, i) }
+    let_go(if i == last { tail } else { std.mem.replace(mut s.guests[i], move tail) })
+    if !was_in { return }
+    let key = key_of(id)
+    let left = (s.who.get_cloned(key) ?? []).filter { x => x != n }
+    let message = std.bytes.Bytes.new()
+    if left.is_empty() {
+        let _ = s.who.remove(key)
+        iroh.push_gone(mut message, id)
+        for peer in told.items_view() { if s.at.lookup(peer) is .Some(j) { s.say(j, message.view_of()) } }
+        return
+    }
+    // An older connection takes over again, and with it who has to hear when the id leaves.
+    if s.at.lookup(left[left.len() - 1]) is .Some(j) {
+        for peer in told.items_view() { let _ = s.guests[j].told.insert(peer) }
+        iroh.push_replaced(mut message, false)
+        s.say(j, message.view_of())
+    }
+    s.who.insert(key, move left)
+}
+
+/// The connection that gets this id's packets.
+priv fn RelayServer.newest(s: RelayServer, id: [u8; 32]) -> Option<u64> {
+    let .Some(k) = s.who.index_of_slice_opt(id) else { return .None }
+    let all = s.who.values_view()[k]
+    s.at.lookup(all[all.len() - 1])
+}
+
+priv fn RelayServer.refresh(mut s: RelayServer, i: u64) {
+    if s.guests[i].fresh { return }
+    s.guests[i].fresh = true
+    s.fresh.push(s.guests[i].n)
+}
+
+/// Queues a frame, unless too much waits already.
+priv fn RelayServer.queue_frame(mut s: RelayServer, i: u64, opcode: u8, payload: [u8]) {
+    let waiting = s.guests[i].tx.len() + s.guests[i].sealed.len() - s.guests[i].sealed_at
+    if waiting + payload.len() > s.queue { return }
+    http.ws_encode_frame_into(mut s.guests[i].tx, true, opcode, payload, .None)
+    s.refresh(i)
+}
+
+priv fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
+
+/// Deadlines, pings, who has to go, and a listener that had to pause.
+priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, Admission } {
+    if !s.listening {
+        s.listening = (try std.sys.Poll.register_fd(mut s.poller, s.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    }
+    let ping = std.bytes.Bytes.new()
+    iroh.push_ping(mut ping, [0u8; 8])
+    let i = 0
+    while i < s.guests.len_linear() {
+        let late = now >= s.guests[i].due || (s.guests[i].phase == .In && now >= s.guests[i].heard + LOST_NS)
+        let out = s.guests[i].phase == .In && !(s.guests[i].who is .Some(id) && Admission.stays(id))
+        if late || out {
+            // Another one takes its place.
+            s.drop_guest(i)
+            continue
+        }
+        if s.guests[i].phase == .In && now >= s.guests[i].heard + ASK_NS && s.guests[i].asked <= s.guests[i].heard {
+            s.guests[i].asked = now
+            s.say(i, ping.view_of())
+        }
+        i += 1
+    }
+}
+
+/// One connection's reading or writing, which any thread can do. Ciphers and the kernel's copying are most of
+/// a relay's work, and need nothing of the other guests.
+linear struct Work {
+    n: u64,
+    /// Where its guest is, for as long as nobody leaves.
+    i: u64,
+    tls: Vec<quic.TlsPipe>,
+    /// Reading: nothing, and `Guest.rx`. Writing: `Guest.tx` and `Guest.sealed`.
+    from: std.bytes.Bytes,
+    to: std.bytes.Bytes,
+    /// Reading: how much came. Writing: `Guest.sealed_at`.
+    at: u64,
+    writing: bool,
+    /// It was told to leave; what it still says does not matter.
+    deaf: bool,
+    /// Its guest has to go. Only the relay lets it, once it has all of this back.
+    over: bool,
+}
+
+/// Lends out the connections of these guests, each once.
+fn RelayServer.lend(mut s: RelayServer, who: [u64], writing: bool) -> Vec<std.sync.Mutex<Work>> {
+    let all: Vec<std.sync.Mutex<Work>> = Vec.new_linear()
+    for n in who {
+        let .Some(i) = s.at.lookup(n) else { continue }
+        if s.guests[i].lent { continue }
+        s.guests[i].lent = true
+        let tls = std.mem.replace(mut s.guests[i].tls, Vec.new_linear())
+        let from = if writing { std.mem.replace(mut s.guests[i].tx, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
+        let to = if writing { std.mem.replace(mut s.guests[i].sealed, std.bytes.Bytes.new()) } else { std.mem.replace(mut s.guests[i].rx, std.bytes.Bytes.new()) }
+        all.push_linear(std.sync.Mutex.new(Work { n, i, tls: move tls, from: move from, to: move to, at: if writing { s.guests[i].sealed_at } else { 0 }, writing, deaf: s.guests[i].phase == .Leaving, over: false }))
+    }
+    move all
+}
+
+/// Gives a guest its connection back: which one, where it is, `Work.at`, and whether it has to go.
+fn RelayServer.take_back(mut s: RelayServer, move m: std.sync.Mutex<Work>) -> (u64, u64, u64, bool) needs { quic.Native } {
+    let Work { n, i, tls, from, to, at, writing, over, .. } = std.sync.Mutex.into_inner(move m)
+    // Nothing is in its place meanwhile.
+    std.Vec.drain_with(std.mem.replace(mut s.guests[i].tls, move tls)) { move none => none.close() }
+    if writing {
+        s.guests[i].tx = move from
+        s.guests[i].sealed = move to
+        s.guests[i].sealed_at = at
+    } else { s.guests[i].rx = move to }
+    s.guests[i].lent = false
+    (n, i, at, over)
+}
+
+/// How many threads `bytes` are worth. Without ciphers there is too little to share.
+fn RelayServer.hands(s: RelayServer, bytes: u64, works: u64) -> u64 {
+    if s.tls.is_empty_linear() { 1 } else { std.num.min(std.num.min(1 + bytes / WORTH, MOST_HANDS), works) }
+}
+
+/// Reads what these clients said, and does it.
+priv fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Admission }
+{
+    let works = s.lend(who, false)
+    each(works.view_linear(), s.guests.view_linear(), s.hands(s.came, works.len_linear()))
+    s.came = 0
+    let (back, gone): (Vec<u64>, Vec<u64>) = ([], [])
+    std.Vec.drain_with(move works) { move m =>
+        let (n, i, at, over) = s.take_back(move m)
+        s.came += at
+        if at > 0 { s.guests[i].heard = now }
+        if over { gone.push(n) } else { back.push(n) }
+    }
+    for n in back {
+        let .Some(i) = s.at.lookup(n) else { continue }
+        s.refresh(i)
+        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) }
+    }
+    for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
+}
+
+priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
+    if s.guests[i].phase == .Asking { s.read_request(i, now)? }
+    if s.guests[i].phase == .Proving || s.guests[i].phase == .In { s.read_frames(i, now)? }
+}
+
+/// Sends what waits for these clients, as far as their sockets take it.
+fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { quic.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let bytes: u64 = 0
+    for n in who { if s.at.lookup(n) is .Some(i) { bytes += s.guests[i].tx.len() + s.guests[i].sealed.len() - s.guests[i].sealed_at } }
+    let works = s.lend(who, true)
+    each(works.view_linear(), s.guests.view_linear(), s.hands(bytes, works.len_linear()))
+    let gone: Vec<u64> = []
+    std.Vec.drain_with(move works) { move m =>
+        let (n, i, at, over) = s.take_back(move m)
+        if over || !s.wait_for_room(i, at < s.guests[i].sealed.len()) { gone.push(n) }
+    }
+    for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
+}
+
+/// Has the poller say when `i`'s socket takes more, if something waits for it. False if it cannot.
+priv fn RelayServer.wait_for_room(mut s: RelayServer, i: u64, wants: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if s.guests[i].phase == .Leaving && !wants { std.sys.Net.shutdown_write(s.guests[i].fd) ?? () }
+    if wants == s.guests[i].wants_room { return true }
+    s.guests[i].wants_room = wants
+    let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    (try std.sys.Poll.modify_fd(mut s.poller, s.guests[i].fd.borrow(), std.sys.Token { raw: s.guests[i].n }, interest)).is_ok()
+}
+
+/// Has `threads` do these.
+fn each(works: [std.sync.Mutex<Work>], guests: [Guest], threads: u64) needs { quic.Native, std.sys.Net, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.parallel_for(threads) { _ => take_works(works, guests, next) }
+}
+
+/// Does the next that nobody has, until there is none.
+priv fn take_works(works: [std.sync.Mutex<Work>], guests: [Guest], next: std.sync.Atomic<u64>) needs { quic.Native, std.sys.Net } {
+    loop {
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= works.len() { return }
+        works[k].with { mut w => if w.writing { w.write(guests[w.i].fd) } else { w.read(guests[w.i].fd) } }
+    }
+}
+
+priv fn Work.read(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    let got = try std.sys.Net.recv_upto(fd, mut raw, 65_536)
+    match got {
+        .Ok(n) => {
+            w.at = n
+            w.over = n == 0
+        },
+        .Err(e) => { w.over = e.kind != .WouldBlock },
+    }
+    if w.at == 0 || w.deaf { return }
+    if w.tls.is_empty_linear() { w.to.push_bytes(raw) } else { w.over = (try w.tls[0].open(raw, mut w.to)) != .Ok(false) }
+}
+
+priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net } {
+    loop {
+        if w.at == w.to.len() {
+            w.at = 0
+            w.to = std.bytes.Bytes.new()
+            if !w.seal() { w.over = true }
+            if w.to.is_empty() { return }
+        }
+        let sent = try std.sys.Net.send_vectored2(fd, w.to.view_of()[w.at..w.to.len()], b"")
+        match sent {
+            .Ok(n) => { w.at += n },
+            .Err(e) => {
+                if e.kind != .WouldBlock { w.over = true }
+                return
+            },
+        }
+    }
+}
+
+/// Moves all that waits into `to`, which is empty.
+priv fn Work.seal(mut w: Work) -> bool needs { quic.Native } {
+    if w.tls.is_empty_linear() {
+        w.to = std.mem.replace(mut w.from, std.bytes.Bytes.new())
+        return true
+    }
+    let sealed = try w.tls[0].seal(w.from, mut w.to)
+    let .Ok(n) = sealed else { return false }
+    if n == w.from.len() { w.from = std.bytes.Bytes.new() } else { w.from.consume(n) }
+    true
+}
+
+priv fn RelayServer.answer(mut s: RelayServer, i: u64, status: str, headers: str, now: u64) {
+    s.guests[i].tx.push_str("HTTP/1.1 $status\r\n${headers}content-length: 0\r\nconnection: close\r\n\r\n")
+    s.leave(i, now)
+}
+
+priv fn RelayServer.leave(mut s: RelayServer, i: u64, now: u64) {
+    s.guests[i].phase = .Leaving
+    s.guests[i].due = now + LEAVE_NS
+    s.refresh(i)
+}
+
+/// Leaves the request to `Admission` once its body is there.
+priv fn RelayServer.read_page(mut s: RelayServer, i: u64, move rx: std.bytes.Bytes, head: http.RequestHead, end: u64, now: u64) needs { Admission } {
+    if head.chunked || head.content_length > BODY_MAX { return s.answer(i, "413 Content Too Large", "", now) }
+    if rx.len() - end < head.content_length {
+        s.guests[i].rx = move rx
+        s.guests[i].scanned = 0
+        return
+    }
+    let .Some(reply) = Admission.answer(Ask { rx, head, end }) else { return s.answer(i, "404 Not Found", "", now) }
+    s.guests[i].tx.push_str("HTTP/1.1 ${reply.status}\r\ncontent-type: application/json\r\ncontent-length: ${reply.json.len()}\r\nconnection: close\r\n\r\n${reply.json}")
+    s.leave(i, now)
+    s.guests[i].due = now + TAKE_NS
+    // It may have changed who belongs here.
+    s.tick = 0
+}
+
+priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
+    let scanned = s.guests[i].scanned
+    let step = http.next_head(s.guests[i].rx.view_of(), mut scanned, http.ConnLimits { max_head: HEAD_MAX })
+    s.guests[i].scanned = scanned
+    match step {
+        .More => { if s.guests[i].rx.len() > HEAD_MAX { s.answer(i, "431 Request Header Fields Too Large", "", now) } },
+        .Refused { .. } => s.answer(i, "400 Bad Request", "", now),
+        .Whole { head, end } => {
+            let rx = std.mem.replace(mut s.guests[i].rx, std.bytes.Bytes.new())
+            let path = http.path(rx.view_of(), head)
+            if !s.urls.any({ u => u.target() == path || u.probe_target() == path }) { return s.read_page(i, move rx, head, end, now) }
+            if head.method != .Get { s.answer(i, "404 Not Found", "", now) }
+            else if s.urls.any({ u => u.target() == path }) {
+                if !value_of(rx, head, "Sec-WebSocket-Protocol").split(",").any({ p => p.trim() == iroh.RELAY_PROTOCOL }) {
+                    s.answer(i, "426 Upgrade Required", "upgrade: websocket\r\nsec-websocket-protocol: ${iroh.RELAY_PROTOCOL}\r\n", now)
+                    return
+                }
+                let ok = http.is_upgrade_request(rx.view_of(), head) && value_of(rx, head, "Upgrade").eq_ignore_ascii_case("websocket")
+                    && value_of(rx, head, "Sec-WebSocket-Version") == "13"
+                    && http.write_websocket_upgrade(mut s.guests[i].tx, value_of(rx, head, "Sec-WebSocket-Key"), "Sec-WebSocket-Protocol: ${iroh.RELAY_PROTOCOL}\r\n", b"")
+                if !ok {
+                    s.answer(i, "400 Bad Request", "sec-websocket-version: 13\r\n", now)
+                    return
+                }
+                let bearer = value_of(rx, head, "Authorization")
+                if bearer.starts_with("Bearer ") { s.guests[i].token = .Some(bearer[7..bearer.len()].trim()) }
+                let challenge = nonce() catch { std.os.Errno { .. } => fail Over {} }
+                let message = std.bytes.Bytes.new()
+                iroh.push_challenge(mut message, challenge)
+                s.guests[i].challenge = challenge
+                s.guests[i].phase = .Proving
+                s.guests[i].rx.push_bytes(rx.view_of()[end..rx.len()])
+                s.say(i, message.view_of())
+            }
+            else { s.answer(i, "200 OK", "access-control-allow-origin: *\r\n", now) }
+        },
+    }
+}
+
+/// A header's value, or nothing.
+priv fn value_of(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {
+    let span = http.header(rx.view_of(), head, name) catch { std.NotFound {} => { return "" } }
+    std.bytes.to_str(rx.view_span(span)) ?? ""
+}
+
+priv fn RelayServer.read_frames(mut s: RelayServer, i: u64, now: u64) needs { Admission } fails { Over } {
+    let at = 0
+    while s.guests[i].phase != .Leaving {
+        match http.ws_decode_frame(s.guests[i].rx.view_of()[at..s.guests[i].rx.len()], MESSAGE_MAX) {
+            .Incomplete => { break },
+            .TooLarge { .. } | .Malformed => fail Over {},
+            .Frame { frame, consumed } => {
+                at += consumed
+                s.take_frame(i, move frame, now)?
+            },
+        }
+    }
+    // Whoever is silent keeps no buffers.
+    if at == s.guests[i].rx.len() { s.guests[i].rx = std.bytes.Bytes.new() } else { s.guests[i].rx.consume(at) }
+}
+
+priv fn RelayServer.take_frame(mut s: RelayServer, i: u64, move frame: http.WsFrame, now: u64) needs { Admission } fails { Over } {
+    if !frame.masked { fail Over {} }
+    let http.WsFrame { fin, opcode, payload, .. } = move frame
+    if opcode == http.WS_OPCODE_PING {
+        s.queue_frame(i, http.WS_OPCODE_PONG, payload)
+        return
+    }
+    if opcode == http.WS_OPCODE_PONG { return }
+    let begun = !s.guests[i].part.is_empty()
+    // Text and closing end it, and so does a message out of order.
+    if opcode != (if begun { http.WS_OPCODE_CONTINUATION } else { http.WS_OPCODE_BINARY }) { fail Over {} }
+    if fin && !begun { return s.take_message(i, move payload, now)? }
+    if payload.is_empty() || s.guests[i].part.len() + payload.len() > MESSAGE_MAX { fail Over {} }
+    s.guests[i].part.push_bytes(payload)
+    if fin {
+        let whole = std.mem.replace(mut s.guests[i].part, std.bytes.Bytes.new())
+        s.take_message(i, std.bytes.Bytes.into_vec(move whole), now)?
+    }
+}
+
+priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u8>, now: u64) needs { Admission } fails { Over } {
+    if s.guests[i].phase == .Proving { return s.log_in(i, message, now) }
+    match iroh.ClientFrame.decode(message) catch { std.Malformed { .. } => fail Over {} } {
+        .Packets { to } => {
+            let .Some(j) = s.newest(to) else { return }
+            if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
+            iroh.forward(mut message, s.guests[i].id)
+            s.say(j, message)
+            let _ = s.guests[i].told.insert(s.guests[j].n)
+        },
+        .Ping(ping) => {
+            let answer = std.bytes.Bytes.new()
+            iroh.push_pong(mut answer, ping)
+            s.say(i, answer.view_of())
+        },
+        .Pong => (),
+    }
+}
+
+priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u64) needs { Admission } {
+    let answer = std.bytes.Bytes.new()
+    let .Some(id) = iroh.read_login(message, s.guests[i].challenge, s.urls) else {
+        iroh.push_denied(mut answer, "signature invalid")
+        s.say(i, answer.view_of())
+        s.leave(i, now)
+        return
+    }
+    if (try Admission.admit(id, s.guests[i].token)) is .Err(refused) {
+        iroh.push_denied(mut answer, refused.why)
+        s.say(i, answer.view_of())
+        s.leave(i, now)
+        return
+    }
+    let all = s.who.get_cloned(key_of(id.to_bytes())) ?? []
+    // Many may log in within one step, so all but the newest go, not only the first.
+    for k in MAX_OF_ID - 1..all.len() {
+        if s.at.lookup(all[k + 1 - MAX_OF_ID]) is .Some(old) {
+            // Soon, not now: whoever is reading frames counts on nobody moving meanwhile.
+            s.guests[old].due = 0
+            s.tick = 0
+        }
+    }
+    let inside: u64 = 0
+    for g in s.guests.view_linear() { if g.phase == .In && g.due != 0 { inside += 1 } }
+    if inside >= s.max_clients {
+        iroh.push_denied(mut answer, "the relay is full")
+        s.say(i, answer.view_of())
+        s.leave(i, now)
+        return
+    }
+    iroh.push_confirmed(mut answer)
+    s.say(i, answer.view_of())
+    s.guests[i].phase = .In
+    s.guests[i].due = std.u64.MAX
+    s.guests[i].token = .None
+    s.guests[i].id = id.to_bytes()
+    s.guests[i].who = .Some(id)
+    if s.newest(s.guests[i].id) is .Some(older) {
+        answer.clear()
+        iroh.push_replaced(mut answer, true)
+        s.say(older, answer.view_of())
+    }
+    let key = key_of(s.guests[i].id)
+    all.push(s.guests[i].n)
+    s.who.insert(key, move all)
+}

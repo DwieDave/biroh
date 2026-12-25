@@ -1,0 +1,223 @@
+/// `Wire` against a relay and a proxy in memory.
+namespace iroh.live
+
+priv const TESTDATA_URL: str = "https://127.0.0.1:1"
+
+priv fn server_pipe(mut into: Vec<quic.TlsPipe>) needs { quic.Native, std.sys.Fs } fails { quic.Error } {
+    let c = https()
+    let .Some(cert) = c.cert else { return }
+    let ctx = quic.ServerTlsCtx.new(quic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: ["http/1.1"] })?
+    defer ctx.close()
+    into.push_linear(quic.TlsPipe.server(ctx)?)
+}
+
+priv const HELLO: str = "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"
+
+/// A proxy at 127.0.0.1:2, with TLS or not.
+priv fn by_proxy(tls: bool) -> Option<iroh.Proxy> { .Some(iroh.Proxy { tls, host: "127.0.0.1", port: 2, hello: HELLO.clone() }) }
+
+/// What the relay said when it was told "hello", through a proxy that answers `yes`, or why not. `bit`
+/// bytes arrive at a time.
+priv fn talk_through(url: str, by: Option<iroh.Proxy>, trusts_proxy: bool, yes: str, bit: u64) -> str needs { quic.Native, std.sys.Fs, std.test.Asserts } fails { quic.Error, iroh.Error, std.Malformed, Broken } {
+    let pin: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
+    let to = iroh.RelayUrl.parse(url)?
+    let w = wire_new(to, if to.tls { .Some(pin) } else { .None }, by, if trusts_proxy { .Some(pin) } else { .None })?
+    defer w.close()
+    let (outer, inner): (Vec<quic.TlsPipe>, Vec<quic.TlsPipe>) = (Vec.new_linear(), Vec.new_linear())
+    defer Vec.drain_with(move outer) { move p => p.close() }
+    defer Vec.drain_with(move inner) { move p => p.close() }
+    if by is .Some(p) && p.tls { server_pipe(mut outer)? }
+    if to.tls { server_pipe(mut inner)? }
+    let (said, heard, asked) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let open = by is .None
+    let told = false
+    let answered = false
+    for _ in 0..40 {
+        if !told { told = w.write(b"hello")? == 5 }
+        assert open || !told
+        let there = std.bytes.Bytes.new()
+        w.take(mut there)?
+        // The proxy's end, then the relay's.
+        let (plain, back) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        if outer.is_empty_linear() { plain.push_bytes(there.view_of()) } else { let _ = outer[0].open(there, mut plain)? }
+        if !open {
+            asked.push_bytes(plain.view_of())
+            plain.clear()
+            if by is .Some(p) && asked.len() > 0 {
+                assert asked.view_of() == std.bytes.of_str(p.hello)
+                back.push_str(yes)
+                open = true
+            }
+        }
+        if inner.is_empty_linear() { heard.push_bytes(plain.view_of()) } else { let _ = inner[0].open(plain, mut heard)? }
+        if !answered && heard.view_of() == b"hello" {
+            answered = true
+            if inner.is_empty_linear() { back.push_str("welcome") } else { let _ = inner[0].seal(b"welcome", mut back)? }
+        }
+        if !inner.is_empty_linear() { let _ = inner[0].seal(b"", mut back)? }
+        let raw = std.bytes.Bytes.new()
+        if outer.is_empty_linear() { raw.push_bytes(back.view_of()) } else {
+            let _ = outer[0].seal(back, mut raw)?
+        }
+        let at: u64 = 0
+        while at < raw.len() {
+            let end = std.num.min(at + bit, raw.len())
+            let _ = w.feed(raw.view_of()[at..end], mut said)?
+            at = end
+        }
+    }
+    said.to_str()?
+}
+
+priv fn why_over(tls: bool, yes: str) -> str needs { quic.Native, std.sys.Fs, std.test.Asserts } fails { quic.Error, iroh.Error, std.Malformed } {
+    talk_through(TESTDATA_URL, by_proxy(tls), false, yes, 65_536) catch { Broken { why } => why.clone(), _ => ? }
+}
+
+test "a wire carries data with TLS or none, straight, through a proxy, and through one with TLS" {
+    provide { quic.Native, std.sys.SystemFs } {
+        let yes = "HTTP/1.1 200 OK\r\n\r\n"
+        for url in [TESTDATA_URL, "http://127.0.0.1:1"] {
+            for bit in [1u64, 7, 65_536] {
+                assert talk_through(url, .None, false, yes, bit)? == "welcome"
+                assert talk_through(url, by_proxy(false), false, yes, bit)? == "welcome"
+                assert talk_through(url, by_proxy(true), true, yes, bit)? == "welcome"
+            }
+        }
+    }
+}
+
+test "a proxy that nobody vouches for, or that refuses, is told apart from the relay" {
+    provide { quic.Native, std.sys.SystemFs } {
+        assert why_over(true, "")? == "the proxy 127.0.0.1:2 failed at TLS: self-signed certificate in certificate chain"
+        assert why_over(false, "HTTP/1.1 403 No\r\n\r\n")? == "the proxy 127.0.0.1:2 refused: HTTP/1.1 403 No"
+    }
+}
+
+/// Knows this machine and nobody else.
+priv layer OnlyHere: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { if host == "127.0.0.1" { [host.clone()] } else { [] } }
+}
+
+/// Moves what is there from one socket to the other. False at the end.
+priv fn pass(from: std.os.Fd, to: std.os.Fd) -> bool needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(from, mut some, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => { return true }, std.sys.IoError { .. } => 0 }
+    if n == 0 { return false }
+    let sent: u64 = 0
+    while sent < n {
+        sent += std.sys.Net.send_vectored2(to, some.view_of()[sent..n], b"") catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, std.sys.IoError { .. } => { return false } }
+    }
+    true
+}
+
+/// A proxy for one client. It leads to the relay in `relays` whatever it is asked for, and says what that was.
+priv fn be_proxy(relays: std.sync.Channel<Up>, up: std.sync.Channel<std.sys.SocketAddr>, asked: std.sync.Channel<str>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(up)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = up.try_send(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?))
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let head = std.bytes.Bytes.new()
+    while !head.view_of().ends_with(b"\r\n\r\n") { if std.sys.Net.recv_upto(client, mut head, 1)? == 0 { return } }
+    let _ = asked.try_send(head.to_str() ?? "")
+    let .Ok(relay) = try std.sync.Channel.recv(relays) else { return }
+    let far = std.sys.Net.connect(relay.relay, .None)?
+    defer std.sys.Net.close_quiet(move far)
+    std.sys.Net.send(client, b"HTTP/1.1 200 OK\r\n\r\n")?
+    std.sys.Net.set_nonblocking(client, true)?
+    std.sys.Net.set_nonblocking(far, true)?
+    while !stop.load(.Acquire) && pass(client, far) && pass(far, client) { std.tasks.sleep(std.time.millis(1)) ?? () }
+}
+
+priv fn serve_as(url: str, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } {
+    defer std.sync.Channel.close(up)
+    let bound = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), urls: [url.clone()] })
+    let .Ok(relay) = move bound else { return }
+    defer relay.close()
+    let _ = up.try_send(Up { relay: relay.addr, reflector: .None })
+    while !stop.load(.Acquire) { if (try relay.step(5)) is .Err(_) { return } }
+}
+
+test "an endpoint reaches its relay through the proxy, which alone looks up the relay's name" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let proxy_up = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer std.sync.Channel.release(move proxy_up)
+        let asked = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move asked)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve_as("http://relay.example", up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let passing = fork { be_proxy(up, proxy_up, asked, stop)? }
+            defer passing.cancel()
+            let proxy = iroh.Proxy { host: "127.0.0.1", port: proxy_up.recv()?.port(), hello: "CONNECT relay.example:80 HTTP/1.1\r\nHost: relay.example:80\r\n\r\n" }
+            provide { OnlyHere } {
+                provide { Live } {
+                    let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://relay.example", proxy: .Some(proxy.clone()) }) })?
+                    defer iroh.Endpoint.close(at) ?? ()
+                    let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+                }
+            }
+            assert asked.recv()? == proxy.hello
+        }
+    }
+}
+
+/// A proxy that lets nobody through: it answers one client with `no` and hangs up.
+priv fn refuse_one(up: std.sync.Channel<std.sys.SocketAddr>, no: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(up)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = up.try_send(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?))
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let head = std.bytes.Bytes.new()
+    while !head.view_of().ends_with(b"\r\n\r\n") { if std.sys.Net.recv_upto(client, mut head, 1)? == 0 { return } }
+    std.sys.Net.send(client, std.bytes.of_str(no))?
+}
+
+test "an endpoint says why its proxy did not let it through, and lives on without the relay" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks } {
+        let cases: Vec<(str, str, iroh.TunnelError)> = [
+            ("HTTP/1.1 407 Who \x1b]0;are\x07 you\r\nContent-Length: 0\r\n\r\n", "refused: HTTP/1.1 407 Who ]0;are you", .Refused { status: 407, line: "HTTP/1.1 407 Who ]0;are you" }),
+            ("HTTP/1.1 503 ${"é".repeat(5_000)}\r\n\r\n", "refused: ${iroh.tidy("HTTP/1.1 503 ${"é".repeat(5_000)}")}", .Refused { status: 503, line: iroh.tidy("HTTP/1.1 503 ${"é".repeat(5_000)}") }),
+            ("", "hung up before it answered", .Ended), ("SSH-2.0-x\r\n\r\n", "does not speak HTTP", .NotHttp),
+        ]
+        for (no, why, fault) in cases {
+            let up = std.sync.Channel.new<std.sys.SocketAddr>(1)
+            defer std.sync.Channel.release(move up)
+            scope {
+                let proxy = fork { refuse_one(up, no)? }
+                defer proxy.cancel()
+                let port = up.recv()?.port()
+                provide { Live } {
+                    // The texts below are whole: the login is in none of them.
+                    let way = iroh.Proxy { host: "127.0.0.1", port, hello: "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n" }
+                    let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1", proxy: .Some(way) }) })?
+                    defer iroh.Endpoint.close(at) ?? ()
+                    let told = wait_for(at, { e => e is .RelayFailed { .. } })?
+                    assert told == .RelayFailed { why: iroh.tidy("the proxy 127.0.0.1:$port $why"), proxy: .Some(fault.clone()) }
+                    assert iroh.Endpoint.address(at)?.relay == .None
+                }
+            }
+        }
+    }
+}
+
+test "a relay's token never goes through a proxy in the clear" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let at = bind_as(0x34, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        defer iroh.Endpoint.close(at) ?? ()
+        let relay = iroh.Relay { url: "http://127.0.0.1:1", token: .Some("t"), proxy: by_proxy(false) }
+        let no: iroh.Error = .Invalid { why: "a relay token needs https" }
+        assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()) })) == .Err(no.clone())
+        assert (try iroh.Endpoint.set_relay(at, .Some(relay.clone()))) == .Err(no.clone())
+        relay.url = "https://127.0.0.1:1"
+        iroh.Endpoint.set_relay(at, .Some(relay))?
+    }
+}

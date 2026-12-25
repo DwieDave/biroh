@@ -1,0 +1,150 @@
+namespace iroh
+
+priv const ALPN: str = "test/1"
+
+priv fn bound(seed: u8, config: Config) -> Binding needs { Endpoint } fails { Error } {
+    let key = SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    Endpoint.bind(key, config)?
+}
+
+priv fn listening() -> Config { Config { alpns: [ALPN], listen: [std.sys.SocketAddr.localhost(0)] } }
+
+priv fn relayed(url: str) -> Config { Config { alpns: [ALPN], relay: .Some(Relay { url: url.clone() }) } }
+
+/// Two connected endpoints: (dialler, its connection, listener, its connection).
+priv fn pair() -> (Binding, Conn, Binding, Conn) needs { Endpoint } fails { Error } {
+    let a = bound(1, listening())?
+    let b = bound(2, listening())?
+    let ours = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+    let up = Endpoint.next(a, 0)?
+    assert up == .Some(Event.Connected { conn: ours, peer: Endpoint.address(b)?.id, alpn: ALPN, incoming: false })
+    let .Some(.Connected { conn: theirs, peer, alpn, incoming }) = Endpoint.next(b, 0)? else { fail .Io { why: "nobody came" } }
+    assert peer == Endpoint.address(a)?.id && alpn == ALPN && incoming
+    (a, ours, b, theirs)
+}
+
+priv fn read_all(s: Stream) -> (str, bool) needs { Endpoint } fails { Error } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let r = Endpoint.read(s, mut got, 1000)?
+        if r.fin || r.len == 0 { return (got.to_str() ?? "not text", r.fin) }
+    }
+}
+
+test "two endpoints talk on a stream, both ways" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, ours, b, _) = pair()?
+        let s = Endpoint.open(ours)?
+        assert Endpoint.next(b, 0)? == .None
+        assert Endpoint.write(s, "ping")? == 4
+        Endpoint.finish(s)?
+        let .Some(.Opened { stream: t }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert Endpoint.next(b, 0)? == .Some(Event.Readable { stream: t })
+        assert read_all(t)? == ("ping", true)
+        assert Endpoint.write(t, "pong")? == 4
+        assert Endpoint.next(a, 0)? == .Some(Event.Readable { stream: s })
+        assert read_all(s)? == ("pong", false)
+        // Readable comes again for new bytes after a read found nothing.
+        assert Endpoint.write(t, "!")? == 1
+        assert Endpoint.next(a, 0)? == .Some(Event.Readable { stream: s })
+        assert (try Endpoint.write(s, "more")) == .Err(Error.NotOpen)
+    }
+}
+
+test "a full stream cuts writes short until the reader makes room" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, ours, b, _) = pair()?
+        let s = Endpoint.open(ours)?
+        let big = std.bytes.Bytes.zeroed(TEST_WINDOW + 10)
+        assert Endpoint.write(s, big.view_of())? == TEST_WINDOW
+        assert Endpoint.write(s, "x")? == 0
+        let .Some(.Opened { stream: t }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert Endpoint.next(a, 0)? == .None
+        let got = std.bytes.Bytes.new()
+        assert Endpoint.read(t, mut got, 100)? == Read { len: 100, fin: false }
+        assert Endpoint.next(a, 0)? == .Some(Event.Writable { stream: s })
+        assert Endpoint.write(s, big.view_of())? == 100
+    }
+}
+
+test "reset and stop reach the other side with their codes" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (_, ours, b, _) = pair()?
+        let s = Endpoint.open(ours)?
+        let _ = Endpoint.write(s, "half")?
+        Endpoint.reset(s, 7)?
+        let .Some(.Opened { stream: t }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        let got = std.bytes.Bytes.new()
+        assert (try Endpoint.read(t, mut got, 10)) == .Err(Error.Reset { code: 7 })
+        Endpoint.stop(s, 9)?
+        assert (try Endpoint.write(t, "answer")) == .Err(Error.Stopped { code: 9 })
+    }
+}
+
+test "closing tells the peer why and kills both handles" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, ours, b, theirs) = pair()?
+        let s = Endpoint.open(ours)?
+        let _ = Endpoint.write(s, "lost")?
+        Endpoint.close_conn(ours, 2, "enough")?
+        assert Endpoint.next(b, 0)? == .Some(Event.Closed { conn: theirs, why: .ByPeer { code: 2, reason: "enough" } })
+        assert Endpoint.next(b, 0)? == .None && Endpoint.next(a, 0)? == .None
+        assert (try Endpoint.open(ours)) == .Err(Error.NotOpen)
+        assert (try Endpoint.open(theirs)) == .Err(Error.NotOpen)
+        assert (try Endpoint.write(s, "x")) == .Err(Error.NotOpen)
+        assert (try Endpoint.close_conn(theirs, 0, "")) is .Err(.NotOpen)
+    }
+}
+
+test "closing a binding closes its connections" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, _, b, theirs) = pair()?
+        Endpoint.close(a)?
+        assert Endpoint.next(b, 0)? == .Some(Event.Closed { conn: theirs, why: .ByPeer { code: 0, reason: "" } })
+        assert (try Endpoint.next(a, 0)) == .Err(Error.NotOpen)
+    }
+}
+
+/// Why a dial from `a` failed.
+priv fn dial_fails(a: Binding, to: EndpointAddr, alpn: str) -> str needs { Endpoint } fails { Error } {
+    let conn = Endpoint.connect(a, to, alpn)?
+    match Endpoint.next(a, 0)? {
+        .Some(.Closed { conn: c, why: .Lost { why } }) => if c == conn { why.clone() } else { "another connection" },
+        .Some(.Closed { conn: c, why: .NoProtocol }) => if c == conn { "no common protocol" } else { "another connection" },
+        _ => "it did not fail",
+    }
+}
+
+test "a dial that cannot work says so" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, listening())?
+        let b = bound(2, listening())?
+        let there = Endpoint.address(b)?
+        assert dial_fails(a, there, "other/1")? == "no common protocol"
+        // The right address with an id nobody there has.
+        let nobody = SecretKey.from_bytes([3; 32])
+        defer nobody.wipe()
+        assert dial_fails(a, EndpointAddr { id: nobody.id(), direct: there.direct.clone() }, ALPN)? == "timed out"
+        assert dial_fails(a, EndpointAddr { id: there.id, direct: [std.sys.SocketAddr.localhost(1)] }, ALPN)? == "timed out"
+        assert Endpoint.next(b, 0)? == .None
+        assert (try Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)) is .Err(.Invalid { .. })
+        assert (try Endpoint.connect(a, Endpoint.address(a)?, ALPN)) is .Err(.Invalid { .. })
+        Endpoint.close(b)?
+        assert dial_fails(a, there, ALPN)? == "timed out"
+    }
+}
+
+test "relayed endpoints meet on a shared relay, and follow a change of it" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, relayed("https://one.example/"))?
+        let b = bound(2, relayed("https://two.example/"))?
+        let there = Endpoint.address(b)?
+        assert dial_fails(a, EndpointAddr { id: there.id, relay: .Some("https://one.example/") }, ALPN)? == "timed out"
+        Endpoint.set_relay(b, .Some(Relay { url: "https://one.example/" }))?
+        let .Some(.Address(moved)) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert moved.relay == .Some("https://one.example/") && moved == Endpoint.address(b)?
+        let conn = Endpoint.connect(a, moved, ALPN)?
+        assert Endpoint.next(a, 0)? == .Some(Event.Connected { conn, peer: moved.id, alpn: ALPN, incoming: false })
+    }
+}

@@ -1,0 +1,190 @@
+/// Endpoint identity: an Ed25519 key pair, its text forms, and signatures, as iroh 1.7 has them.
+namespace iroh
+
+/// Why text or bytes are not a key.
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// 64 characters that are not all lowercase hex digits.
+    BadHex,
+    /// Text of the length of a base32 key that does not decode.
+    BadBase32,
+    /// Text of any other length.
+    BadLength,
+    /// 32 bytes that are not a point on the curve.
+    BadKey,
+}
+
+/// The public key an endpoint is known and dialled by. Every value is a point on the curve.
+@derive(Copy, Eq, Hash, Ord)
+pub struct EndpointId {
+    priv key: [u8; 32],
+}
+
+/// Shows 64 lowercase hex digits, the form iroh prints.
+impl Show for EndpointId {
+    fn show(id: EndpointId, mut s: str) { s.push(std.enc.hex_32(id.key)) }
+}
+
+/// The same 64 digits in quotes.
+impl std.Json for EndpointId {
+    fn to_json(id: EndpointId, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, std.enc.hex_32(id.key)) }
+    fn from_json(bytes: [u8], mut at: u64) -> EndpointId fails { std.json.Bad } { EndpointId.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EndpointId fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        EndpointId.parse(text) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "an endpoint id", found: .Str } }
+    }
+    fn absent() -> EndpointId fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "an endpoint id", found: .Null } }
+}
+
+/// Takes a public key, refusing bytes that are not a point.
+pub fn EndpointId.from_bytes(bytes: [u8; 32]) -> EndpointId fails { KeyError } {
+    if !is_point(bytes) { fail .BadKey }
+    EndpointId { key: bytes }
+}
+
+/// Parses 64 lowercase hex digits, or 52 characters of unpadded base32 in either case.
+pub fn EndpointId.parse(text: str) -> EndpointId fails { KeyError } {
+    EndpointId.from_bytes(parse_key(text)?)?
+}
+
+/// Parses the z-base-32 form iroh uses in DNS names.
+pub fn EndpointId.from_z32(text: str) -> EndpointId fails { KeyError } {
+    let standard = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let at = Z32.find(text[i..i + 1]) catch { NotFound => fail .BadBase32 }
+        standard.push_byte(B32.byte(at))
+    }
+    EndpointId.from_bytes(decode_b32(standard.view_of())?)?
+}
+
+pub fn EndpointId.to_bytes(id: EndpointId) -> [u8; 32] { id.key }
+
+pub fn EndpointId.to_z32(id: EndpointId) -> str {
+    let out = ""
+    let standard = std.enc.base32_str(id.key, .StandardNoPad)
+    for i in 0..standard.len() {
+        let b = standard.byte(i)
+        let at = (if b >= 'A' { b - 'A' } else { b - '2' + 26 }).to_u64()
+        out.push(Z32[at..at + 1])
+    }
+    out
+}
+
+/// The first five bytes in hex, for logs. Not unique: never compare or look up by it.
+pub fn EndpointId.short(id: EndpointId) -> str { std.enc.hex_str(id.key[0..5]) }
+
+/// Whether `signature` is this endpoint's over `message`.
+///
+/// Refuses everything iroh's strict check refuses, and also keys outside the prime-order group,
+/// which no honestly made key is.
+pub fn EndpointId.verify(id: EndpointId, message: [u8], signature: [u8]) -> bool {
+    // R of small order. With a prime-order key only the identity can pass std's equation.
+    if signature.len() == 64 && signature[0] == 1 && signature[31] & 0x7f == 0 && all_zero(signature[1..31]) { return false }
+    std.crypto.ed25519_verify_bytes(id.key, message, signature) is .Valid
+}
+
+/// An endpoint's private key. Wiped by `SecretKey.wipe`, which must be called once.
+pub linear struct SecretKey {
+    priv seed: std.crypto.Secret<[u8; 32]>,
+}
+
+pub fn SecretKey.generate() -> SecretKey needs { std.sys.Random } fails { std.os.Errno } {
+    SecretKey { seed: std.crypto.Secret.ed25519_keygen()? }
+}
+
+/// Copies the key in; the caller's array stays as it is.
+pub fn SecretKey.from_bytes(seed: [u8; 32]) -> SecretKey {
+    SecretKey { seed: std.crypto.Secret.new(seed) }
+}
+
+/// Parses the text forms `EndpointId.parse` takes.
+pub fn SecretKey.parse(text: str) -> SecretKey fails { KeyError } {
+    SecretKey.from_bytes(parse_key(text)?)
+}
+
+/// The raw key, for storing it. The copy is the caller's to wipe.
+pub fn SecretKey.to_bytes(key: SecretKey) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let seed = key.seed.expose_bytes()
+    for i in 0..32 { out[i] = seed[i] }
+    out
+}
+
+/// The id other endpoints know this one by.
+pub fn SecretKey.id(key: SecretKey) -> EndpointId { EndpointId { key: key.seed.ed25519_public() } }
+
+pub fn SecretKey.sign(key: SecretKey, message: [u8]) -> [u8; 64] { key.seed.ed25519_sign_bytes(message) }
+
+pub fn SecretKey.wipe(move key: SecretKey) {
+    let SecretKey { seed } = move key
+    seed.wipe()
+}
+
+priv const B32: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+priv const Z32: str = "ybndrfg8ejkmcpqxot1uwisza345h769"
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+priv fn parse_key(text: str) -> [u8; 32] fails { KeyError } {
+    if text.len() == 64 {
+        if !std.enc.is_lower_hex(text) { fail .BadHex }
+        let out: [u8; 32] = [0u8; 32]
+        let _ = std.enc.hex_decode(text, mut out) catch { std.Malformed { .. } => fail .BadHex }
+        return out
+    }
+    if text.len() != 52 { fail .BadLength }
+    let upper = std.bytes.Bytes.with_capacity(52)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        upper.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    decode_b32(upper.view_of())?
+}
+
+priv fn decode_b32(text: [u8]) -> [u8; 32] fails { KeyError } {
+    let raw = std.enc.base32_decode_vec(text, .StandardNoPad) catch { std.Malformed { .. } => fail .BadBase32 }
+    if raw.len() != 32 { fail .BadLength }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+// std decodes points only inside its signature check, so whether one exists is worked out here:
+// x² = (y² - 1) / (dy² + 1) has a root exactly when (y² - 1)(dy² + 1) is 0 or a square mod p.
+// Public keys only: none of this runs in constant time.
+
+priv const TOP: u64 = 0x7fff_ffff_ffff_ffff
+priv const P: [u64; 4] = [0xffff_ffff_ffff_ffed, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, TOP]
+priv const P_LESS_1: [u64; 4] = [0xffff_ffff_ffff_ffec, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, TOP]
+priv const D: [u64; 4] = [0x75eb_4dca_1359_78a3, 0x0070_0a4d_4141_d8ab, 0x8cc7_4079_7779_e898, 0x5203_6cee_2b6f_fe73]
+
+/// a * b + c mod 2p, near enough for further products: 2²⁵⁶ is 38 mod p.
+priv fn mul_add(a: uint.U256, b: uint.U256, c: uint.U256) -> uint.U256 {
+    let wide = uint.U256.mul_add_wide(a, b, c)
+    while !wide.high_u256().is_zero() {
+        wide = uint.U256.mul_add_wide(wide.high_u256(), uint.U256.from_u64(38), wide.low_u256())
+    }
+    wide.low_u256()
+}
+
+priv fn is_point(bytes: [u8; 32]) -> bool {
+    let raw = bytes
+    raw[31] = raw[31] & 0x7f
+    let y = uint.U256.from_le_bytes(raw)
+    let zero = uint.U256.from_u64(0)
+    let one = uint.U256.from_u64(1)
+    let yy = mul_add(y, y, zero)
+    let n = mul_add(mul_add(yy, one, uint.U256.from_limbs(P_LESS_1)), mul_add(yy, uint.U256.from_limbs(D), one), zero)
+    // n^((p - 1) / 2), whose exponent 2²⁵⁴ - 10 is 254 bits, all set but bits 0 and 3.
+    let r = one
+    for i in 0..254 {
+        r = mul_add(r, r, zero)
+        if i != 250 && i != 253 { r = mul_add(r, n, zero) }
+    }
+    let r = r.rem(uint.U256.from_limbs(P)) catch { std.DivByZero => return false }
+    r == zero || r == one
+}

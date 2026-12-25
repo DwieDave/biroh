@@ -1,0 +1,11 @@
+/// Measures the parts of a connection by themselves.
+Package {
+    name: "iroh_speed"
+    version: "0.1.0"
+    entry: "iroh_speed.main"
+    deps: [
+        Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
+        Dep { name: "iroh.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    ]
+}

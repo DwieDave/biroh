@@ -1,0 +1,12 @@
+/// `iroh.Endpoint` over the network. Links ngtcp2 and OpenSSL through `quic`.
+Package {
+    name: "iroh.live"
+    version: "0.1.0"
+    // No symbols of its own: it only passes on `quic`'s.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
+        Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

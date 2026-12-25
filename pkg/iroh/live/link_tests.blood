@@ -1,0 +1,82 @@
+/// How a link waits for the address of its relay, with made-up time.
+namespace iroh.live
+
+priv fn asked(notes: Vec<Note>) -> u64 { notes.filter({ n => n is .LookUp { host } && host == "relay.example" }).len() }
+
+priv fn downs(notes: Vec<Note>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in notes { if n is .Down { why } { out.push(why.clone()) } }
+    out
+}
+
+test "a relay's name is asked for once, waited for with a bound, and the pause counts from the answer" {
+    provide { std.sys.Host, quic.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let l = link_new(iroh.Relay { url: "http://relay.example:1" })?
+        defer link_close(move l, mut poller)
+        let notes: Vec<Note> = []
+        for at in [0u64, 1, 9] { link_step(mut l, mut poller, key, at * SECOND, mut notes) }
+        assert asked(notes) == 1 && notes.len() == 1
+        // The resolver is stuck: said, but not asked again, however long it takes.
+        for at in 10..60 { link_step(mut l, mut poller, key, at * SECOND, mut notes) }
+        assert asked(notes) == 1
+        let said = downs(notes)
+        assert said.len() >= 2 && said.all({ why => why == "looking up the relay relay.example takes too long" })
+        // Somebody else's answer changes nothing.
+        link_found(mut l, "other.example", ["127.0.0.1"])
+        assert l.asked
+
+        // No such name. The pause starts now, not when it was asked for.
+        notes.clear()
+        link_found(mut l, "relay.example", [])
+        link_step(mut l, mut poller, key, 100 * SECOND, mut notes)
+        assert downs(notes) == ["no address for the relay relay.example"] && l.due > 100 * SECOND
+        link_step(mut l, mut poller, key, l.due - 1, mut notes)
+        assert asked(notes) == 0
+        link_step(mut l, mut poller, key, l.due, mut notes)
+        assert asked(notes) == 1
+
+        // An answer after we gave up still counts.
+        link_step(mut l, mut poller, key, 200 * SECOND, mut notes)
+        assert l.stage == .Waiting && l.asked
+        link_found(mut l, "relay.example", ["127.0.0.1"])
+        link_step(mut l, mut poller, key, 201 * SECOND, mut notes)
+        assert l.homes.len() == 1 && !l.asked && !l.named
+    }
+}
+
+test "an address needs no lookup" {
+    provide { std.sys.Host, quic.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        for url in ["http://127.0.0.1:1", "http://[::1]:1"] {
+            let l = link_new(iroh.Relay { url: url.clone() })?
+            defer link_close(move l, mut poller)
+            let notes: Vec<Note> = []
+            link_step(mut l, mut poller, key, 0, mut notes)
+            assert asked(notes) == 0 && l.homes.len() == 1 && l.stage != .Naming
+        }
+    }
+}
+
+test "no mask comes twice" {
+    provide { std.sys.Host, quic.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let l = link_new(iroh.Relay { url: "http://127.0.0.1:1" })?
+        defer link_close(move l, mut poller)
+        let seen: Set<u32> = Set.new()
+        // More than the system gives at once.
+        for _ in 0..200 {
+            let m = link_mask(mut l)?
+            let _ = seen.insert(m[0].to_u32() << 24 | m[1].to_u32() << 16 | m[2].to_u32() << 8 | m[3].to_u32())
+        }
+        // By chance two of 200 are alike once in 200,000 runs.
+        assert seen.len() >= 199
+    }
+}

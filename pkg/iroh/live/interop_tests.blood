@@ -1,0 +1,236 @@
+/// Against iroh itself: the Rust peer in `pkg/iroh/interop`, on 127.0.0.1 only. Its keys are fixed.
+/// Without its binary these tests pass without having tested anything: `blood test` knows no skip. The
+/// first one says so, which only `--show-output` shows. Name the binary in `IROH_INTEROP`, and it has to be there.
+namespace iroh.live
+
+priv const PEER: str = "pkg/iroh/interop/target/release/iroh-interop"
+priv const NET: str = "interop/1"
+
+priv fn peer_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("IROH_INTEROP") ?? PEER.clone()
+    if std.sys.Fs.exists(path) ?? false { .Some(path) } else { .None }
+}
+
+test "the Rust peer is there, or the tests against iroh are skipped" {
+    provide { std.sys.Host } {
+        let there = peer_path() is .Some(_)
+        assert there || std.sys.Env.var("IROH_INTEROP") is .None
+        if !there {
+            std.sys.Stdio.eprintln("SKIPPED the tests against iroh: no Rust peer at $PEER, README.md says how to build it")
+        }
+    }
+}
+
+priv fn spawn(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Reads what the peer prints until a line starts with `word`; the rest of that line.
+priv fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    for _ in 0..50 {
+        let text = seen.to_str()?
+        for line in text.lines() {
+            if line.starts_with("$word ") { return line[word.len() + 1..line.len()].clone() }
+        }
+        let _ = child.read_stdout_within(mut seen, 200_000_000) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, e => fail e }
+    }
+    fail std.NotFound {}
+}
+
+priv fn id_of(seed: u8) -> iroh.EndpointId {
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    let id = key.id()
+    key.wipe()
+    id
+}
+
+priv fn bind_as(seed: u8, config: iroh.Config) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    iroh.Endpoint.bind(key, config)?
+}
+
+/// Waits for an event `want` takes, for at most ten seconds.
+priv fn wait_for(at: iroh.Binding, want: |iroh.Event| -> bool) -> iroh.Event needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    for _ in 0..100 {
+        if iroh.Endpoint.next(at, 100)? is .Some(event) && want(event) { return event }
+    }
+    fail std.NotFound {}
+}
+
+/// Opens a stream, says `text`, and returns what comes back.
+priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.Endpoint } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let stream = iroh.Endpoint.open(conn)?
+    let bytes = std.bytes.of_str(text)
+    let sent = iroh.Endpoint.write(stream, bytes)?
+    if sent != bytes.len() { fail std.NotFound {} }
+    iroh.Endpoint.finish(stream)?
+    let got = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        let r = iroh.Endpoint.read(stream, mut got, 65_536)?
+        if r.fin { return got.to_str()? }
+        if r.len == 0 { let _ = iroh.Endpoint.next(at, 100)? }
+    }
+    fail std.NotFound {}
+}
+
+/// How to reach the Rust peer.
+@derive(Copy, Eq)
+priv enum By { Udp, Relay, TlsRelay }
+
+/// Why the relay at `url` does not get us as a client.
+priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone(), ca_sha256 }) })?
+    let said = wait_for(at, { e => e is .RelayFailed { .. } || e is .Address(_) })?
+    iroh.Endpoint.close(at)?
+    if said is .RelayFailed { why, .. } { why.clone() } else { "it let us in" }
+}
+
+/// Dials the Rust peer and talks to it. True when it went through, or when there is no peer to try it with.
+priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+    let .Some(path) = peer_path() else { return true }
+    let relayed = by != .Udp
+    let args: Vec<str> = ["serve"]
+    if relayed { args.push("--relay") }
+    if by == .TlsRelay { args.push("--tls") }
+    let child = spawn(path, args)?
+    defer child.abort()
+    let seen = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?) catch { _ => fail std.NotFound {} }
+    let to = iroh.EndpointAddr { id }
+    let config = iroh.Config { alpns: [NET.clone()] }
+    if relayed {
+        let url = said(mut child, mut seen, "relay")?
+        to.relay = .Some(url.clone())
+        let pin: Option<[u8; 32]> = .None
+        if by == .TlsRelay {
+            let sha256: [u8; 32] = [0u8; 32]
+            let _ = std.enc.hex_decode(said(mut child, mut seen, "pin")?, mut sha256)?
+            pin = .Some(sha256)
+            provide { Live } {
+                assert refusal(url, .Some([7u8; 32]))? == "TLS with ${iroh.RelayUrl.parse(url)?.authority()} failed: certificate not trusted"
+                assert refusal(url, .None)? == "TLS with ${iroh.RelayUrl.parse(url)?.authority()} failed: self-signed certificate in certificate chain"
+            }
+        }
+        config.relay = .Some(iroh.Relay { url, ca_sha256: pin })
+    } else {
+        to.direct.push(std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?)
+        config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?)
+    }
+    provide { Live } {
+        let at = bind_as(0x33, config)?
+        if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
+
+        // Another id at the same address must be refused.
+        let wrong = iroh.EndpointAddr { id: id_of(0x77), relay: to.relay.clone(), direct: to.direct.clone() }
+        if !relayed {
+            let bad = iroh.Endpoint.connect(at, wrong, NET)?
+            let end = wait_for(at, { e => e.is_of(bad) })?
+            assert end is .Closed { why: .Lost { why: "TLS 1.3 handshake or verification failed" }, .. }
+        }
+
+        let conn = iroh.Endpoint.connect(at, to, NET)?
+        let up = wait_for(at, { e => e.is_of(conn) })?
+        assert up == .Connected { conn, peer: id, alpn: NET.clone(), incoming: false }
+        assert echo(at, conn, "hello from blood")? == "hello from blood"
+        let long = std.text.repeat("0123456789abcdef", 6_000)
+        assert echo(at, conn, long)? == long
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+        iroh.Endpoint.close(at)?
+    }
+    assert said(mut child, mut seen, "accepted")? == "${id_of(0x33)} $NET"
+    said(mut child, mut seen, "closed")?.contains("bye")
+}
+
+/// Has the Rust peer dial `at` the way `how` says, and echoes what it says.
+priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { iroh.Endpoint, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+    let here = iroh.Endpoint.address(at)?
+    let args: Vec<str> = ["connect", std.text.show(here.id)]
+    for word in how { args.push(word.clone()) }
+    let caller = spawn(path, args)?
+    defer caller.abort()
+    let up = wait_for(at, { e => e is .Connected { .. } })?
+    assert up is .Connected { incoming: true, .. }
+    let opened = wait_for(at, { e => e is .Opened { .. } })?
+    if opened is .Opened { stream } {
+        let got = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            let r = iroh.Endpoint.read(stream, mut got, 65_536)?
+            if r.fin { break }
+            if r.len == 0 { let _ = iroh.Endpoint.next(at, 100)? }
+        }
+        assert got.to_str()? == "hello from rust"
+        assert iroh.Endpoint.write(stream, got.view_of())? == got.len()
+        iroh.Endpoint.finish(stream)?
+        let end = wait_for(at, { e => e is .Closed { .. } })?
+        assert end is .Closed { why: .ByPeer { code: 0, reason: "done" }, .. }
+    }
+    let seen = std.bytes.Bytes.new()
+    assert said(mut caller, mut seen, "connected")? == std.text.show(here.id)
+    assert said(mut caller, mut seen, "echo")? == "hello from rust"
+    true
+}
+
+/// Lets the Rust peer dial us, and echoes what it says. True as for `dial`.
+priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+    let .Some(path) = peer_path() else { return true }
+    // The relay runs inside a serving peer.
+    let host = spawn(path, ["serve", "--relay"])?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let url = said(mut host, mut heard, "relay")?
+    let config = iroh.Config { alpns: [NET.clone()] }
+    if relayed { config.relay = .Some(iroh.Relay { url: url.clone() }) } else { config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?) }
+    provide { Live } {
+        let at = bind_as(0x33, config)?
+        if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
+        assert take_call(at, path, if relayed { ["--relay", url.clone()] } else { ["--addr", iroh.Endpoint.address(at)?.direct[0].text()] })?
+        iroh.Endpoint.close(at)?
+    }
+    true
+}
+
+test "dials iroh through a relay" {
+    provide { std.sys.Host, quic.Native } { assert dial(.Relay)? }
+}
+
+test "dials iroh through an https relay with a pinned CA, and no other" {
+    provide { std.sys.Host, quic.Native } { assert dial(.TlsRelay)? }
+}
+
+/// Whether a link takes this relay.
+priv fn takes(move relay: iroh.Relay) -> bool needs { quic.Native } {
+    let r = try links_to(.Some(move relay))
+    match move r {
+        .Ok(links) => {
+            drop_unopened(move links)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "a token leaves this machine only over https, and only https has a CA to pin" {
+    provide { quic.Native } {
+        let token: Option<str> = .Some("secret")
+        assert takes(iroh.Relay { url: "https://relay.example/", token: token.clone(), ca_sha256: .Some([7u8; 32]) })
+        assert takes(iroh.Relay { url: "http://127.0.0.1:80/", token: token.clone() })
+        assert !takes(iroh.Relay { url: "http://relay.example/", token: move token })
+        assert takes(iroh.Relay { url: "http://relay.example/" })
+        assert !takes(iroh.Relay { url: "http://relay.example/", ca_sha256: .Some([7u8; 32]) })
+    }
+}
+
+test "dials iroh directly, and refuses another id" {
+    provide { std.sys.Host, quic.Native } { assert dial(.Udp)? }
+}
+
+test "iroh dials us through a relay" {
+    provide { std.sys.Host, quic.Native } { assert answer(true)? }
+}
+
+test "iroh dials us directly" {
+    provide { std.sys.Host, quic.Native } { assert answer(false)? }
+}

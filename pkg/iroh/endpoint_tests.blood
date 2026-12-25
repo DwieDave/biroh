@@ -1,0 +1,7 @@
+/// Tests for what endpoints share.
+namespace iroh
+
+test "what somebody else says is short, and steers no terminal" {
+    assert tidy("\x1b]0;owned\x07no\r\nroom\u{9b}2J") == "]0;ownednoroom2J"
+    assert tidy("é".repeat(1_000)) == "é".repeat(128)
+}

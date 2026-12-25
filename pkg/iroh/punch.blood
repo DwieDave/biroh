@@ -1,0 +1,207 @@
+/// Finding a direct path between two connected endpoints. This is our own protocol, not iroh's; an
+/// endpoint that does not take part stays on the relay.
+///
+/// Inside the encrypted connection each side sends the other an `Offer`: where it may be reached, and
+/// a secret for probes. Then both send `Probe`s to all of those addresses over UDP. One that is
+/// answered works both ways. Probes say where to try and nothing else: QUIC tests the path itself
+/// before it uses it, and every packet on it is encrypted for the same two endpoints.
+namespace iroh
+
+pub const OFFER_MAX: u64 = 8
+// Both are on the wire: other bytes here, and endpoints of older versions find no direct path to ours any more.
+priv const OFFER_MAGIC: str = "ff-offer"
+priv const PROBE_MAGIC: str = "ff-probe"
+priv const PROBE_LEN: u64 = 41
+
+/// What makes a probe for us recognizable (`tag`, visible to all) and genuine (`secret`, never sent
+/// outside the encrypted connection).
+@derive(Copy, Eq)
+pub struct ProbeKey {
+    pub tag: u64
+    pub secret: [u8; 32]
+}
+
+@derive(Eq)
+pub struct Offer {
+    pub key: ProbeKey
+    pub addrs: Vec<std.sys.SocketAddr>
+}
+
+/// Addresses after the first `OFFER_MAX` are left out.
+pub fn Offer.encode(o: Offer) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(OFFER_MAGIC)
+    out.push_u64_be(o.key.tag)
+    out.push_bytes(o.key.secret)
+    let n = std.num.min(o.addrs.len(), OFFER_MAX)
+    out.push_byte(n.to_u8())
+    for i in 0..n {
+        push_ip(mut out, o.addrs[i].ip())
+        out.push_u16_be(o.addrs[i].port())
+    }
+    out
+}
+
+pub fn Offer.decode(message: [u8]) -> Offer fails { std.Malformed } {
+    let r = Reader { at: 0 }
+    if r.take(message, 8)? != std.bytes.of_str(OFFER_MAGIC) { fail std.Malformed { at: 0 } }
+    let tag = std.bytes.load_u64_be(r.take(message, 8)?, 0)
+    let secret = bytes32(r.take(message, 32)?)
+    let n = r.take(message, 1)?[0].to_u64()
+    if n > OFFER_MAX { fail std.Malformed { at: 0 } }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for _ in 0..n {
+        let ip = r.ip(message)?
+        let port = r.take(message, 2)?
+        addrs.push(std.sys.SocketAddr.from_ip(ip, std.bytes.load_u16_be(port, 0)))
+    }
+    if r.at != message.len() { fail std.Malformed { at: 0 } }
+    Offer { key: ProbeKey { tag, secret }, addrs }
+}
+
+/// `number` counts up, so an old answer cannot pass for a new one.
+@derive(Copy, Eq, Show)
+pub struct Probe {
+    pub answer: bool
+    pub number: u64
+}
+
+/// A probe for the holder of `key`: 41 bytes.
+pub fn Probe.encode(p: Probe, key: ProbeKey) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(PROBE_MAGIC)
+    out.push_u64_be(key.tag)
+    out.push_byte(if p.answer { 1 } else { 0 })
+    out.push_u64_be(p.number)
+    let mac = std.hash.blake3_keyed(key.secret, out.view_of())
+    out.push_bytes(mac[0..16])
+    out
+}
+
+/// Whose probe a packet is, by tag; `.None` for one that is no probe.
+pub fn Probe.tag(packet: [u8]) -> Option<u64> {
+    if packet.len() != PROBE_LEN || packet[0..8] != std.bytes.of_str(PROBE_MAGIC) { return .None }
+    .Some(std.bytes.load_u64_be(packet, 8))
+}
+
+/// Fails for a probe that was not made with `key`.
+pub fn Probe.decode(packet: [u8], key: ProbeKey) -> Probe fails { std.Malformed } {
+    if Probe.tag(packet) != .Some(key.tag) || packet[16] > 1 { fail std.Malformed { at: 0 } }
+    let mac = std.hash.blake3_keyed(key.secret, packet[0..25])
+    let differ: u8 = 0
+    for i in 0..16 { differ = differ | (mac[i] ^ packet[25 + i]) }
+    if differ != 0 { fail std.Malformed { at: 0 } }
+    Probe { answer: packet[16] == 1, number: std.bytes.load_u64_be(packet, 17) }
+}
+
+priv const STUN_COOKIE: u32 = 0x2112_A442
+
+/// Asks a reflector which address our packets come from: a STUN binding request (RFC 5389).
+pub fn push_address_request(mut out: std.bytes.Bytes, id: [u8; 12]) {
+    out.push_u16_be(0x0001)
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_COOKIE)
+    out.push_bytes(id)
+}
+
+/// The reflector's answer to `packet`, which came from `from`. `.None` for anything but a plain
+/// request: attributes are neither needed nor read.
+pub fn answer_address_request(packet: [u8], from: std.sys.SocketAddr) -> Option<std.bytes.Bytes> {
+    if packet.len() != 20 || std.bytes.load_u64_be(packet, 0) != 0x0001_0000_2112_A442 { return .None }
+    let ip = masked(from.ip(), packet)
+    let value = std.bytes.Bytes.new()
+    push_ip(mut value, ip)
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0x0101)
+    out.push_u16_be((value.len() + 7).to_u16())
+    out.push_bytes(packet[4..20])
+    out.push_u16_be(0x0020)
+    out.push_u16_be((value.len() + 3).to_u16())
+    out.push_byte(0)
+    out.push_byte(value.view_of()[0])
+    out.push_u16_be(from.port() ^ 0x2112)
+    out.push_bytes(value.view_of()[1..value.len()])
+    .Some(out)
+}
+
+/// The address in a reflector's answer to request `id`.
+pub fn read_address_answer(packet: [u8], id: [u8; 12]) -> Option<std.sys.SocketAddr> {
+    if packet.len() < 20 || std.bytes.load_u32_be(packet, 4) != STUN_COOKIE || packet[0] != 1 || packet[1] != 1 || packet[8..20] != id { return .None }
+    let at: u64 = 20
+    while at + 4 <= packet.len() {
+        let kind = std.bytes.load_u16_be(packet, at)
+        let len = std.bytes.load_u16_be(packet, at + 2).to_u64()
+        let body = at + 4
+        if body + len > packet.len() { return .None }
+        if kind == 0x0020 && len >= 8 {
+            let port = std.bytes.load_u16_be(packet, body + 2) ^ 0x2112
+            let r = Reader { at: body + 4 }
+            let ip = try r.ip_of(packet[0..body + len], packet[body + 1])
+            let .Ok(plain) = ip else { return .None }
+            return .Some(std.sys.SocketAddr.from_ip(masked(plain, packet), port))
+        }
+        // Attributes are padded to four bytes.
+        at = body + (len + 3) / 4 * 4
+    }
+    .None
+}
+
+/// XORs an address with the cookie and id at bytes 4 to 20 of a STUN message.
+priv fn masked(ip: std.sys.IpAddr, message: [u8]) -> std.sys.IpAddr {
+    match ip {
+        .V4(a) => .V4(std.sys.Ipv4Addr.from_bits(a.bits() ^ STUN_COOKIE)),
+        .V6(a) => {
+            let b = a.octets()
+            for i in 0..16 { b[i] = b[i] ^ message[4 + i] }
+            .V6(std.sys.Ipv6Addr.from_octets(b))
+        },
+    }
+}
+
+/// STUN's family number, then the address.
+priv fn push_ip(mut out: std.bytes.Bytes, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(a) => {
+            out.push_byte(1)
+            out.push_bytes(a.octets())
+        },
+        .V6(a) => {
+            out.push_byte(2)
+            out.push_bytes(a.octets())
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Reader { at: u64 }
+
+priv fn Reader.take(mut r: Reader, message: [u8], n: u64) -> Vec<u8> fails { std.Malformed } {
+    if message.len() - r.at < n { fail std.Malformed { at: 0 } }
+    r.at += n
+    let out: Vec<u8> = []
+    for b in message[r.at - n..r.at] { out.push(b) }
+    out
+}
+
+priv fn Reader.ip(mut r: Reader, message: [u8]) -> std.sys.IpAddr fails { std.Malformed } {
+    let family = r.take(message, 1)?[0]
+    r.ip_of(message, family)?
+}
+
+priv fn Reader.ip_of(mut r: Reader, message: [u8], family: u8) -> std.sys.IpAddr fails { std.Malformed } {
+    if family == 1 {
+        let b = r.take(message, 4)?
+        return .V4(std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]]))
+    }
+    if family != 2 { fail std.Malformed { at: 0 } }
+    let b = r.take(message, 16)?
+    let o: [u8; 16] = [0u8; 16]
+    for i in 0..16 { o[i] = b[i] }
+    .V6(std.sys.Ipv6Addr.from_octets(o))
+}
+
+priv fn bytes32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = b[i] }
+    out
+}

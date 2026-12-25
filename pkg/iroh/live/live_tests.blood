@@ -1,0 +1,289 @@
+/// One task waits on an endpoint while others use it.
+namespace iroh.live
+
+/// `listen_to` with a poller of its own.
+priv fn work_at(at: iroh.Binding, out: std.sync.Channel<iroh.Event>, over: std.sync.Channel<iroh.Error>) needs { iroh.Endpoint, std.sys.Poll } {
+    let lent = try iroh.Endpoint.lend(at)
+    let .Ok(poller) = move lent else { return }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+    loop {
+        let went = try iroh.Endpoint.work(at, mut poller, mut events, mut ready, 60_000_000_000)
+        for e in events { let _ = out.try_send(e.clone()) }
+        if went is .Err(e) {
+            let _ = over.try_send(e.clone())
+            return
+        }
+    }
+}
+
+/// Passes on what `at` has to tell, and at last why it can wait no more. Each wait is far longer than the
+/// test may take.
+priv fn listen_to(at: iroh.Binding, by_work: bool, out: std.sync.Channel<iroh.Event>, over: std.sync.Channel<iroh.Error>) needs { iroh.Endpoint, std.sys.Poll } {
+    if by_work { return work_at(at, out, over) }
+    loop {
+        let got = try iroh.Endpoint.next(at, 60_000)
+        match got {
+            .Ok(.Some(event)) => {
+                let _ = out.try_send(event.clone())
+            },
+            .Ok(.None) => (),
+            .Err(e) => {
+                let _ = over.try_send(e.clone())
+                return
+            },
+        }
+    }
+}
+
+priv fn soon(events: std.sync.Channel<iroh.Event>, want: |iroh.Event| -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..400 {
+        while events.try_recv() is .Ok(event) { if want(event) { return true } }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    false
+}
+
+/// Takes what comes until nothing has for a tenth of a second.
+priv fn until_quiet(events: std.sync.Channel<iroh.Event>) {
+    while std.sync.Channel.recv_timeout(events, 100_000_000).is_ok() {}
+}
+
+test "what another task asks for is done while one waits" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live } {
+        for by_work in [false, true] { asked_by_others(by_work)? }
+    }
+}
+
+priv fn asked_by_others(by_work: bool) needs { iroh.Endpoint, std.sys.Poll, std.tasks.Tasks, std.test.Asserts } fails { iroh.Error, std.sync.ChannelClosed } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let a = bind_as(0x33, config)?
+    let b = bind_as(0x77, config)?
+    let (of_a, of_b) = (std.sync.Channel.new<iroh.Event>(0), std.sync.Channel.new<iroh.Event>(0))
+    let over = std.sync.Channel.new<iroh.Error>(0)
+    defer std.sync.Channel.release(move over)
+    defer std.sync.Channel.release(move of_a)
+    defer std.sync.Channel.release(move of_b)
+    scope {
+        let first = fork { listen_to(a, by_work, of_a, over) }
+        defer first.cancel()
+        let second = fork { listen_to(b, by_work, of_b, over) }
+        defer second.cancel()
+        // Whatever happens, both waits end.
+        defer iroh.Endpoint.close(a) ?? ()
+        defer iroh.Endpoint.close(b) ?? ()
+        // Both wait by the end of this, with nothing to wake up for.
+        until_quiet(of_a)
+        until_quiet(of_b)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert soon(of_a, { e => e is .Connected { incoming: false, .. } })
+        assert soon(of_b, { e => e is .Connected { incoming: true, .. } })
+        until_quiet(of_a)
+        until_quiet(of_b)
+        let stream = iroh.Endpoint.open(conn)?
+        assert iroh.Endpoint.write(stream, "hello")? == 5
+        assert soon(of_b, { e => e is .Readable { .. } })
+        // A close ends the wait.
+        iroh.Endpoint.close(a)?
+        assert over.recv()? == iroh.Error.NotOpen
+        assert soon(of_b, { e => e is .Closed { why: .ByPeer { .. }, .. } })
+        iroh.Endpoint.close(b)?
+        assert over.recv()? == iroh.Error.NotOpen
+    }
+}
+
+test "an app's socket and the endpoint end the same wait" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let a = bind_as(0x33, config)?
+        let b = bind_as(0x77, config)?
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let poller = iroh.Endpoint.lend(a)?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let (ours, theirs) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move ours)
+        defer std.sys.Net.close_quiet(move theirs)
+        let mine = std.sys.Token { raw: iroh.WAKE + 1 }
+        std.sys.Poll.register_fd(mut poller, ours.borrow(), mine, std.sys.Interest.of(.Readable))?
+        let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+        let _ = std.sys.Net.send(theirs, b"k")?
+        while ready.is_empty() { iroh.Endpoint.work(a, mut poller, mut events, mut ready, 5_000_000_000)? }
+        assert ready.len() == 1 && ready[0].token == mine
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(ours, mut got, 10)? == 1
+        let key = iroh.Endpoint.open(conn)?
+        assert iroh.Endpoint.write(key, got)? == 1
+        // Sends it, and nothing of the app's own is left to tell.
+        iroh.Endpoint.work(a, mut poller, mut events, mut ready, 0)?
+        assert ready.is_empty()
+        let echo = iroh.Stream { conn: iroh.Conn { raw: 0 }, raw: 0 }
+        for _ in 0..1_000 {
+            if iroh.Endpoint.next(b, 5)? is .Some(.Readable { stream }) {
+                echo = stream
+                break
+            }
+            // QUIC may hold a packet back for a moment. Its timer then has the endpoint work again.
+            iroh.Endpoint.work(a, mut poller, mut events, mut ready, 0)?
+        }
+        assert ready.is_empty()
+        say(echo, "back")?
+        // The same goes for b.
+        while !events.any({ e => e is .Readable { .. } }) {
+            let _ = iroh.Endpoint.next(b, 0)?
+            iroh.Endpoint.work(a, mut poller, mut events, mut ready, 5_000_000)?
+        }
+        got.clear()
+        assert iroh.Endpoint.read(key, mut got, 10)?.len == 4 && ready.is_empty()
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+/// Runs both until the relay has `count` guests, and `a` said whether it is there.
+priv fn until_guests(mut relay: RelayServer, a: iroh.Binding, mut poller: std.sys.Poller, count: u64) -> bool
+    needs { iroh.Endpoint, quic.Native, Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error }
+{
+    let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+    let told = false
+    for _ in 0..5_000 {
+        relay.step(0)?
+        iroh.Endpoint.work(a, mut poller, mut events, mut ready, 1_000_000)?
+        if events.any({ e => e is .Address(x) && x.relay.is_some() == (count > 0) }) { told = true }
+        if told && relay.guests.len_linear() == count { return true }
+    }
+    false
+}
+
+test "whoever drives the endpoint hangs up a relay that was changed, and comes back to it" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) })?
+        defer relay.close()
+        let to = iroh.Relay { url: "http://${relay.addr.text()}" }
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(to.clone()) })?
+        let poller = iroh.Endpoint.lend(a)?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        assert until_guests(mut relay, a, mut poller, 1)?
+        for _ in 0..3 {
+            iroh.Endpoint.set_relay(a, .None)?
+            assert until_guests(mut relay, a, mut poller, 0)?
+            iroh.Endpoint.set_relay(a, .Some(to.clone()))?
+            assert until_guests(mut relay, a, mut poller, 1)?
+        }
+        iroh.Endpoint.close(a)?
+    }
+}
+
+/// One turn of `work`, with what it had to tell added to `told`.
+priv fn work_once(at: iroh.Binding, mut poller: std.sys.Poller, mut told: Vec<iroh.Event>) needs { iroh.Endpoint } fails { iroh.Error } {
+    let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+    iroh.Endpoint.work(at, mut poller, mut events, mut ready, 1_000_000)?
+    for e in events { told.push(e.clone()) }
+}
+
+test "a direct connection lives while the relay's name is being looked up, and the answer brings the relay" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
+        let probe = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) })?
+        let port = probe.addr.port()
+        probe.close()
+        let url = "http://localhost:$port"
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(port), urls: [url.clone()] })?
+        defer relay.close()
+        let here = std.sys.SocketAddr.localhost(0)
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url }), listen: [here] })?
+        let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], listen: [here] })?
+        let poller = iroh.Endpoint.lend(a)?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let told: Vec<iroh.Event> = []
+        for _ in 0..1_000 {
+            if told.any({ e => e is .LookUp { .. } }) { break }
+            work_once(a, mut poller, mut told)?
+        }
+        assert told.len() == 1 && told[0] == iroh.Event.LookUp { host: "localhost" }
+        // Nobody answers. The connection comes up all the same, and carries.
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let arrived = false
+        let sent = false
+        for _ in 0..5_000 {
+            work_once(a, mut poller, mut told)?
+            if iroh.Endpoint.next(b, 1)? is .Some(.Readable { .. }) { arrived = true }
+            if arrived { break }
+            if !sent && told.any({ e => e is .Connected { .. } }) {
+                say(iroh.Endpoint.open(conn)?, "hello")?
+                sent = true
+            }
+        }
+        assert arrived && !told.any({ e => e is .Closed { .. } })
+        iroh.Endpoint.found(a, "localhost", ["127.0.0.1"])?
+        assert until_guests(mut relay, a, mut poller, 1)?
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "streams nobody reads do not hold up the others" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let a = bind_as(0x33, config)?
+        let b = bind_as(0x77, config)?
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        // More than a connection could hold if its limit were not the sum of its streams'.
+        let block = std.bytes.Bytes.zeroed(1_048_576)
+        for _ in 0..20 {
+            let stuck = iroh.Endpoint.open(conn)?
+            for _ in 0..4 { let _ = iroh.Endpoint.write(stuck, block)? }
+        }
+        // Until nothing moves any more.
+        for _ in 0..200 { let _ = both(a, b, 0, { _, _ => false })? }
+        let line = iroh.Endpoint.open(conn)?
+        say(line, "still here")?
+        let theirs = iroh.Stream { conn: iroh.Conn { raw: 0 }, raw: 0 }
+        let came = both(a, b, 5_000, { at, e => at == b && e is .Readable { stream } && stream.raw == line.raw })?
+        if came is .Some(.Readable { stream }) { theirs = stream }
+        assert came is .Some(_) && hear(a, b, theirs, 10, 5_000)? == "still here"
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "a stream that was read fast holds no more than another once nobody reads it" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let a = bind_as(0x33, config)?
+        let b = bind_as(0x77, config)?
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let ours = iroh.Endpoint.open(conn)?
+        let block = std.bytes.Bytes.zeroed(1_048_576)
+        let sent = iroh.Endpoint.write(ours, block)?
+        let came = both(a, b, 5_000, { at, e => at == b && e is .Readable { .. } })?
+        let .Some(.Readable { stream: theirs }) = came else { fail std.NotFound {} }
+        let (got, read) = (std.bytes.Bytes.new(), 0u64)
+        while read < 32 * block.len() {
+            sent += iroh.Endpoint.write(ours, block)?
+            let _ = both(a, b, 0, { _, _ => false })?
+            got.clear()
+            read += iroh.Endpoint.read(theirs, mut got, 4 * block.len())?.len
+        }
+        // Until nothing moves any more.
+        for _ in 0..200 {
+            sent += iroh.Endpoint.write(ours, block)?
+            let _ = both(a, b, 0, { _, _ => false })?
+        }
+        // What b holds, and as much again that a keeps to send it once more.
+        assert sent - read <= 3 * STREAM_ROOM
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "a peer without our protocol is told apart from one that is not there" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let b = bind_as(0x77, iroh.Config { alpns: ["other/1"], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let end = both(a, b, 5_000, { _, e => e is .Closed { .. } })?
+        assert end == .Some(iroh.Event.Closed { conn, why: .NoProtocol })
+    }
+}

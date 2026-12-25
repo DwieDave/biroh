@@ -1,0 +1,163 @@
+namespace iroh
+
+// The frames are the ones iroh-relay 1.7.0's own tests pin (protos/relay.rs), the URLs those of
+// iroh-base 1.7.0's (relay_url.rs).
+
+priv const KEY_42: str = "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+priv const HELLO: str = "48656c6c6f20576f726c6421"
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn id_2a() -> [u8; 32] {
+    let key = SecretKey.from_bytes([42; 32])
+    defer key.wipe()
+    key.id().to_bytes()
+}
+
+priv fn canonical(url: str) -> str { try { RelayUrl.parse(url)?.canonical() } catch { Error.Invalid { .. } => "refused", e => std.text.show(e) } }
+
+test "relay URLs get one spelling" {
+    assert canonical("https://relay.example.com") == "https://relay.example.com/"
+    assert canonical("wss://Relay.Example.COM.:443/") == "https://relay.example.com/"
+    assert canonical("ws://relay.example.com:80") == "http://relay.example.com/"
+    assert canonical("https://user:pw@relay.example.com/a?q=1#f") == "https://relay.example.com/a/"
+    assert canonical("https://relay.example.com:8443/a/") == "https://relay.example.com:8443/a/"
+    assert canonical("https://Bücher.example/") == "https://xn--bcher-kva.example/"
+    assert canonical("http://[0:0::1]:3340/") == "http://[::1]:3340/"
+    assert canonical("http://127.0.0.1:3340") == "http://127.0.0.1:3340/"
+    for bad in ["https://./", "https://relay.example.com../", "foo://relay.example.com/", "relay.example.com", "", "http://", "http://:80/", "http://a:65536/", "http://[::1/", "http://a b/"] {
+        assert canonical(bad) == "refused"
+    }
+}
+
+test "a relay URL says where to open the socket" {
+    let u = RelayUrl.parse("http://127.0.0.1:3340/base")?
+    assert !u.tls && u.authority() == "127.0.0.1:3340" && u.target() == "/base/relay"
+    let v = RelayUrl.parse("https://relay.example.com")?
+    assert v.tls && v.port() == 443 && v.authority() == "relay.example.com" && v.target() == "/relay"
+}
+
+test "frames from the relay decode as iroh encodes them" {
+    let id = id_2a()
+    assert std.enc.hex_32(id) == KEY_42
+    assert RelayFrame.decode(unhex("08$KEY_42"))? == RelayFrame.Gone(id)
+    assert RelayFrame.decode(unhex("092a2a2a2a2a2a2a2a"))? == RelayFrame.Ping([42; 8])
+    assert RelayFrame.decode(unhex("0a2a2a2a2a2a2a2a2a"))? == RelayFrame.Pong([42; 8])
+    assert RelayFrame.decode(unhex("0c0000000a00000014"))? == RelayFrame.Restarting { wait_ms: 10, try_ms: 20 }
+    assert RelayFrame.decode(unhex("0d01"))? == RelayFrame.Replaced
+    assert RelayFrame.decode(unhex("0d02"))? == RelayFrame.RateLimited
+    assert RelayFrame.decode(unhex("0d00"))? == RelayFrame.Other
+    let one = unhex("06${KEY_42}03$HELLO")
+    assert RelayFrame.decode(one)? == RelayFrame.Packets { from: id, ecn: 3, segment: 0, at: 34 }
+    assert std.text.from_utf8_slice(one[34..one.len()])? == "Hello World!"
+    let batch = unhex("07${KEY_42}030006$HELLO")
+    assert RelayFrame.decode(batch)? == RelayFrame.Packets { from: id, ecn: 3, segment: 6, at: 36 }
+    assert std.text.from_utf8_slice(batch[36..batch.len()])? == "Hello World!"
+    assert RelayFrame.decode(unhex("00${"07".repeat(16)}"))? == RelayFrame.Challenge([7; 16])
+    assert RelayFrame.decode(unhex("02"))? == RelayFrame.Confirmed
+    assert RelayFrame.decode(unhex("03026e6f"))? == RelayFrame.Denied { why: "no" }
+}
+
+test "frames to the relay are the bytes iroh expects" {
+    let out = std.bytes.Bytes.new()
+    push_packet(mut out, id_2a(), 3, "Hello World!")
+    assert std.enc.hex_str(out.view_of()) == "04${KEY_42}03$HELLO"
+    out.clear()
+    push_packets(mut out, id_2a(), 3, 6, "Hello World!")
+    assert std.enc.hex_str(out.view_of()) == "05${KEY_42}030006$HELLO"
+    out.clear()
+    push_pong(mut out, [42; 8])
+    assert std.enc.hex_str(out.view_of()) == "0a2a2a2a2a2a2a2a2a"
+}
+
+test "cut-off and unknown frames never trap" {
+    assert (try RelayFrame.decode(b"")) is .Err(_)
+    for tag in 0..=255 {
+        for len in 0..40 {
+            let message: Vec<u8> = [tag.to_u8()]
+            for _ in 0..len { message.push(0xff) }
+            if (try RelayFrame.decode(message)) is .Ok(.Packets { at, .. }) { assert at <= message.len() }
+        }
+    }
+    assert RelayFrame.decode(b"\x63abc")? == RelayFrame.Other
+}
+
+/// Whether the relay at `url` takes this signature for the challenge of sevens.
+priv fn signed(id: EndpointId, signature: [u8], url: str) -> bool {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes([7u8; 16])
+    text.push_str(url)
+    id.verify(std.hash.blake3_derive_key("iroh-relay handshake v3 challenge signature", text.view_of()), signature)
+}
+
+test "a login signs the challenge for this relay only" {
+    let key = SecretKey.from_bytes([42; 32])
+    defer key.wipe()
+    let here = RelayUrl.parse("ws://127.0.0.1:3340")?
+    let out = std.bytes.Bytes.new()
+    push_login(mut out, key, [7; 16], here)
+    let sent = out.view_of()
+    assert sent.len() == 98 && sent[0] == 1 && sent[33] == 64
+    assert std.enc.hex_str(sent[1..33]) == KEY_42
+    assert signed(key.id(), sent[34..98], "http://127.0.0.1:3340/")
+    assert !signed(key.id(), sent[34..98], "http://127.0.0.1:3341/")
+}
+
+test "the relay's own frames come back out of the client's decoder" {
+    let out = std.bytes.Bytes.new()
+    push_challenge(mut out, [7; 16])
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Challenge([7; 16])
+    out.clear()
+    push_confirmed(mut out)
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Confirmed
+    out.clear()
+    push_denied(mut out, "no")
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Denied { why: "no" }
+    out.clear()
+    push_denied(mut out, "é".repeat(100))
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Denied { why: "é".repeat(63) }
+    out.clear()
+    push_gone(mut out, id_2a())
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Gone(id_2a())
+    out.clear()
+    push_ping(mut out, [42; 8])
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Ping([42; 8])
+    out.clear()
+    push_replaced(mut out, true)
+    assert RelayFrame.decode(out.view_of())? == RelayFrame.Replaced
+}
+
+test "the relay passes a client's packets on under the sender's id" {
+    let one = unhex("04${KEY_42}03$HELLO")
+    assert ClientFrame.decode(one)? == ClientFrame.Packets { to: id_2a() }
+    forward(mut one, [9; 32])
+    assert RelayFrame.decode(one)? == RelayFrame.Packets { from: [9; 32], ecn: 3, segment: 0, at: 34 }
+    let batch = unhex("05${KEY_42}030006$HELLO")
+    assert ClientFrame.decode(batch)? == ClientFrame.Packets { to: id_2a() }
+    forward(mut batch, [9; 32])
+    assert RelayFrame.decode(batch)? == RelayFrame.Packets { from: [9; 32], ecn: 3, segment: 6, at: 36 }
+    assert ClientFrame.decode(unhex("092a2a2a2a2a2a2a2a"))? == ClientFrame.Ping([42; 8])
+    // Too short, and what only a relay says.
+    for bad in ["", "04", "04$KEY_42", "05${KEY_42}0300", "09", "06${KEY_42}03$HELLO", "02"] {
+        assert (try ClientFrame.decode(unhex(bad))) is .Err(_)
+    }
+}
+
+test "the relay believes a login only for its own challenge and URL" {
+    let key = SecretKey.from_bytes([42; 32])
+    defer key.wipe()
+    let here: Vec<RelayUrl> = [RelayUrl.parse("https://relay.example")?, RelayUrl.parse("http://127.0.0.1:3340")?]
+    let out = std.bytes.Bytes.new()
+    push_login(mut out, key, [7; 16], here[1])
+    assert read_login(out.view_of(), [7; 16], here) == .Some(key.id())
+    assert read_login(out.view_of(), [8; 16], here) == .None
+    assert read_login(out.view_of(), [7; 16], [RelayUrl.parse("https://relay.example")?]) == .None
+    // Somebody else's id over a true signature.
+    let forged = std.bytes.Bytes.new()
+    let other = SecretKey.from_bytes([43; 32])
+    defer other.wipe()
+    push_login(mut forged, other, [7; 16], here[1])
+    for i in 1..33 { forged.set(i, out.byte(i)) }
+    assert read_login(forged.view_of(), [7; 16], here) == .None
+    assert read_login(out.view_of()[0..97], [7; 16], here) == .None && read_login(b"", [7; 16], here) == .None
+}

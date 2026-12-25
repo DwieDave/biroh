@@ -1,0 +1,321 @@
+/// Finding a direct path for a connection, moving it there, and back to the relay when the path dies.
+///
+/// The side that dialled leads, because QUIC lets only that side move a connection. It sends an
+/// `iroh.Offer`, gets one back, and both send probes. It moves to the first address that answers, and
+/// from then on keeps probing it.
+namespace iroh.live
+
+priv const MILLI: u64 = 1_000_000
+priv const NEVER: u64 = std.u64.MAX
+/// Offers in one attempt, a second apart, while the peer sends none.
+priv const OFFERS: u64 = 5
+/// Rounds of probes to every address of the peer in one attempt.
+priv const ROUNDS: u64 = 5
+priv const ROUND_NS: u64 = 200 * MILLI
+/// How often a path in use is probed, and how often while an answer is missing.
+priv const CHECK_NS: u64 = 2 * SECOND
+priv const RECHECK_NS: u64 = 500 * MILLI
+/// A path in use that has not answered for this long is dead.
+priv const DEAD_NS: u64 = 6 * SECOND
+/// Between attempts.
+priv const AGAIN_NS: u64 = 30 * SECOND
+/// Their offer's addresses, and those their probes came from.
+priv const ADDRS_MAX: u64 = 16
+
+priv struct Punch {
+    /// For probes to us.
+    key: iroh.ProbeKey,
+    theirs: Option<iroh.Offer>,
+    /// When `punch_tick` has something to do.
+    at: u64,
+    offers: u64,
+    rounds: u64,
+    /// The last probe sent, the last one answered, and when that was.
+    number: u64,
+    answered: u64,
+    heard: u64,
+    /// A move is under way.
+    moving: bool,
+    /// Accepting side: the peer waits for our offer.
+    owed: bool,
+    /// Whether the peer may know our addresses. A caller may once our app says so.
+    trusted: bool,
+}
+
+priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
+    let r = std.sys.Random.bytes(40) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
+    let secret: [u8; 32] = [0u8; 32]
+    for i in 0..32 { secret[i] = r[i] }
+    Punch {
+        key: iroh.ProbeKey { tag: std.bytes.load_u64_be(r, 32), secret }, theirs: .None, at: NEVER, offers: OFFERS, rounds: 0,
+        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming,
+    }
+}
+
+priv fn sock_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.socks.view_linear().find_index({ s => s.near.is_v4() == to.is_v4() }) }
+
+/// Sends one UDP packet, or loses it.
+priv fn send_udp(e: End, to: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net } {
+    if sock_for(e, to) is .Some(i) { let _ = std.sys.Net.send_to(e.socks.view_linear()[i].fd, to, packet) ?? 0 }
+}
+
+/// So many addresses have a socket of their own at most: a process may open 256 files on macOS.
+priv const OWN_MAX: u64 = 16
+
+/// The socket for `to` alone, if there is one that works.
+priv fn own_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.owns.view_linear().find_index({ o => o.to == to && !o.broken && !o.fd.is_empty_linear() }) }
+
+/// Opens a socket for each address that lines are on directly, and closes those no line needs any more: two lines may be
+/// on one address, and the system gives that socket the packets of both. Only where probes watch the path, and only for
+/// a peer our app trusts. Without one the socket for everyone does it all.
+priv fn plug(mut e: End, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut e.owns, Vec.new_linear())
+    std.Vec.drain_with(move old) { move o =>
+        let Own { to, fd, broken, stale } = move o
+        let used = !stale && e.lines.view_linear().any({ l => l.route == .Direct(to) })
+        if used && !broken { e.owns.push_linear(Own { to, fd: move fd, broken, stale }) } else {
+            std.Vec.drain_with(move fd) { move x =>
+                std.sys.Poll.deregister_fd(mut poller, x.borrow()) ?? ()
+                std.sys.Net.close_quiet(move x)
+            }
+            // note: a broken one is made anew only when the network changes, also if two probes just got lost; try again
+            // after a while if that shows on bad networks.
+            if used { e.owns.push_linear(Own { to, fd: Vec.new_linear(), broken, stale }) }
+        }
+    }
+    for i in 0..e.lines.len_linear() {
+        let .Direct(to) = e.lines[i].route else { continue }
+        if !e.lines[i].up || !e.lines[i].punch.trusted || e.lines[i].punch.theirs == .None || e.owns.len_linear() >= OWN_MAX { continue }
+        if e.owns.view_linear().any({ o => o.to == to }) { continue }
+        let .Some(s) = sock_for(e, to) else { continue }
+        let own = Own { to, fd: Vec.new_linear(), broken: false, stale: false }
+        if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
+            let made = quic.beside(e.socks.view_linear()[s].fd, to)
+            if move made is .Some(fd) {
+                let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: OWN }, std.sys.Interest.of(.Readable))
+                if watched.is_ok() { own.fd.push_linear(move fd) } else { std.sys.Net.close_quiet(move fd) }
+            }
+        }
+        // Also without one, so that it is not tried again and again.
+        e.owns.push_linear(move own)
+    }
+}
+
+/// Our UDP addresses as this machine knows them.
+priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
+    let all: Vec<std.sys.SocketAddr> = []
+    for s in e.socks.view_linear() {
+        if s.near.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) {
+            for ip in std.sys.Net.local_addrs() ?? [] { all.push(std.sys.SocketAddr.v4(ip, s.near.port())) }
+        } else { all.push(s.near) }
+    }
+    all
+}
+
+priv fn send_offer(mut e: End, i: u64) needs { quic.Native, std.sys.Net } {
+    // What the reflector saw comes first: a machine with many interfaces fills the offer.
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for s in e.socks.view_linear() { if s.seen is .Some(a) { addrs.push(a) } }
+    for a in local_addrs(e) { if !addrs.contains(a) { addrs.push(a) } }
+    let message = iroh.Offer { key: e.lines[i].punch.key, addrs }.encode()
+    e.lines[i].quic.send_datagram(message.view_of()) ?? ()
+}
+
+priv fn take_offer(mut e: End, i: u64, message: [u8], now: u64) {
+    let read = try iroh.Offer.decode(message)
+    // Not for us: some other protocol's datagram.
+    let .Ok(offer) = read else { return }
+    e.lines[i].punch.theirs = .Some(offer.clone())
+    if e.lines[i].incoming {
+        e.lines[i].punch.owed = true
+        e.lines[i].punch.at = now
+    } else {
+        e.lines[i].punch.offers = 0
+        e.lines[i].punch.heard = now
+        if e.lines[i].route == .Relayed && !e.lines[i].punch.moving { e.lines[i].punch.rounds = ROUNDS }
+        if !e.lines[i].punch.moving { e.lines[i].punch.at = now }
+    }
+}
+
+priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { std.sys.Net } {
+    let .Some(theirs) = e.lines[i].punch.theirs else { return }
+    e.lines[i].punch.number += 1
+    let packet = iroh.Probe { answer: false, number: e.lines[i].punch.number }.encode(theirs.key)
+    send_probe(mut e, to, packet)
+}
+
+/// Sends a probe or an answer: on a path in use the way its packets go, so that it speaks for them.
+priv fn send_probe(mut e: End, to: std.sys.SocketAddr, packet: std.bytes.Bytes) needs { std.sys.Net } {
+    if own_for(e, to) is .Some(k) {
+        let sent = try std.sys.Net.send_from(e.owns.view_linear()[k].fd.view_linear()[0], packet, 0)
+        if sent is .Err(x) && x.kind != .WouldBlock { e.owns[k].broken = true } else { return }
+    }
+    send_udp(e, to, packet.view_of())
+}
+
+priv fn probe_all(mut e: End, i: u64) needs { std.sys.Net } {
+    let .Some(theirs) = e.lines[i].punch.theirs.clone() else { return }
+    for a in theirs.addrs { probe(mut e, i, a) }
+}
+
+/// Takes a probe that came from `from`. False when the packet is none.
+priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64) -> bool needs { quic.Native, std.sys.Net } {
+    let .Some(tag) = iroh.Probe.tag(packet) else { return false }
+    let .Some(i) = e.lines.view_linear().find_index({ l => l.punch.key.tag == tag }) else { return true }
+    let read = try iroh.Probe.decode(packet, e.lines[i].punch.key)
+    let .Ok(p) = read else { return true }
+    let .Some(theirs) = e.lines[i].punch.theirs.clone() else { return true }
+    if !p.answer {
+        let answer = iroh.Probe { answer: true, number: p.number }.encode(theirs.key)
+        send_probe(mut e, from, answer)
+        // An address the peer does not know it has: its NAT made it up for us.
+        if !theirs.addrs.contains(from) && theirs.addrs.len() < ADDRS_MAX {
+            theirs.addrs.push(from)
+            e.lines[i].punch.theirs = .Some(move theirs)
+            if e.lines[i].route == .Relayed { probe(mut e, i, from) }
+        }
+        return true
+    }
+    if p.number <= e.lines[i].punch.answered || p.number > e.lines[i].punch.number { return true }
+    e.lines[i].punch.answered = p.number
+    e.lines[i].punch.heard = now
+    if !e.lines[i].incoming && e.lines[i].route == .Relayed && !e.lines[i].punch.moving && sock_for(e, from) is .Some(s) {
+        let near = e.socks.view_linear()[s].near
+        if (try e.lines[i].quic.migrate(near, from, now)).is_ok() {
+            e.lines[i].punch.moving = true
+            e.lines[i].punch.rounds = 0
+            e.lines[i].punch.at = now + TRY_NS
+        }
+    }
+    true
+}
+
+/// Does what is due for line `i`, which is up.
+priv fn punch_tick(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net } {
+    if now < e.lines[i].punch.at { return }
+    if e.socks.is_empty_linear() || e.lines[i].quic.max_datagram_size() == 0 {
+        e.lines[i].punch.at = NEVER
+        return
+    }
+    if e.lines[i].incoming {
+        if e.lines[i].punch.owed && e.lines[i].punch.trusted {
+            e.lines[i].punch.owed = false
+            send_offer(mut e, i)
+            e.lines[i].punch.rounds = if e.lines[i].route == .Relayed { ROUNDS } else { 0 }
+        }
+        e.lines[i].punch.at = if next_round(mut e, i) { now + ROUND_NS } else { NEVER }
+        return
+    }
+    if e.lines[i].route is .Direct(to) && e.lines[i].punch.theirs is .Some(_) {
+        if now >= e.lines[i].punch.heard + DEAD_NS && e.relay_up && e.lines[i].relayable {
+            if (try e.lines[i].quic.migrate(made_up(0), made_up(e.lines[i].raw), now)).is_ok() {
+                e.lines[i].punch.moving = true
+                e.lines[i].punch.offers = OFFERS
+                e.lines[i].punch.at = now + AGAIN_NS
+                return
+            }
+        }
+        let fine = e.lines[i].punch.answered == e.lines[i].punch.number
+        if e.lines[i].punch.number >= e.lines[i].punch.answered + 2 && own_for(e, to) is .Some(k) { e.owns[k].broken = true }
+        probe(mut e, i, to)
+        // On a full second, where whoever uses us may have something to do as well: one wakeup for both.
+        e.lines[i].punch.at = if fine { now + CHECK_NS - now % SECOND } else { now + RECHECK_NS }
+    } else if next_round(mut e, i) {
+        // The last round's answers get a second.
+        e.lines[i].punch.at = now + (if e.lines[i].punch.rounds > 0 { ROUND_NS } else { SECOND })
+    } else if e.lines[i].punch.offers > 0 && !e.lines[i].punch.moving {
+        e.lines[i].punch.offers -= 1
+        send_offer(mut e, i)
+        e.lines[i].punch.at = now + SECOND
+    } else {
+        // Nobody answered, or the path did not hold.
+        e.lines[i].punch.moving = false
+        e.lines[i].punch.offers = OFFERS
+        e.lines[i].punch.at = now + AGAIN_NS
+    }
+}
+
+/// False when no rounds are left.
+priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
+    if e.lines[i].punch.rounds == 0 { return false }
+    e.lines[i].punch.rounds -= 1
+    probe_all(mut e, i)
+    true
+}
+
+/// Notices that QUIC has moved line `i`, on whichever side.
+priv fn settle(mut e: End, i: u64, now: u64) needs { quic.Native } {
+    let .Some(far) = e.lines[i].quic.remote_addr() else { return }
+    let route: Route = if far == made_up(e.lines[i].raw) { .Relayed } else { .Direct(far) }
+    if route == e.lines[i].route { return }
+    e.lines[i].route = route
+    if e.lines[i].up { e.events.push(.Moved { conn: iroh.Conn { raw: e.lines[i].raw }, direct: if route == .Relayed { .None } else { .Some(far) } }) }
+    if !e.lines[i].incoming && route != .Relayed {
+        e.lines[i].punch.moving = false
+        e.lines[i].punch.answered = e.lines[i].punch.number
+        e.lines[i].punch.heard = now
+        e.lines[i].punch.at = now
+    }
+}
+
+/// Asks the reflector which addresses our sockets have to the outside, and keeps the NAT's mapping.
+priv fn ask_reflector(mut e: End, now: u64) needs { std.sys.Net, std.sys.Random } {
+    for i in 0..e.socks.len_linear() {
+        if now < e.socks[i].ask_at { continue }
+        let v4 = e.socks[i].near.is_v4()
+        if !e.reflectors.any({ r => r.is_v4() == v4 }) {
+            e.socks[i].ask_at = NEVER
+            continue
+        }
+        e.socks[i].ask_at = now + (if e.socks[i].seen is .None { SECOND } else { 25 * SECOND })
+        let r = std.sys.Random.bytes(12) ?? []
+        if r.len() < 12 { return }
+        for k in 0..12 { e.socks[i].asked[k] = r[k] }
+        let packet = std.bytes.Bytes.new()
+        iroh.push_address_request(mut packet, e.socks[i].asked)
+        // All of them: one may be dead, and the answers say the same.
+        for to in e.reflectors { if to.is_v4() == v4 { let _ = std.sys.Net.send_to(e.socks[i].fd, to, packet.view_of()) ?? 0 } }
+    }
+}
+
+/// Tells endpoints which address their packets come from. It runs beside a relay; both endpoints'
+/// `iroh.Relay.reflectors` name it. It keeps nothing and answers with at most 44 bytes.
+pub linear struct Reflector {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    pub addr: std.sys.SocketAddr,
+}
+
+pub fn Reflector.bind(at: std.sys.SocketAddr) -> Reflector needs { std.sys.Net, std.sys.Poll } fails { iroh.Error } {
+    let poller = std.sys.Poll.open() catch { e => fail io(e) }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let fd = std.sys.bind_udp(at) catch { e => fail io(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
+    let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
+    Reflector { fd: move fd, poller: move poller, addr: at.with_port(port) }
+}
+
+/// Answers what has arrived, after waiting up to `timeout_ms` for something. Call it in a loop.
+pub fn Reflector.step(mut r: Reflector, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { iroh.Error } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut r.poller, mut ready, .Some(timeout_ms * MILLI)) catch { e => fail io(e) }
+    reflect(r)
+}
+
+priv fn reflect(r: Reflector) needs { std.sys.Net } {
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..256 {
+        packet.clear()
+        let got = try std.sys.Net.recv_from(r.fd, mut packet, 2_048)
+        let .Ok(info) = got else { return }
+        if iroh.answer_address_request(packet.view_of(), info.addr) is .Some(answer) { let _ = std.sys.Net.send_to(r.fd, info.addr, answer.view_of()) ?? 0 }
+    }
+}
+
+pub fn Reflector.close(move r: Reflector) needs { std.sys.Net, std.sys.Poll } {
+    let Reflector { fd, poller, .. } = move r
+    std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.close(mut poller) ?? ()
+}

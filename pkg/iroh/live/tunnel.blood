@@ -1,0 +1,106 @@
+// The client's side of an HTTP CONNECT tunnel through a proxy (RFC 9110, section 9.3.6), without IO:
+// the caller owns the socket, hands in what it received and sends what comes out of here.
+namespace iroh.live
+
+/// The longest answer to a CONNECT that is read.
+pub const TUNNEL_HEAD_MAX: u64 = 32_768
+
+pub linear struct Tunnel {
+    /// Empty, or the one TLS connection with the proxy.
+    priv tls: Vec<quic.TlsPipe>,
+    /// Plain bytes the socket has not been given yet: the request, later what `send` took.
+    priv tx: std.bytes.Bytes,
+    /// The proxy's answer as far as it came; empty again once the tunnel is open.
+    priv head: std.bytes.Bytes,
+    priv open: bool,
+}
+
+pub fn Tunnel.new(first: str, move tls: Vec<quic.TlsPipe>) -> Tunnel {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(first)
+    Tunnel { tls, tx, head: std.bytes.Bytes.new(), open: false }
+}
+
+pub fn Tunnel.close(move t: Tunnel) needs { quic.Native } {
+    let Tunnel { tls, .. } = move t
+    Vec.drain_with(move tls) { move p => quic.TlsPipe.close(move p) }
+}
+
+pub fn Tunnel.is_open(t: Tunnel) -> bool { t.open }
+
+pub fn Tunnel.send(mut t: Tunnel, bytes: [u8]) -> u64 {
+    if !t.open { return 0 }
+    t.tx.push_bytes(bytes)
+    bytes.len()
+}
+
+pub fn Tunnel.outgoing(mut t: Tunnel, mut out: std.bytes.Bytes) needs { quic.Native } fails { iroh.TunnelError } {
+    let took = if t.tls.is_empty_linear() {
+        out.push_bytes(t.tx)
+        t.tx.len()
+    } else {
+        try { t.tls[0].seal(t.tx, mut out)? } catch { e => fail tls_error(e) }
+    }
+    t.tx.consume(took)
+}
+
+pub fn Tunnel.incoming(mut t: Tunnel, raw: [u8], mut got: std.bytes.Bytes) -> bool needs { quic.Native } fails { iroh.TunnelError } {
+    if t.tls.is_empty_linear() {
+        t.take(raw, mut got)?
+        return false
+    }
+    let plain = std.bytes.Bytes.new()
+    let over = try { t.tls[0].open(raw, mut plain)? } catch { e => fail tls_error(e) }
+    t.take(plain, mut got)?
+    if over && !t.open { fail .Ended }
+    over
+}
+
+pub fn Tunnel.ended(t: Tunnel) fails { iroh.TunnelError } {
+    if !t.open { fail .Ended }
+}
+
+/// Plain bytes from the proxy: its head until the tunnel is open, the tunnel's data from then on.
+priv fn Tunnel.take(mut t: Tunnel, plain: [u8], mut got: std.bytes.Bytes) fails { iroh.TunnelError } {
+    if t.open {
+        got.push_bytes(plain)
+        return
+    }
+    // The empty line may be cut between two pieces, so the search starts three bytes back.
+    let from = if t.head.len() > 3 { t.head.len() - 3 } else { 0 }
+    t.head.push_bytes(plain)
+    let all = t.head.len()
+    let end = std.bytes.find(t.head, from, all, "\r\n\r\n")
+    if end == all && all > TUNNEL_HEAD_MAX || end < all && end + 4 > TUNNEL_HEAD_MAX { fail .TooLong }
+    // A wrong first line is reported as soon as it is whole, not only at the end of the head.
+    let line_end = std.bytes.find(t.head, 0, all, "\r\n")
+    if line_end == all { return }
+    let line = t.head.view_range(0, line_end)
+    let status = status_of(line)?
+    if end == all { return }
+    // 2xx opens the tunnel whatever the header fields say about a body; any other status refuses it.
+    if status / 100 != 2 { fail .Refused { status, line: std.text.from_utf8_lossy(line) } }
+    t.open = true
+    got.push_bytes(t.head.view_range(end + 4, all))
+    t.head.clear()
+}
+
+/// The status code of a status line: "HTTP/1." digit, a space, three digits, then the end or a space.
+priv fn status_of(line: [u8]) -> u16 fails { iroh.TunnelError } {
+    if line.len() < 12 || !std.bytes.starts_with(line, "HTTP/1.") || line[8] != ' ' { fail .NotHttp }
+    if line.len() > 12 && line[12] != ' ' { fail .NotHttp }
+    let status: u16 = 0
+    for i in [7u64, 9, 10, 11] {
+        let d = line[i]
+        if d < '0' || d > '9' { fail .NotHttp }
+        if i > 8 { status = status * 10 + (d - '0').to_u16() }
+    }
+    status
+}
+
+priv fn tls_error(e: quic.Error) -> iroh.TunnelError {
+    match e {
+        quic.Error.TlsError { detail } => iroh.TunnelError.Tls { detail: detail.clone() },
+        _ => iroh.TunnelError.Tls { detail: "$e" },
+    }
+}

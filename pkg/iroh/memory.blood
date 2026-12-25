@@ -1,0 +1,252 @@
+/// `Endpoint.Test`: every binding made under one `provide` shares a network in memory. No sockets,
+/// no time and no cryptography: ids are taken from the keys and believed.
+namespace iroh
+
+/// Bytes one direction of a stream holds before a write is cut short.
+pub const TEST_WINDOW: u64 = 65_536
+
+priv struct Pipe {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    fin: bool = false
+    reset: Option<u64> = .None
+    stopped: Option<u64> = .None
+    /// The writer was cut short and wants to hear of room.
+    blocked: bool = false
+    /// The reader was told there is something, and has not read to the end since.
+    told: bool = false
+}
+
+/// `ways[side]` is what that side writes.
+priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
+
+priv struct MemConn { ends: [u64; 2], open: bool, streams: Vec<MemStream> }
+
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event> }
+
+priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
+
+// A connection's two handles are its number times two, plus the side: 0 dialled, 1 accepted.
+priv fn Conn.side(c: Conn) -> u64 { c.raw % 2 }
+priv fn Conn.index(c: Conn) -> u64 { c.raw / 2 }
+priv fn Conn.other(c: Conn) -> Conn { Conn { raw: c.raw ^ 1 } }
+
+priv fn Network.end(n: Network, at: Binding) -> u64 fails { Error } {
+    if at.raw >= n.ends.len() || !n.ends[at.raw].open { fail .NotOpen }
+    at.raw
+}
+
+priv fn Network.tell(mut n: Network, conn: Conn, move event: Event) {
+    let end = n.conns[conn.index()].ends[conn.side()]
+    n.ends[end].events.push(move event)
+}
+
+priv fn Network.check(n: Network, conn: Conn) fails { Error } {
+    if conn.index() >= n.conns.len() || !n.conns[conn.index()].open { fail .NotOpen }
+}
+
+priv fn Network.check_stream(n: Network, s: Stream) fails { Error } {
+    n.check(s.conn)?
+    if s.raw >= n.conns[s.conn.index()].streams.len() { fail .NotOpen }
+}
+
+priv fn url_of(relay: Option<Relay>) -> Option<str> {
+    let .Some(r) = relay else { return .None }
+    .Some(r.url.clone())
+}
+
+priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding fails { Error } {
+    if config.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    let direct: Vec<std.sys.SocketAddr> = []
+    for a in config.listen {
+        if a.port() == 0 {
+            n.port += 1
+            direct.push(a.with_port(n.port))
+        } else { direct.push(a) }
+    }
+    let relay = url_of(config.relay)
+    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [] })
+    Binding { raw: n.ends.len() - 1 }
+}
+
+priv fn Network.set_relay(mut n: Network, at: Binding, relay: Option<Relay>) fails { Error } {
+    let i = n.end(at)?
+    n.ends[i].addr.relay = url_of(relay)
+    let addr = n.ends[i].addr.clone()
+    n.ends[i].events.push(.Address(move addr))
+}
+
+priv fn Network.next(mut n: Network, at: Binding) -> Option<Event> fails { Error } {
+    let i = n.end(at)?
+    n.ends[i].events.try_remove(0)
+}
+
+priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bool {
+    if to.relay is .Some(a) && there.relay is .Some(b) && a == b { return true }
+    // A relay-only endpoint has no socket to dial from.
+    if from.direct.is_empty() { return false }
+    for a in to.direct { if there.direct.contains(a) { return true } }
+    false
+}
+
+priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } {
+    let from = n.end(at)?
+    if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
+    if to.relay == .None && to.direct.is_empty() { fail .Invalid { why: "no address to connect to" } }
+    let conn = Conn { raw: n.conns.len() * 2 }
+    let target: Option<u64> = .None
+    for i in 0..n.ends.len() {
+        if n.ends[i].open && n.ends[i].addr.id == to.id && reaches(n.ends[from].addr, to, n.ends[i].addr) { target = .Some(i) }
+    }
+    let there = target ?? from
+    let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !n.ends[there].alpns.contains(alpn) { .Some(.NoProtocol) } else { .None }
+    n.conns.push(MemConn { ends: [from, there], open: refused is .None, streams: [] })
+    if refused is .Some(why) {
+        n.tell(conn, .Closed { conn, why: why.clone() })
+        return conn
+    }
+    let peer = n.ends[from].addr.id
+    n.tell(conn, .Connected { conn, peer: to.id, alpn: alpn.clone(), incoming: false })
+    n.tell(conn.other(), .Connected { conn: conn.other(), peer, alpn: alpn.clone(), incoming: true })
+    conn
+}
+
+priv fn forget(mut events: Vec<Event>, conn: Conn) { events.retain() { e => !e.is_of(conn) } }
+
+priv fn Network.close_conn(mut n: Network, conn: Conn, code: u64, reason: str) fails { Error } {
+    n.check(conn)?
+    n.conns[conn.index()].open = false
+    n.conns[conn.index()].streams.clear()
+    for side in [conn, conn.other()] {
+        let end = n.conns[conn.index()].ends[side.side()]
+        forget(mut n.ends[end].events, side)
+    }
+    n.tell(conn.other(), .Closed { conn: conn.other(), why: .ByPeer { code, reason: reason.clone() } })
+}
+
+priv fn Network.open(mut n: Network, conn: Conn) -> Stream fails { Error } {
+    n.check(conn)?
+    let i = conn.index()
+    n.conns[i].streams.push(MemStream { ways: [Pipe {}, Pipe {}], opener: conn.side(), shown: false })
+    Stream { conn, raw: n.conns[i].streams.len() - 1 }
+}
+
+/// Tells the other side what `s`'s side just did to its half of the stream.
+priv fn Network.announce(mut n: Network, s: Stream) {
+    let (i, side) = (s.conn.index(), s.conn.side())
+    let there = Stream { conn: s.conn.other(), raw: s.raw }
+    if !n.conns[i].streams[s.raw].shown && n.conns[i].streams[s.raw].opener == side {
+        n.conns[i].streams[s.raw].shown = true
+        n.tell(there.conn, .Opened { stream: there })
+    }
+    if !n.conns[i].streams[s.raw].ways[side].told {
+        n.conns[i].streams[s.raw].ways[side].told = true
+        n.tell(there.conn, .Readable { stream: there })
+    }
+}
+
+priv fn Network.write(mut n: Network, s: Stream, bytes: [u8]) -> u64 fails { Error } {
+    n.check_stream(s)?
+    let (i, side) = (s.conn.index(), s.conn.side())
+    let way = n.conns[i].streams[s.raw].ways[side]
+    if way.stopped is .Some(code) { fail .Stopped { code } }
+    if way.fin || way.reset != .None { fail .NotOpen }
+    let room = TEST_WINDOW - (way.bytes.len() - way.at)
+    let len = std.num.min(room, bytes.len())
+    n.conns[i].streams[s.raw].ways[side].bytes.push_bytes(bytes[0..len])
+    if len < bytes.len() { n.conns[i].streams[s.raw].ways[side].blocked = true }
+    if len > 0 { n.announce(s) }
+    len
+}
+
+priv fn Network.finish(mut n: Network, s: Stream) fails { Error } {
+    n.check_stream(s)?
+    let (i, side) = (s.conn.index(), s.conn.side())
+    let way = n.conns[i].streams[s.raw].ways[side]
+    if way.fin || way.reset != .None { fail .NotOpen }
+    n.conns[i].streams[s.raw].ways[side].fin = true
+    n.announce(s)
+}
+
+priv fn Network.read(mut n: Network, s: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error } {
+    n.check_stream(s)?
+    let (i, side) = (s.conn.index(), s.conn.other().side())
+    let way = n.conns[i].streams[s.raw].ways[side]
+    if way.reset is .Some(code) { fail .Reset { code } }
+    if way.stopped != .None { fail .NotOpen }
+    let len = std.num.min(max, way.bytes.len() - way.at)
+    into.push_bytes(way.bytes.view_of()[way.at..way.at + len])
+    let fin = way.fin && way.at + len == way.bytes.len()
+    let blocked = way.blocked && len > 0
+    n.conns[i].streams[s.raw].ways[side].at += len
+    if len == 0 { n.conns[i].streams[s.raw].ways[side].told = false }
+    if n.conns[i].streams[s.raw].ways[side].at == n.conns[i].streams[s.raw].ways[side].bytes.len() {
+        n.conns[i].streams[s.raw].ways[side].bytes.clear()
+        n.conns[i].streams[s.raw].ways[side].at = 0
+    }
+    if blocked {
+        n.conns[i].streams[s.raw].ways[side].blocked = false
+        n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
+    }
+    Read { len, fin }
+}
+
+priv fn Network.reset(mut n: Network, s: Stream, code: u64) fails { Error } {
+    n.check_stream(s)?
+    let (i, side) = (s.conn.index(), s.conn.side())
+    if n.conns[i].streams[s.raw].ways[side].reset != .None { fail .NotOpen }
+    n.conns[i].streams[s.raw].ways[side].reset = .Some(code)
+    n.announce(s)
+}
+
+priv fn Network.stop(mut n: Network, s: Stream, code: u64) fails { Error } {
+    n.check_stream(s)?
+    let (i, side) = (s.conn.index(), s.conn.other().side())
+    n.conns[i].streams[s.raw].ways[side].stopped = .Some(code)
+    n.conns[i].streams[s.raw].ways[side].blocked = false
+    n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
+}
+
+priv fn Network.close(mut n: Network, at: Binding) fails { Error } {
+    let end = n.end(at)?
+    for i in 0..n.conns.len() {
+        for side in 0..2 {
+            if n.conns[i].open && n.conns[i].ends[side] == end { n.close_conn(Conn { raw: i * 2 + side }, 0, "")? }
+        }
+    }
+    n.ends[end].open = false
+}
+
+pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
+    let net: std.sync.Shared<std.sync.Mutex<Network>> = std.sync.Shared.new_mutex<Network>(Network { ends: [], conns: [], port: 40_000 })
+    fn bind(key: SecretKey, config: Config) -> Binding fails { Error } {
+        let id = key.id()
+        std.sync.Shared.with_mutex(net) { mut n => n.bind(id, config)? }
+    }
+    fn address(at: Binding) -> EndpointAddr fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n => n.ends[n.end(at)?].addr.clone() }
+    }
+    fn set_relay(at: Binding, relay: Option<Relay>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_relay(at, relay)? } }
+    fn next(at: Binding, _timeout_ms: u64) -> Option<Event> fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.next(at)? } }
+    fn lend(at: Binding) -> std.sys.Poller fails { Error } {
+        let _ = std.sync.Shared.with_mutex(net) { mut n => n.end(at)? }
+        std.sys.Poll.open() catch { e => fail .Io { why: "${e.kind}" } }
+    }
+    /// Looks every millisecond, since nothing here wakes a poller.
+    fn work(at: Binding, mut poller: std.sys.Poller, mut events: Vec<Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { Error } {
+        events.clear()
+        while (std.sync.Shared.with_mutex(net) { mut n => n.next(at)? }) is .Some(e) { events.push(e.clone()) }
+        let ns = if events.is_empty() { std.num.min(timeout_ns, 1_000_000) } else { 0 }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(ns)) catch { e => fail .Io { why: "${e.kind}" } }
+    }
+    fn found(_at: Binding, _host: str, _addrs: Vec<str>) fails { Error } {}
+    fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, alpn)? } }
+    fn close_conn(conn: Conn, code: u64, reason: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close_conn(conn, code, reason)? } }
+    fn open(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn)? } }
+    fn write(stream: Stream, bytes: [u8]) -> u64 fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.write(stream, bytes)? } }
+    fn finish(stream: Stream) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.finish(stream)? } }
+    fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read(stream, mut into, max)? } }
+    fn reset(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.reset(stream, code)? } }
+    fn stop(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.stop(stream, code)? } }
+    fn close(at: Binding) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
+}

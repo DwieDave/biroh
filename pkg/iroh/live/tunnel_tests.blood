@@ -1,0 +1,95 @@
+/// `Tunnel` by itself. Through true TLS on both layers it is tested in `wire_tests.blood`.
+namespace iroh.live
+
+priv const ASK: str = "CONNECT far.example:443 HTTP/1.1\r\nHost: far.example:443\r\n\r\n"
+
+priv fn plain_tunnel() -> Tunnel { Tunnel.new(ASK, Vec.new_linear()) }
+
+/// What came through after the proxy said `answer` in pieces of `bit` bytes, or why there is no tunnel.
+priv fn through(answer: [u8], bit: u64) -> Vec<u8> needs { quic.Native } fails { iroh.TunnelError } {
+    let t = plain_tunnel()
+    defer t.close()
+    let got = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < answer.len() {
+        let end = std.num.min(at + bit, answer.len())
+        let _ = t.incoming(answer[at..end], mut got)?
+        at = end
+    }
+    t.ended()?
+    got.into_vec()
+}
+
+priv fn why_not(answer: [u8], bit: u64) -> Option<iroh.TunnelError> needs { quic.Native } { (try through(answer, bit)).err() }
+
+test "the request goes out once, then both ways are free" {
+    provide { quic.Native } {
+        let t = plain_tunnel()
+        defer t.close()
+        let (out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        assert t.send(b"early") == 0 && !t.is_open()
+        t.outgoing(mut out)?
+        t.outgoing(mut out)?
+        assert out.view_of() == std.bytes.of_str(ASK)
+        assert !t.incoming(b"HTTP/1.1 200 OK\r\n\r\n", mut got)? && t.is_open() && got.is_empty()
+        out.clear()
+        assert t.send(b"one") == 3 && t.send(b"two") == 3
+        t.outgoing(mut out)?
+        t.outgoing(mut out)?
+        assert out.view_of() == b"onetwo"
+        assert !t.incoming(b"back\r\n\r\n", mut got)? && got.view_of() == b"back\r\n\r\n"
+        t.ended()?
+    }
+}
+
+test "every 2xx is a tunnel, wherever the answer is cut and whatever it says of a body" {
+    provide { quic.Native } {
+        for head in [
+            "HTTP/1.1 200 Connection Established\r\nVia: x\r\n\r\n", "HTTP/1.0 200 OK\r\n\r\n", "HTTP/1.1 204 No Content\r\nContent-Length: 7\r\n\r\n", "HTTP/1.1 299 \r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let all = std.bytes.of_str("${head}first\r\n\r\nsecond")
+            for bit in 1..=all.len() { assert through(all, bit)? == std.bytes.of_str("first\r\n\r\nsecond") }
+        }
+    }
+}
+
+test "any other status is refused, with its line" {
+    provide { quic.Native } {
+        for (status, line) in [(407u16, "HTTP/1.1 407 Who are you"), (503, "HTTP/1.1 503 Busy"), (302, "HTTP/1.0 302 There"), (100, "HTTP/1.1 100 Continue")] {
+            for bit in [1u64, 5, 65_536] { assert why_not(std.bytes.of_str("$line\r\nX: y\r\n\r\nbody"), bit) == .Some(.Refused { status, line: line.clone() }) }
+        }
+    }
+}
+
+test "a head has a limit, what comes after it has none" {
+    provide { quic.Native } {
+        for (over, fits) in [(0u64, true), (1, false)] {
+            let head = std.bytes.of_str("HTTP/1.1 200 OK\r\nX: ")
+            while head.len() < TUNNEL_HEAD_MAX + over - 4 { head.push('x') }
+            head.push_bytes(b"\r\n\r\n")
+            assert head.len() == TUNNEL_HEAD_MAX + over
+            for bit in [1_000u64, 1_000_000] {
+                assert why_not(head, bit) == (if fits { .None } else { .Some(.TooLong) })
+            }
+            if fits {
+                for _ in 0..100_000 { head.push('y') }
+                assert through(head, 1_000_000)?.len() == 100_000
+            }
+        }
+        let endless: Vec<u8> = [120u8]
+        while endless.len() < 40_000 { endless.push('x') }
+        let why = why_not(endless, 1_000)
+        assert why == .Some(.TooLong) || why == .Some(.NotHttp)
+    }
+}
+
+test "what is not HTTP, and an end that comes too early, are no tunnel" {
+    provide { quic.Native } {
+        for text in ["SSH-2.0-x\r\n\r\n", "\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/2 200\r\n\r\n", "200 OK\r\n\r\n"] {
+            for bit in [1u64, 65_536] { assert why_not(std.bytes.of_str(text), bit) == .Some(.NotHttp) }
+        }
+        for cut in ["", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK\r\nVia: x\r\n"] { assert why_not(std.bytes.of_str(cut), 65_536) == .Some(.Ended) }
+    }
+}

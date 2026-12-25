@@ -1,0 +1,199 @@
+/// The endpoint service: connections to other endpoints by id, each carrying two-way streams.
+///
+/// Nothing here waits except `Endpoint.next`, which also does the network work: one task calls it again
+/// and again for a binding and acts on the events it returns. Other tasks may call everything else
+/// meanwhile, and `next` does at once what they ask for.
+namespace iroh
+
+/// Where an endpoint can be reached.
+@derive(Eq, Show)
+pub struct EndpointAddr {
+    pub id: EndpointId
+    /// The relay it is connected to.
+    pub relay: Option<str> = .None
+    pub direct: Vec<std.sys.SocketAddr> = []
+}
+
+/// A relay to be reachable through. `token` is sent as a bearer token, and only to an https relay or, without a
+/// proxy, one on this machine.
+pub struct Relay {
+    pub url: str
+    pub token: Option<str> = .None
+    /// SHA-256 of the CA certificate an https relay sends last. That CA is then the only one trusted;
+    /// without it the system's roots are.
+    pub ca_sha256: Option<[u8; 32]> = .None
+    /// Where the relay's host tells us which address our UDP packets come from: every address it has,
+    /// since one may be dead. Without any two endpoints behind different NATs stay on the relay.
+    pub reflectors: Vec<std.sys.SocketAddr> = []
+    /// Instead of `reflectors`: the port at which the host in `url` does that, at every address its name has. They
+    /// are looked up together with the relay's, each time that is.
+    pub reflector_port: Option<u16> = .None
+    /// The HTTP proxy that leads there. Without it the relay is dialled directly, whatever the environment says.
+    pub proxy: Option<Proxy> = .None
+}
+
+/// An HTTP proxy. Nothing here reads `HTTPS_PROXY` and its like: whoever wants a proxy names it.
+// Without Show, since `hello` may hold a login. No error quotes it.
+pub struct Proxy {
+    /// Spoken to over TLS, which one of the system's roots has to vouch for. The relay's own TLS goes inside of that.
+    pub tls: bool = false
+    /// A name or an address, IPv6 without brackets.
+    pub host: str
+    pub port: u16
+    /// All that is said to it first: the CONNECT request for the relay's host and port, with a login if it wants
+    /// one, up to and including the empty line.
+    pub hello: str
+}
+
+/// Why a proxy did not let us through.
+@derive(Eq, Show)
+pub enum TunnelError {
+    /// The proxy answered with a status that is not 2xx. `line` is its status line, without the line break.
+    Refused { status: u16, line: str },
+    /// The answer's head is longer than 32 KB.
+    TooLong,
+    /// What came is not an HTTP/1.x response.
+    NotHttp,
+    /// The connection ended before the whole head was there.
+    Ended,
+    /// TLS with the proxy failed.
+    Tls { detail: str },
+}
+
+pub struct Config {
+    /// Protocols this endpoint accepts connections for.
+    pub alpns: Vec<str>
+    pub relay: Option<Relay> = .None
+    /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.
+    pub listen: Vec<std.sys.SocketAddr> = []
+}
+
+/// An endpoint that is bound. The numbers in these handles are the layer's own.
+@derive(Copy, Eq, Hash, Show)
+pub struct Binding { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Conn { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Stream {
+    pub conn: Conn
+    pub raw: u64
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A connection is up and `peer` has proved its id. `incoming` when the peer dialled.
+    Connected { conn: Conn, peer: EndpointId, alpn: str, incoming: bool },
+    /// The peer opened a stream. It shows once the peer has written to it, not before.
+    Opened { stream: Stream },
+    /// There is something to read. Read until a read returns nothing, then it comes again for more.
+    Readable { stream: Stream },
+    /// A stream whose last write was cut short takes bytes again.
+    Writable { stream: Stream },
+    /// The connection is over, or never came up. Its handles are dead.
+    Closed { conn: Conn, why: Close },
+    /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
+    Moved { conn: Conn, direct: Option<std.sys.SocketAddr> },
+    /// This endpoint's own address changed. The relay is in it while connected.
+    Address(EndpointAddr),
+    /// The relay refused us or went away. It is tried again. `proxy` is set when it was the proxy's fault, for whoever
+    /// wants to say that in words of their own; what the proxy itself said has gone through `tidy`.
+    RelayFailed { why: str, proxy: Option<TunnelError> },
+    /// Only from `work`: somebody has to look this name up and tell `found`. That can take many seconds, so not on
+    /// the thread that calls `work`, or every connection waits for it. It is not asked for again before that.
+    LookUp { host: str },
+}
+
+/// Whether the event is about `conn` or one of its streams.
+pub fn Event.is_of(e: Event, conn: Conn) -> bool {
+    match e {
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } => c == conn,
+        .Opened { stream } | .Readable { stream } | .Writable { stream } => stream.conn == conn,
+        .Address(_) | .RelayFailed { .. } | .LookUp { .. } => false,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Close {
+    /// The peer closed it, with its code and reason.
+    ByPeer { code: u64, reason: str },
+    /// The peer does not speak the protocol we asked for: one of the two needs an update.
+    NoProtocol,
+    /// Not reachable, not who we dialled, or silent for too long.
+    Lost { why: str },
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The binding, connection or stream is closed or was never open.
+    NotOpen,
+    /// The peer gave up sending on this stream.
+    Reset { code: u64 },
+    /// The peer gave up reading this stream.
+    Stopped { code: u64 },
+    /// The peer allows no more streams at once.
+    StreamLimit,
+    Invalid { why: str },
+    Io { why: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Read {
+    pub len: u64
+    /// The peer finished the stream and everything has been read.
+    pub fin: bool
+}
+
+/// What somebody else says, fit for a log and a terminal: at most 256 bytes, and nothing that steers either.
+pub fn tidy(text: str) -> str {
+    let out = ""
+    for c in text[0..text.floor_char_boundary(std.num.min(text.len(), 256))].chars() { if c >= 0x20 && !(c >= 0x7f && c < 0xa0) { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// `RelayFailed.why` when somebody logged in at the relay with our key after us, and gets our packets now. An
+/// endpoint that comes back by itself never says so of its own older connection.
+pub const OUSTED: str = "another endpoint with our id took over at the relay"
+
+/// In a poller from `Endpoint.lend`: the token of what wakes it from outside. Smaller ones are the endpoint's own, and
+/// larger ones are for the app's sockets.
+pub const WAKE: u64 = 3
+
+pub shareable service Endpoint {
+    fn bind(key: SecretKey, config: Config) -> Binding fails { Error };
+    fn address(at: Binding) -> EndpointAddr fails { Error };
+    /// Changes the relay; connections stay.
+    fn set_relay(at: Binding, relay: Option<Relay>) fails { Error };
+    /// The next event, after waiting up to `timeout_ms` for one, and longer while it looks up the relay's name.
+    fn next(at: Binding, timeout_ms: u64) -> Option<Event> fails { Error };
+    /// Gives away the poller that `next` waits with, for `work`. After that `next` is of no use here.
+    fn lend(at: Binding) -> std.sys.Poller fails { Error };
+    /// For an app that waits for its own sockets as well, on the same thread: sends what is due, waits up to
+    /// `timeout_ns`, and takes in what came. `events` and `ready`, the app's sockets, are only what is new.
+    fn work(at: Binding, mut poller: std.sys.Poller, mut events: Vec<Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { Error };
+    /// The answer to `LookUp`, as `std.sys.Dns` gives it. None when there is no such name.
+    fn found(at: Binding, host: str, addrs: Vec<str>) fails { Error };
+    /// Starts to connect. `Connected` or `Closed` follows.
+    fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
+    /// The peer may know our addresses now, so that a connection it made through the relay finds a direct
+    /// path. Until then it is anyone who knows our id.
+    fn trust(_conn: Conn) {}
+    /// This machine's network is another now, or may be: what was set up for a path is made anew.
+    fn network_changed(_at: Binding) {}
+    /// Closes at once: what was not delivered is lost, and no event follows on this side.
+    fn close_conn(conn: Conn, code: u64, reason: str) fails { Error };
+    fn open(conn: Conn) -> Stream fails { Error };
+    /// How many bytes were taken. Fewer than given means wait for `Writable`.
+    fn write(stream: Stream, bytes: [u8]) -> u64 fails { Error };
+    /// Says that nothing more will be written.
+    fn finish(stream: Stream) fails { Error };
+    /// Appends up to `max` bytes to `into`.
+    fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error };
+    /// Gives up sending.
+    fn reset(stream: Stream, code: u64) fails { Error };
+    /// Gives up reading.
+    fn stop(stream: Stream, code: u64) fails { Error };
+    /// Closes every connection and the binding. A `next` under way fails with `NotOpen`.
+    fn close(at: Binding) fails { Error };
+}

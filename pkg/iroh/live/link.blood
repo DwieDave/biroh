@@ -1,0 +1,358 @@
+/// The connection to a relay: dial, proxy, TLS, WebSocket upgrade, login, then packets both ways. It never waits,
+/// and comes back by itself when it breaks.
+namespace iroh.live
+
+priv const SECOND: u64 = 1_000_000_000
+/// A relay that has not let us in after this long is given up for now.
+priv const LOGIN_NS: u64 = 10 * SECOND
+/// An address that is silent for this long makes way for the next one of that name.
+priv const NEXT_NS: u64 = 2 * SECOND
+/// The relay pings every 15 seconds; this long without a word means it is gone.
+priv const QUIET_NS: u64 = 45 * SECOND
+/// Another endpoint with our key wants the relay as well. Each time it takes our place we wait twice as long, up
+/// to 64 seconds, and start over once we were there undisturbed for longer than that.
+priv const CALM_NS: u64 = 120 * SECOND
+/// Bytes queued for the relay before packets are dropped. QUIC sends them again.
+priv const BACKLOG: u64 = 1_048_576
+
+@derive(Copy, Eq)
+priv enum Stage { Waiting, Naming, Dialling, Upgrading, Ready }
+
+/// What a step of the link has to tell.
+priv enum Note {
+    Up,
+    Down { why: str, proxy: Option<iroh.TunnelError> },
+    /// Somebody has to look this name up for `Link.found`.
+    LookUp { host: str },
+    /// A message with packets in it, as `iroh.RelayFrame.Packets` describes.
+    Packets { message: Vec<u8>, from: [u8; 32], segment: u64, at: u64 },
+}
+
+priv linear struct Link {
+    url: iroh.RelayUrl,
+    text: str,
+    token: Option<str>,
+    ca_sha256: Option<[u8; 32]>,
+    fd: Option<std.os.Fd>,
+    ws: http.WsClient,
+    proxy: Option<iroh.Proxy>,
+    /// Around `ws` while there is a connection. A list, because an Option's payload cannot be changed in
+    /// place.
+    wire: Vec<Wire>,
+    /// What the wire has for the socket, sent up to `sealed_at`.
+    sealed: std.bytes.Bytes,
+    sealed_at: u64,
+    stage: Stage,
+    /// When to dial again, or when to give up on the current try.
+    due: u64,
+    heard: u64,
+    /// Rounds that failed since it last worked. A round goes through every address of the relay's name.
+    fails: u64,
+    /// How often another endpoint with our key took our place, and since when we have it.
+    ousted: u64,
+    since: u64,
+    /// Which address this try is for, and all there are.
+    turn: u64,
+    homes: Vec<std.sys.SocketAddr>,
+    /// The name is being looked up. / `homes` is the answer, and no try has used it yet.
+    asked: bool,
+    named: bool,
+    /// The poller said the socket has something for us, and we did not look yet. A dial is not over before that: asked
+    /// too early, the socket reports no error although it is not connected.
+    ready: bool,
+    /// The poller watches for room to write, too.
+    wants_room: bool,
+    /// Random bytes for the masks of the next frames, none used twice.
+    masks: Vec<u8>,
+}
+
+/// Fails for a relay this link cannot speak to.
+priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
+    let url = iroh.RelayUrl.parse(relay.url)?
+    if !url.tls && relay.ca_sha256 is .Some(_) { fail iroh.Error.Invalid { why: "a pinned CA needs an https relay" } }
+    // A bearer token may only go out in the clear to this machine, and a proxy would read it on the way.
+    if !url.tls && relay.token is .Some(_) && (!url.is_local() || relay.proxy is .Some(_)) {
+        fail iroh.Error.Invalid { why: "a relay token needs https" }
+    }
+    Link {
+        text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
+        wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
+        stage: .Waiting, due: 0, heard: 0, fails: 0, ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
+    }
+}
+
+/// The next frame's mask. The system gives 64 at once: asking it for each is a good part of what a small packet costs.
+fn link_mask(mut l: Link) -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    if l.masks.is_empty() { l.masks = std.sys.Random.bytes(256)? }
+    let at = l.masks.len() - 4
+    let m = [l.masks[at], l.masks[at + 1], l.masks[at + 2], l.masks[at + 3]]
+    l.masks.truncate(at)
+    m
+}
+
+priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16)?
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
+/// Queues one message, or drops it when the relay is not there or too far behind.
+priv fn link_send(mut l: Link, message: [u8]) needs { std.sys.Random } {
+    if l.stage != .Ready || l.ws.tx_view().len() > BACKLOG { return }
+    l.put(message) ?? ()
+}
+
+priv fn Link.put(mut l: Link, message: [u8]) needs { std.sys.Random } fails { Broken } {
+    let key = link_mask(mut l) catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
+    l.ws.send_binary(message, key) catch { e => fail Broken { why: std.text.show(e) } }
+}
+
+priv fn io_broken(e: std.sys.IoError) -> Broken { Broken { why: "network error (${e.kind})" } }
+
+/// Closes the socket; the next step may dial again.
+priv fn Link.hang_up(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut l.fd, .None)
+    if move old is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+    l.end_wire()
+    l.ws = http.WsClient.closed()
+    l.stage = .Waiting
+}
+
+priv fn Link.end_wire(mut l: Link) needs { quic.Native } {
+    let old = try l.wire.pop_linear()
+    if move old is .Ok(w) { w.close() }
+    l.sealed.clear()
+    l.sealed_at = 0
+}
+
+priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    l.hang_up(mut poller)
+    let Link { fd, wire, .. } = move l
+    if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
+    Vec.drain_with(move wire) { move w => w.close() }
+}
+
+/// Does what can be done now.
+priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let r = try l.try_step(mut poller, key, now, mut notes)
+    if r is .Err(broken) {
+        // Nobody there: the other addresses first. Somebody who answered and then failed us is the relay,
+        // and what went wrong is worth telling.
+        let absent = l.stage != .Upgrading && l.stage != .Ready
+        l.hang_up(mut poller)
+        if absent && l.turn + 1 < l.homes.len() {
+            l.turn += 1
+            l.due = now
+            return
+        }
+        l.turn = 0
+        // 1, 2, 4, 8, 16, then 30 seconds.
+        l.due = now + (if l.fails < 5 { SECOND << l.fails } else { 30 * SECOND })
+        l.fails += 1
+        if broken.why == iroh.OUSTED {
+            if now >= l.since + CALM_NS { l.ousted = 0 }
+            l.due = now + (SECOND << std.num.min(l.ousted, 6))
+            l.ousted += 1
+        }
+        notes.push(.Down { why: broken.why.clone(), proxy: broken.proxy.clone() })
+    }
+}
+
+priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
+{
+    if l.stage == .Waiting {
+        if now < l.due { return }
+        if l.turn == 0 && !l.named && !l.knows_homes(now, mut notes) { return }
+        l.dial(mut poller, now)?
+    }
+    if l.stage == .Naming {
+        if now >= l.due { fail Broken { why: "looking up ${l.who()} takes too long" } }
+        return
+    }
+    if l.stage != .Ready && now >= l.due { fail Broken { why: "the relay does not answer" } }
+    if l.stage == .Ready && now >= l.heard + QUIET_NS { fail Broken { why: "the relay went silent" } }
+    if l.stage == .Dialling {
+        let .Some(fd) = l.fd else { return }
+        if !l.ready { return }
+        std.sys.Net.connect_finish(fd) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return },
+            e => fail io_broken(e),
+        }
+        l.stage = .Upgrading
+        l.due = now + LOGIN_NS
+    }
+    link_flush(mut l, mut poller)?
+    if !l.ready { return }
+    l.ready = false
+    l.receive(key, now, mut notes)?
+    link_flush(mut l, mut poller)?
+}
+
+/// Where the socket goes: the proxy if there is one.
+priv fn link_far(l: Link) -> (str, u16) { if l.proxy is .Some(p) { (p.host.clone(), p.port) } else { (l.url.name(), l.url.port()) } }
+
+priv fn Link.who(l: Link) -> str { if l.proxy is .Some(p) { "the proxy ${p.host}" } else { "the relay ${l.url.host}" } }
+
+/// Whether we can dial now. Otherwise asks for the name, once until the answer comes: a resolver that is stuck
+/// gets no second question.
+priv fn Link.knows_homes(mut l: Link, now: u64, mut notes: Vec<Note>) -> bool {
+    let (host, port) = link_far(l)
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(literal) {
+        l.homes = [literal]
+        return true
+    }
+    l.homes = []
+    l.stage = .Naming
+    l.due = now + LOGIN_NS
+    if !l.asked { notes.push(.LookUp { host }) }
+    l.asked = true
+    false
+}
+
+/// The answer to `Note.LookUp`. It counts even when we no longer waited for it.
+// Not a method, so that the state and the tests can call it.
+priv fn link_found(mut l: Link, host: str, addrs: Vec<str>) {
+    let (mine, port) = link_far(l)
+    if !l.asked || mine != host { return }
+    l.homes = (try std.sys.SocketAddr.from_dns(addrs, port)).unwrap_or([])
+    l.asked = false
+    l.named = true
+    l.stage = .Waiting
+    l.due = 0
+}
+
+priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
+{
+    l.named = false
+    if l.homes.is_empty() { fail Broken { why: "no address for ${l.who()}" } }
+    let random = nonce() catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
+    let headers: Vec<(str, str)> = []
+    if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
+    l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } }
+    l.end_wire()
+    l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy)?)
+    let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail io_broken(e) }
+    let (fresh, stage) = match move started {
+        .Connected { fd } => (fd, Stage.Upgrading),
+        .InProgress { fd } => (fd, Stage.Dialling),
+    }
+    l.stage = stage
+    let old = std.mem.replace(mut l.fd, .Some(move fresh))
+    if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
+    l.due = now + (if stage == .Dialling && l.turn + 1 < l.homes.len() { NEXT_NS } else { LOGIN_NS })
+    l.heard = now
+    l.wants_room = true
+    l.ready = false
+    if l.fd is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable).with(.Writable)) catch { e => fail io_broken(e) }
+    }
+}
+
+/// Whether bytes wait for the socket.
+priv fn Link.has_unsent(l: Link) -> bool { l.sealed_at < l.sealed.len() }
+
+/// Moves what the WebSocket has to say into the wire, once the last of it is sent, so that a slow relay
+/// fills `ws`, whose backlog is limited.
+priv fn Link.seal(mut l: Link) needs { quic.Native } fails { Broken } {
+    if l.has_unsent() || l.wire.is_empty_linear() { return }
+    l.sealed.clear()
+    l.sealed_at = 0
+    while l.ws.has_tx() {
+        let n = l.wire[0].write(l.ws.tx_view())?
+        if n == 0 { break }
+        l.ws.consume_tx(n)
+    }
+    l.wire[0].take(mut l.sealed)?
+}
+
+/// Sends what goes without waiting. Whether some is left, which has to wait for room.
+fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Broken } {
+    // Writing to a socket that is still connecting would end the process with SIGPIPE.
+    if l.stage != .Upgrading && l.stage != .Ready { return false }
+    l.seal()?
+    let .Some(fd) = l.fd else { return false }
+    while l.has_unsent() {
+        let n = std.sys.Net.send_vectored2(fd, l.sealed.view_of()[l.sealed_at..l.sealed.len()], b"") catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { break },
+            e => fail io_broken(e),
+        }
+        l.sealed_at += n
+    }
+    l.has_unsent()
+}
+
+priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken } {
+    // While it connects, room is what says that it did.
+    if l.stage != .Upgrading && l.stage != .Ready { return }
+    let wants = link_push(mut l)?
+    let .Some(fd) = l.fd else { return }
+    if wants != l.wants_room {
+        l.wants_room = wants
+        let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, interest) catch { e => fail io_broken(e) }
+    }
+}
+
+priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>) needs { quic.Native, std.sys.Net, std.sys.Random } fails { Broken } {
+    let (raw, bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let events: Vec<http.WsEvent> = []
+    for _ in 0..16 {
+        let .Some(fd) = l.fd else { return }
+        raw.clear()
+        bytes.clear()
+        let n = std.sys.Net.recv_upto(fd, mut raw, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return },
+            e => fail io_broken(e),
+        }
+        if n == 0 { fail l.wire[0].hung_up("the relay hung up") }
+        l.heard = now
+        if l.wire[0].feed(raw.view_of(), mut bytes)? { fail l.wire[0].hung_up("the relay hung up") }
+        events.clear()
+        l.ws.receive(bytes.view_of(), mut events) catch {
+            http.WsError.BadUpgrade { status, .. } => fail Broken { why: "the relay refused the connection (HTTP $status)" },
+            e => fail Broken { why: std.text.show(e) },
+        }
+        while l.ws.has_pending_reply() {
+            let m = link_mask(mut l) catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
+            if !l.ws.encode_next_reply(m) { break }
+        }
+        for event in events {
+            match event {
+                .Message(.Binary(message)) => l.take(message, key, mut notes)?,
+                .Closed(_) => fail Broken { why: "the relay closed the connection" },
+                .Opened { .. } | .Message(.Text(_)) | .Ping(_) | .Pong(_) => (),
+            }
+        }
+        // That was all. The poller tells when there is more.
+        if n < 65_536 { return }
+    }
+}
+
+priv fn Link.take(mut l: Link, message: Vec<u8>, key: iroh.SecretKey, mut notes: Vec<Note>) needs { std.sys.Random } fails { Broken } {
+    let frame = iroh.RelayFrame.decode(message) catch { std.Malformed { .. } => fail Broken { why: "the relay sent nonsense" } }
+    let answer = std.bytes.Bytes.new()
+    match frame {
+        .Challenge(challenge) => if l.stage == .Upgrading { iroh.push_login(mut answer, key, challenge, l.url) },
+        .Confirmed => if l.stage == .Upgrading {
+            l.stage = .Ready
+            l.fails = 0
+            l.since = l.heard
+            notes.push(.Up)
+        },
+        .Denied { why } => fail Broken { why: "the relay denied access: $why" },
+        .Packets { from, segment, at, .. } => if l.stage == .Ready { notes.push(.Packets { message: message.clone(), from, segment, at }) },
+        .Ping(ping) => iroh.push_pong(mut answer, ping),
+        .Replaced => fail Broken { why: iroh.OUSTED.clone() },
+        // The relay hangs up when it restarts, and we dial again then.
+        .Restarting { .. } | .Gone(_) | .Pong(_) | .RateLimited | .Other => (),
+    }
+    if answer.len() > 0 { l.put(answer.view_of())? }
+}

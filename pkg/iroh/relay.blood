@@ -1,0 +1,247 @@
+/// The relay protocol, version 3: what each WebSocket message to and from an iroh relay holds.
+/// Pure: it turns values into bytes and back, and whoever owns the socket sends them.
+namespace iroh
+
+/// The WebSocket subprotocol to ask for. Earlier versions let a relay replay a login elsewhere.
+pub const RELAY_PROTOCOL: str = "iroh-relay-v3"
+/// A QUIC packet larger than this is not forwarded.
+pub const RELAY_MAX_PACKET: u64 = 65_536
+
+priv const LOGIN_CONTEXT: str = "iroh-relay handshake v3 challenge signature"
+
+/// A relay's address in the one spelling both ends sign.
+@derive(Eq, Show)
+pub struct RelayUrl {
+    pub tls: bool
+    /// Without the trailing dot a name may have; IPv6 in brackets.
+    pub host: str
+    /// Set when it is not the scheme's own.
+    priv given_port: Option<u16>
+    /// Starts and ends with a slash.
+    priv path: str
+}
+
+/// Parses an http, https, ws or wss URL. User, query and fragment are dropped.
+pub fn RelayUrl.parse(url: str) -> RelayUrl fails { Error } {
+    let bad = Error.Invalid { why: "not a relay URL: $url" }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => fail bad }
+    let tls = u.scheme == "https" || u.scheme == "wss"
+    if !tls && u.scheme != "http" && u.scheme != "ws" { fail bad }
+    let host = if u.host.ends_with(".") { u.host[0..u.host.len() - 1].clone() } else { u.host.clone() }
+    if host == "" || host.ends_with(".") { fail bad }
+    RelayUrl { tls, host, given_port: u.port, path: if u.path.ends_with("/") { u.path.clone() } else { "${u.path}/" } }
+}
+
+/// The form logins are signed over.
+pub fn RelayUrl.canonical(u: RelayUrl) -> str { "${if u.tls { "https" } else { "http" }}://${u.authority()}${u.path}" }
+
+/// What the Host header says.
+pub fn RelayUrl.authority(u: RelayUrl) -> str {
+    let .Some(port) = u.given_port else { return u.host.clone() }
+    "${u.host}:$port"
+}
+
+pub fn RelayUrl.port(u: RelayUrl) -> u16 { u.given_port ?? (if u.tls { 443 } else { 80 }) }
+
+/// The path the WebSocket is opened at.
+/// Whether it is on this machine. Only then may anything go there without TLS.
+pub fn RelayUrl.is_local(u: RelayUrl) -> bool { u.host == "127.0.0.1" || u.host == "[::1]" || u.host == "localhost" }
+
+/// The host as DNS and TLS want it: IPv6 without brackets.
+pub fn RelayUrl.name(u: RelayUrl) -> str { if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() } }
+
+/// The HTTP target of another page of this server. `path` starts with a slash.
+pub fn RelayUrl.page(u: RelayUrl, path: str) -> str { "${u.path[0..u.path.len() - 1]}$path" }
+
+pub fn RelayUrl.target(u: RelayUrl) -> str { "${u.path}relay" }
+
+/// The path that is asked for to see how far away the relay is.
+pub fn RelayUrl.probe_target(u: RelayUrl) -> str { "${u.path}ping" }
+
+/// A message from the relay.
+@derive(Eq, Show)
+pub enum RelayFrame {
+    /// Prove your id: answer with `push_login`.
+    Challenge([u8; 16]),
+    /// Logged in.
+    Confirmed,
+    Denied { why: str },
+    /// QUIC packets another endpoint sent us: the message from `at` on, every `segment` bytes one
+    /// packet, or all of it one packet when 0. The relay vouches for `from`; QUIC proves it.
+    Packets { from: [u8; 32], ecn: u8, segment: u64, at: u64 },
+    /// An endpoint that sent us something has left the relay.
+    Gone([u8; 32]),
+    /// Answer with `push_pong`.
+    Ping([u8; 8]),
+    Pong([u8; 8]),
+    /// The relay restarts: come back after `wait_ms` and keep trying for `try_ms`.
+    Restarting { wait_ms: u32, try_ms: u32 },
+    /// Another connection took over our id: this one gets nothing any more.
+    Replaced,
+    /// Packets were dropped because we send too fast.
+    RateLimited,
+    /// Healthy again, or something newer than this code. Ignore it.
+    Other,
+}
+
+pub fn RelayFrame.decode(message: [u8]) -> RelayFrame fails { std.Malformed } {
+    let bad = std.Malformed { at: 0 }
+    if message.len() == 0 { fail bad }
+    let body = message[1..message.len()]
+    match message[0] {
+        0 => .Challenge(exactly_16(body)?),
+        2 => .Confirmed,
+        3 => {
+            // A length, then that much text. 127 bytes of reason are plenty.
+            if body.len() == 0 { fail bad }
+            let len = std.num.min((body[0] & 0x7f).to_u64(), body.len() - 1)
+            .Denied { why: std.text.from_utf8_slice(body[1..1 + len]) ?? "no reason given" }
+        },
+        6 => {
+            if body.len() < 34 { fail bad }
+            .Packets { from: exactly_32(body[0..32])?, ecn: body[32] & 3, segment: 0, at: 34 }
+        },
+        7 => {
+            if body.len() < 36 { fail bad }
+            .Packets { from: exactly_32(body[0..32])?, ecn: body[32] & 3, segment: body[33].to_u64() * 256 + body[34].to_u64(), at: 36 }
+        },
+        8 => .Gone(exactly_32(body)?),
+        9 => .Ping(exactly_8(body)?),
+        10 => .Pong(exactly_8(body)?),
+        12 => {
+            if body.len() != 8 { fail bad }
+            .Restarting { wait_ms: std.bytes.load_u32_be(body, 0), try_ms: std.bytes.load_u32_be(body, 4) }
+        },
+        13 => {
+            if body.len() == 0 { fail bad }
+            if body[0] == 1 { .Replaced } else if body[0] == 2 { .RateLimited } else { .Other }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn login_text(challenge: [u8; 16], url: RelayUrl) -> [u8; 32] {
+    let hash = std.hash.Blake3.derive_key(LOGIN_CONTEXT)
+    hash.update(challenge)
+    hash.update(url.canonical())
+    hash.finish()
+}
+
+/// Answers a challenge: our id, and a signature over the challenge and this relay's URL.
+pub fn push_login(mut out: std.bytes.Bytes, key: SecretKey, challenge: [u8; 16], url: RelayUrl) {
+    out.push_byte(1)
+    out.push_bytes(key.id().to_bytes())
+    out.push_byte(64)
+    out.push_bytes(key.sign(login_text(challenge, url)))
+}
+
+/// Who sent this answer to `challenge`, once the signature proves it for a relay at one of `urls`.
+pub fn read_login(message: [u8], challenge: [u8; 16], urls: Vec<RelayUrl>) -> Option<EndpointId> {
+    if message.len() != 98 || message[0] != 1 || message[33] != 64 { return .None }
+    let who = try EndpointId.from_bytes(exactly_32(message[1..33]) ?? [0u8; 32])
+    let .Ok(id) = who else { return .None }
+    if urls.any({ url => id.verify(login_text(challenge, url), message[34..98]) }) { .Some(id) } else { .None }
+}
+
+/// What a client that is logged in says to the relay.
+@derive(Copy, Eq, Show)
+pub enum ClientFrame {
+    /// QUIC packets for this endpoint. `forward` turns the message into the one it gets.
+    Packets { to: [u8; 32] },
+    Ping([u8; 8]),
+    Pong,
+}
+
+pub fn ClientFrame.decode(message: [u8]) -> ClientFrame fails { std.Malformed } {
+    if message.len() == 0 { fail std.Malformed { at: 0 } }
+    let body = message[1..message.len()]
+    match message[0] {
+        4 | 5 => {
+            if body.len() < (if message[0] == 4 { 34 } else { 36 }) { fail std.Malformed { at: message.len() } }
+            .Packets { to: exactly_32(body[0..32])? }
+        },
+        9 => .Ping(exactly_8(body)?),
+        10 => .Pong,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+/// Turns a client's `Packets` into what the endpoint it names gets, in place: both have the same shape.
+pub fn forward(mut message: Vec<u8>, from: [u8; 32]) {
+    message[0] += 2
+    for i in 0..32 { message[1 + i] = from[i] }
+}
+
+pub fn push_challenge(mut out: std.bytes.Bytes, challenge: [u8; 16]) {
+    out.push_byte(0)
+    out.push_bytes(challenge)
+}
+
+pub fn push_confirmed(mut out: std.bytes.Bytes) { out.push_byte(2) }
+
+/// `why` is cut to 127 bytes.
+pub fn push_denied(mut out: std.bytes.Bytes, why: str) {
+    let len = why.floor_char_boundary(std.num.min(why.len(), 127))
+    out.push_byte(3)
+    out.push_byte(len.to_u8())
+    out.push_str(why[0..len])
+}
+
+pub fn push_gone(mut out: std.bytes.Bytes, id: [u8; 32]) {
+    out.push_byte(8)
+    out.push_bytes(id)
+}
+
+pub fn push_ping(mut out: std.bytes.Bytes, ping: [u8; 8]) {
+    out.push_byte(9)
+    out.push_bytes(ping)
+}
+
+/// Whether another connection took over the client's id, or it has it back.
+pub fn push_replaced(mut out: std.bytes.Bytes, replaced: bool) {
+    out.push_byte(13)
+    out.push_byte(if replaced { 1 } else { 0 })
+}
+
+/// One QUIC packet for `to`. `ecn` is the IP header's two bits.
+pub fn push_packet(mut out: std.bytes.Bytes, to: [u8; 32], ecn: u8, packet: [u8]) {
+    out.push_byte(4)
+    out.push_bytes(to)
+    out.push_byte(ecn)
+    out.push_bytes(packet)
+}
+
+/// Several packets for `to`, each `segment` bytes long but the last, which may be shorter.
+pub fn push_packets(mut out: std.bytes.Bytes, to: [u8; 32], ecn: u8, segment: u16, packets: [u8]) {
+    out.push_byte(5)
+    out.push_bytes(to)
+    out.push_byte(ecn)
+    out.push_u16_be(segment)
+    out.push_bytes(packets)
+}
+
+pub fn push_pong(mut out: std.bytes.Bytes, ping: [u8; 8]) {
+    out.push_byte(10)
+    out.push_bytes(ping)
+}
+
+priv fn exactly_8(b: [u8]) -> [u8; 8] fails { std.Malformed } {
+    if b.len() != 8 { fail std.Malformed { at: b.len() } }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8 { out[i] = b[i] }
+    out
+}
+
+priv fn exactly_16(b: [u8]) -> [u8; 16] fails { std.Malformed } {
+    if b.len() != 16 { fail std.Malformed { at: b.len() } }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 { out[i] = b[i] }
+    out
+}
+
+priv fn exactly_32(b: [u8]) -> [u8; 32] fails { std.Malformed } {
+    if b.len() != 32 { fail std.Malformed { at: b.len() } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = b[i] }
+    out
+}

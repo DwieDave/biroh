@@ -1,0 +1,116 @@
+namespace iroh
+
+// Every expected value here is what `interop identity` prints from iroh 1.7.0.
+
+struct Vector { seed: u8, id: str, z32: str, empty: str, hello: str }
+
+fn vectors() -> Vec<Vector> { [
+    Vector { seed: 0x00, id: "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29", z32: "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo", empty: "8f895b3cafe2c9506039d0e2a66382568004674fe8d237785092e40d6aaf483e4fc60168705f31f101596138ce21aa357c0d32a064f423dc3ee4aa3abf53f803", hello: "b0b47780f096ae60bfff8d8e7b19c36b321ae6e69cca972f2ff987ef30f20d29774b53bae404485c4391ddf1b3f37aaa8a9747f984eb0884e8aa533386e73305" },
+    Vector { seed: 0x19, id: "31f3322d4923d36c41c109bdb0099193187bed99942096e4926a24c77efd0d2f", z32: "g83urmkjrxjsaoqbbg65ynct1cc8z5c31oojp3r1pe1cq9z7bwzo", empty: "37f353bbd08b88f012286f4b67462e2c10a153cd710fc8b577bec7176166dc95a1c78d803d50af562e125a93a765d467cedce6e290bbbca499886c4ae3fcc50b", hello: "8e935c78cbcd281fad6ef93da6edba4702dda28f1a1e9072eaf562e887f79d6b153235d21840b4a50964b4ee89c47f7829b2f642a97efc17af4aa786d3530903" },
+    Vector { seed: 0x33, id: "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce", z32: "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y", empty: "4319c3f9a2835a3385f2c253e005cf045d5cd637c5e9ef3264e22c000881aedbca16cc9e33cfaf06a8d5bc075d03fb492b38836c30d353eff932918c8428ed05", hello: "f8f456e657b2cb01db87c01ee7783e34b450623f29ab39d8fee38ebcc6b5b6f5f7fc2c4bdddc4d100148b72e5a2bcafc06945d84497acfef3a08c3f67b9b050d" },
+    Vector { seed: 0x42, id: "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12", z32: "rfjxtwc5xrq1etj1emoi6mimp15h96u5pjxpgyrz1a8ypgrb5cjy", empty: "3f9f3147d0dd159f334cb800435ae49a2837adae5e6b2394906edc2cfed829785e3dd186eb2fed1319a0451917cb6617fcbe9382e0d1343eb5ffd4a9a2dd820c", hello: "92fe576d4d2bde8fd4dd1cc4ed90e7f630fc61036abda3e048b3ba200736eaf2308800354ee37930e9a1ccec8bf5566baffb35ccdfecea5bfcfa388ace480808" },
+    Vector { seed: 0x77, id: "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7", z32: "3bj44dac4k5bumijfuzcj9kswjgsjgqiou881jm6ez87orh5cnuo", empty: "9a449794941b47a9b247dee2369ac721ea14a3a28e10f7a16eb3982eb7f2a1e299a9e31a45a29f4f940e75d55a7551ef4e13c26bb77ed06ed2c19f41f2471701", hello: "244b575c1b09c50be16e28ae4049ca0393ab62cfd6060c14e3950cd81dd7738321c879c2186140b31525959974fa8b2fa0a36630e17640c2ec85212f0a02cc0d" },
+] }
+
+fn id_42() -> EndpointId {
+    let key = SecretKey.from_bytes([0x42; 32])
+    defer key.wipe()
+    key.id()
+}
+
+fn parse_error(text: str) -> Option<KeyError> {
+    let r: Result<EndpointId, KeyError> = try { .Ok(EndpointId.parse(text)?) } catch { e => .Err(e) }
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "keys, text forms and signatures match iroh" {
+    for v in vectors() {
+        let key = SecretKey.from_bytes([v.seed; 32])
+        defer key.wipe()
+        let id = key.id()
+        assert "$id" == v.id
+        assert id.short() == v.id[0..10]
+        assert id.to_z32() == v.z32
+        assert EndpointId.parse(v.id)? == id
+        assert EndpointId.from_z32(v.z32)? == id
+        assert std.enc.hex_str(key.sign("")) == v.empty
+        assert std.enc.hex_str(key.sign("hello world")) == v.hello
+        assert id.verify("hello world", key.sign("hello world"))
+    }
+}
+
+test "parses what iroh parses and refuses the rest" {
+    let hex = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    let b32 = "EFJPRUM3PEOSIRJSILQV6LVLNS3476T3NJPNGAEXSYHANGEB3MJA"
+    assert EndpointId.parse(b32)? == id_42()
+    assert EndpointId.parse("efjprum3peosirjsilqv6lvlns3476t3njpngaexsyhangeb3mja")? == id_42()
+    assert parse_error("2152F8D19B791D24453242E15F2EAB6CB7CFFA7B6A5ED30097960E069881DB12") == .Some(KeyError.BadHex)
+    assert parse_error(hex[0..62]) == .Some(KeyError.BadLength)
+    assert parse_error("$b32====") == .Some(KeyError.BadLength)
+    // The last character carries four bits that must be zero.
+    assert parse_error("${b32[0..51]}B") == .Some(KeyError.BadBase32)
+    assert parse_error(b32[0..48]) == .Some(KeyError.BadLength)
+    assert parse_error("") == .Some(KeyError.BadLength)
+    assert parse_error("0200000000000000000000000000000000000000000000000000000000000000") == .Some(KeyError.BadKey)
+}
+
+test "accepts exactly the encodings iroh accepts as points" {
+    // Whether each y is a point: 0..63, then the non-canonical p..p+18, each with and without the sign bit.
+    let small = "1101111001100011101101011111111011010101101110001001101111101111"
+    let small_sign = "1101111001100011101101011111111011010101101110001001101111101111"
+    let big = "1101111001100011101"
+    let big_sign = "1101111001100011101"
+    for y in 0..64 {
+        let b: [u8; 32] = [0u8; 32]
+        b[0] = y.to_u8()
+        assert is_point(b) == (small.byte(y) == '1')
+        b[31] = 0x80
+        assert is_point(b) == (small_sign.byte(y) == '1')
+    }
+    for y in 0..19 {
+        let b: [u8; 32] = [0xffu8; 32]
+        b[0] = (0xed + y).to_u8()
+        assert is_point(b) == (big_sign.byte(y) == '1')
+        b[31] = 0x7f
+        assert is_point(b) == (big.byte(y) == '1')
+    }
+}
+
+test "refuses another key, message or signature" {
+    let key = SecretKey.from_bytes([0x42; 32])
+    defer key.wipe()
+    let other = SecretKey.from_bytes([0x19; 32])
+    defer other.wipe()
+    let sig = key.sign("hello")
+    assert !other.id().verify("hello", sig)
+    assert !key.id().verify("hellO", sig)
+    assert !key.id().verify("hello", sig[0..63])
+    sig[40] ^= 1
+    assert !key.id().verify("hello", sig)
+}
+
+test "refuses keys and signatures of small order" {
+    // The identity as key and as R, with S = 0, satisfies the plain equation for every message.
+    let one: [u8; 32] = [0u8; 32]
+    one[0] = 1
+    let sig: [u8; 64] = [0u8; 64]
+    sig[0] = 1
+    assert !EndpointId.from_bytes(one)?.verify("anything", sig)
+}
+
+test "a secret key survives its text and byte forms" {
+    let key = SecretKey.parse("4242424242424242424242424242424242424242424242424242424242424242")?
+    defer key.wipe()
+    assert key.to_bytes() == [0x42; 32]
+    assert key.id() == id_42()
+}
+
+test "generated keys differ" {
+    provide { std.sys.Host } {
+        let a = SecretKey.generate()?
+        defer a.wipe()
+        let b = SecretKey.generate()?
+        defer b.wipe()
+        assert a.id() != b.id()
+    }
+}

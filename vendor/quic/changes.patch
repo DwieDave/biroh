@@ -1,0 +1,1734 @@
+diff --git b/pkg/quic/burst.blood b/pkg/quic/burst.blood
+new file mode 100644
+index 0000000..370e9ac
+--- /dev/null
++++ b/pkg/quic/burst.blood
+@@ -0,0 +1,125 @@
++/// Many packets with one call to the system.
++namespace quic
++
++/// How many packets a `Burst` holds.
++pub const BURST: u64 = 64
++/// The longest packet that fits a `Burst`: a `TransportConfig`'s `max_udp_payload_size` where paths may carry
++/// more than Ethernet's 1,452 bytes. QUIC finds out which do, for which its socket needs `tune`.
++pub const JUMBO: u64 = 8_940
++/// The room one packet that comes in gets. What is longer is cut, and no such packet is ours.
++priv const SLOT: u64 = 9_216
++
++/// Packets on their way in or out, and where each comes from or goes. It takes `BURST` times 9 KiB, so keep one
++/// for as long as there is much to do, and use it again.
++pub struct Burst {
++    bytes: std.bytes.Bytes,
++    sizes: Vec<u32>,
++    addrs: Vec<RawAddr>,
++    /// Where each packet begins.
++    starts: Vec<u64>,
++    len: u64,
++}
++
++pub fn Burst.new() -> Burst {
++    let (sizes, addrs, starts): (Vec<u32>, Vec<RawAddr>, Vec<u64>) = ([], [], [])
++    for _ in 0..BURST {
++        sizes.push(0)
++        addrs.push(raw_addr_zero())
++        starts.push(0)
++    }
++    Burst { bytes: std.bytes.Bytes.zeroed(BURST * SLOT), sizes, addrs, starts, len: 0 }
++}
++
++pub fn Burst.len(b: Burst) -> u64 { b.len }
++
++pub fn Burst.packet(b: Burst, i: u64) -> [u8] from { b } { b.bytes.view_of()[b.starts[i]..b.starts[i] + b.sizes[i].to_u64()] }
++
++/// Where packet `i` comes from or goes to.
++pub fn Burst.addr(b: Burst, i: u64) -> Option<std.sys.SocketAddr> { socket_addr_of_raw(b.addrs[i]) }
++
++/// How many packets from `i` on go to the same address and could be cut out of one piece again: all as long as
++/// the first, only the last may be shorter.
++pub fn Burst.alike(b: Burst, i: u64) -> u64 {
++    let n: u64 = 1
++    while i + n < b.len && b.addrs[i + n] == b.addrs[i] && b.sizes[i + n] <= b.sizes[i] && b.sizes[i + n - 1] == b.sizes[i] { n += 1 }
++    n
++}
++
++/// Packets `i` to `i + n` in one piece, for a burst that `write_burst` filled.
++pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_of()[b.starts[i]..b.starts[i + n - 1] + b.sizes[i + n - 1].to_u64()] }
++
++/// Makes `fd`, the system's own as for `receive`, fit for a connection: it sends every packet whole or not at all,
++/// as RFC 9000, section 14 asks, and has room for all that streams may have under way.
++pub fn tune(fd: std.os.Fd) needs { Native } {
++    Native.whole_udp_fd(fd.borrow().raw_fd())
++    let _ = Native.tune_udp_fd(fd.borrow().raw_fd(), UDP_SOCK_BUF_BYTES)
++}
++
++/// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
++/// `std.sys.Net.native_fd` says so.
++pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { Native } fails { Error } {
++    b.len = 0
++    let got = std.ffi.CSize.from_u64(0)
++    let rc = Native.udp_recv_batch(
++        fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), std.ffi.CSize.from_u64(SLOT), mut b.sizes.slice_mut(0, BURST), mut b.addrs.slice_mut(0, BURST),
++        std.ffi.CSize.from_u64(BURST), mut got,
++    )
++    if rc != BQ_OK { fail Error.IoError { detail: "UDP batch recv failed" } }
++    b.len = got.to_u64()
++    for i in 0..b.len {
++        b.starts[i] = i * SLOT
++        b.sizes[i] = std.num.min(b.sizes[i], SLOT.to_u32())
++    }
++}
++
++/// Sends packets `i` to `i + n`, which all go to the address of the first, over `fd` as for `receive`. One that
++/// can't go, being too long or without room, is lost, and those after it still have their turn.
++pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { Native } {
++    let to = b.addrs[i]
++    let (at, end) = (i, i + n)
++    while at < end {
++        let sent = std.ffi.CSize.from_u64(0)
++        let _ = Native.udp_send_batch(fd.borrow().raw_fd(), mut to, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
++        at += std.num.max(sent.to_u64(), 1)
++    }
++}
++
++/// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs
++/// half as much there. None where the system can't, and on Linux; then `fd` serves for `to` as for all others.
++pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { Native } {
++    let raw = raw_addr_of(to)
++    let made = Native.udp_beside(fd.borrow().raw_fd(), mut raw)
++    if made < 0 { return .None }
++    let own = std.os.from_raw(made)
++    tune(own)
++    .Some(move own)
++}
++
++/// Like `send`, over a socket from `beside`. False when that takes no more packets.
++pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { Native } {
++    let nobody = raw_addr_zero()
++    let (at, end) = (i, i + n)
++    while at < end {
++        let sent = std.ffi.CSize.from_u64(0)
++        let rc = Native.udp_send_batch(fd.borrow().raw_fd(), mut nobody, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
++        if rc != BQ_OK && rc != BQ_ERR_INVALID_ARG { return false }
++        at += std.num.max(sent.to_u64(), 1)
++    }
++    true
++}
++
++/// Fills `b` with what the connection has to send now, and no more than may leave at once at its pace. True when
++/// it is full, so that there may be more.
++pub fn Connection.write_burst(mut c: Connection, mut b: Burst, now_ns: u64) -> bool needs { Native } fails { Error } {
++    b.len = 0
++    // Ten is what RFC 9002 lets a new connection begin with.
++    let most = std.num.clamp(Native.conn_send_packets(c.ptr).to_u64(), 10, BURST)
++    let batch = conn_write_batch_with_remotes_into(mut c, mut b.bytes, mut b.sizes, mut b.addrs.slice_mut(0, most), most, now_ns)?
++    let at: u64 = 0
++    for i in 0..batch.packet_count {
++        b.starts[i] = at
++        at += b.sizes[i].to_u64()
++    }
++    b.len = batch.packet_count
++    b.len == most
++}
+diff --git a/pkg/quic/conn.blood b/pkg/quic/conn.blood
+index 134ce6a..d87efe9 100644
+--- a/pkg/quic/conn.blood
++++ b/pkg/quic/conn.blood
+@@ -14,6 +14,7 @@ namespace quic
+ pub linear struct ClientTlsCtx {
+     priv ptr: std.ffi.MutPtr<u8>,
+     priv verify: VerifyMode,
++    priv raw_key: bool = false,
+ }
+ 
+ /// Reusable, immutable server TLS 1.3 context (certificate chain, private key, ALPN).
+@@ -113,6 +114,55 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { Native } f
+     ClientTlsCtx { ptr, verify: config.verify }
+ }
+ 
++/// RFC 7250 raw-public-key identity, Ed25519 only and mutually authenticated.
++pub struct RawKeyConfig {
++    /// The local Ed25519 private key seed.
++    pub seed: [u8; 32],
++    pub alpn: Vec<str>,
++    /// OpenSSL group list such as `"X25519MLKEM768"`; empty keeps OpenSSL's defaults.
++    pub groups: str = "",
++}
++
++priv fn raw_key_ctx(config: RawKeyConfig, peer: Option<[u8; 32]>, is_server: u32) -> std.ffi.MutPtr<u8> needs { Native } fails { Error } {
++    let alpn_wire = encode_alpn_wire(config.alpn)?
++    let expected = std.bytes.Bytes.new()
++    if peer is .Some(key) { expected.push_bytes(key) }
++    let groups = bytes_from_str(config.groups)
++    let err_buf = std.bytes.Bytes.zeroed(256)
++    let err_len = std.ffi.CSize.from_u64(0)
++    let .Some(ptr) = Native.tls_raw_key_new(
++        is_server,
++        config.seed,
++        expected.view_of(),
++        alpn_wire.view_of(),
++        groups.view_of(),
++        mut err_buf.slice_mut(0, 256),
++        mut err_len,
++    ) else {
++        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "raw-key TLS setup failed")
++        fail Error.TlsError { detail: msg }
++    }
++    ptr
++}
++
++/// A client context that completes a handshake only with the holder of `peer`.
++pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { Native } fails { Error } {
++    ClientTlsCtx { ptr: raw_key_ctx(config, .Some(peer), 0u32)?, verify: .VerifyPeer, raw_key: true }
++}
++
++/// A server context that takes any client proving an Ed25519 key; see `Connection.peer_raw_key`.
++pub fn ServerTlsCtx.with_raw_key(config: RawKeyConfig) -> ServerTlsCtx needs { Native } fails { Error } {
++    ServerTlsCtx { ptr: raw_key_ctx(config, .None, 1u32)? }
++}
++
++/// The peer's authenticated raw public key: `.None` before the handshake completes and on
++/// connections that use certificates.
++pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { Native } {
++    let out: [u8; 32] = [0u8; 32]
++    if Native.conn_peer_key(c.ptr, mut out) != BQ_OK { return .None }
++    .Some(out)
++}
++
+ /// Releases the native client TLS 1.3 context.
+ pub fn ClientTlsCtx.close(move ctx: ClientTlsCtx) needs { Native } {
+     let ClientTlsCtx { ptr, .. } = move ctx
+@@ -188,7 +238,7 @@ pub fn Connection.client_with_tls(
+     now_ns: u64,
+ ) -> Connection needs { Native } fails { Error } {
+     validate_transport_config(transport)?
+-    let (reference, is_ip) = client_reference(server_name, tls.verify)?
++    let (reference, is_ip) = client_reference(server_name, if tls.raw_key { .InsecureSkipVerify } else { tls.verify })?
+     let laddr = raw_addr_of(local_addr)
+     let raddr = raw_addr_of(remote_addr)
+     let rcfg = raw_transport_cfg(transport)
+@@ -243,6 +293,45 @@ pub fn Connection.server_with_tls(
+     Connection { ptr, role: .Server, max_udp_payload_size: transport.max_udp_payload_size }
+ }
+ 
++/// The same for an Initial packet that answers a Retry made with `secret`. Fails unless its token was given to
++/// `remote_addr` less than 10 seconds ago.
++pub fn Connection.server_after_retry(
++    secret: [u8; 32],
++    tls: ServerTlsCtx,
++    initial_pkt: [u8],
++    transport: TransportConfig,
++    local_addr: std.sys.SocketAddr,
++    remote_addr: std.sys.SocketAddr,
++    now_ns: u64,
++) -> Connection needs { Native } fails { Error } {
++    validate_transport_config(transport)?
++    let laddr = raw_addr_of(local_addr)
++    let raddr = raw_addr_of(remote_addr)
++    let rcfg = raw_transport_cfg(transport)
++    let err_buf = std.bytes.Bytes.zeroed(256)
++    let err_len = std.ffi.CSize.from_u64(0)
++    let .Some(ptr) = Native.conn_server_retried(
++        secret, tls.ptr, initial_pkt, mut laddr, mut raddr, mut rcfg, now_ns, mut err_buf.slice_mut(0, 256), mut err_len,
++    ) else {
++        let msg = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "failed to accept server connection")
++        fail Error.ProtocolError { detail: msg }
++    }
++    Connection { ptr, role: .Server, max_udp_payload_size: transport.max_udp_payload_size }
++}
++
++/// Appends the Retry packet (RFC 9000 §8.1.2) that answers `initial_pkt`. It costs no state: a client that really
++/// is at `remote_addr` comes back with its token, for `Connection.server_after_retry`.
++pub fn write_retry(secret: [u8; 32], initial_pkt: [u8], remote_addr: std.sys.SocketAddr, now_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { Native } fails { Error } {
++    let raddr = raw_addr_of(remote_addr)
++    let start = out.len()
++    out.resize(start + 256, 0u8)
++    let written = std.ffi.CSize.from_u64(0)
++    let rc = Native.write_retry(secret, initial_pkt, mut raddr, now_ns, mut out.slice_mut(start, start + 256), mut written)
++    out.truncate(start + written.to_u64())
++    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
++    written.to_u64()
++}
++
+ /// Releases all native QUIC and TLS state owned by this connection.
+ pub fn Connection.destroy(move c: Connection) needs { Native } {
+     let Connection { ptr, .. } = move c
+@@ -587,6 +676,19 @@ pub fn Connection.max_datagram_size(c: Connection) -> u64 needs { Native } {
+     st.max_datagram_size
+ }
+ 
++/// Client only: tests the path from `local` to `remote` and moves the connection there once the peer
++/// answers on it. Until then, and if it never does, everything stays where it is. `local` has to
++/// differ from the current one, and the server has to allow it (`TransportConfig.allow_migration`).
++pub fn Connection.migrate(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) needs { Native } fails { Error } {
++    let laddr = raw_addr_of(local)
++    let raddr = raw_addr_of(remote)
++    let rc = Native.conn_migrate(c.ptr, mut laddr, mut raddr, now_ns)
++    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
++}
++
++/// The peer's address on the path in use.
++pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> needs { Native } { conn_active_remote_addr(c) }
++
+ /// Initiates an RFC 9001 §6 1-RTT key update on this connection.
+ pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { Native } fails { Error } {
+     let rc = Native.conn_key_update(c.ptr, now_ns)
+diff --git a/pkg/quic/ffi.blood b/pkg/quic/ffi.blood
+index 2762a47..18c9562 100644
+--- a/pkg/quic/ffi.blood
++++ b/pkg/quic/ffi.blood
+@@ -41,7 +41,7 @@ priv const BQ_EV_CONNECTION_CLOSED: u32 = 9u32
+ priv const BQ_EV_NEW_SCID: u32 = 10u32
+ priv const BQ_EV_RETIRE_SCID: u32 = 11u32
+ 
+-@derive(Copy)
++@derive(Copy, Eq)
+ @repr(C)
+ priv struct RawAddr {
+     ip: [u8; 16],
+@@ -66,6 +66,8 @@ priv struct RawTransportCfg {
+     handshake_timeout_ns: u64,
+     cc_algo: u32,
+     grease_quic_bit: u32,
++    allow_migration: u32,
++    pad: u32,
+ }
+ 
+ @repr(C)
+@@ -161,8 +163,52 @@ pub shareable extern service Native {
+         mut err_len: std.ffi.CSize,
+     ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_tls_server_new"
+ 
++    priv fn tls_raw_key_new(
++        is_server: u32,
++        seed: [u8],
++        expected_peer: [u8],
++        alpn_wire: [u8],
++        groups: [u8],
++        mut err_buf: [u8],
++        mut err_len: std.ffi.CSize,
++    ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_tls_raw_key_new"
++
++    priv fn conn_peer_key(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "blood_quic_conn_peer_key"
++
+     priv fn tls_free(tls_ctx: std.ffi.MutPtr<u8>) = "blood_quic_tls_free"
+ 
++    priv fn tls_pin_ca(tls_ctx: std.ffi.MutPtr<u8>, sha256: [u8]) -> i32 = "blood_quic_tls_pin_ca"
++
++    priv fn pipe_new(
++        tls_ctx: std.ffi.MutPtr<u8>,
++        server_name: [u8],
++        is_ip: u32,
++        mut err_buf: [u8],
++        mut err_len: std.ffi.CSize,
++    ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_pipe_new"
++
++    priv fn pipe_free(pipe: std.ffi.MutPtr<u8>) = "blood_quic_pipe_free"
++
++    priv fn pipe_open(
++        pipe: std.ffi.MutPtr<u8>,
++        data: [u8],
++        mut used: std.ffi.CSize,
++        mut out: [u8],
++        mut opened: std.ffi.CSize,
++        mut err_buf: [u8],
++        mut err_len: std.ffi.CSize,
++    ) -> i32 = "blood_quic_pipe_open"
++
++    priv fn pipe_seal(
++        pipe: std.ffi.MutPtr<u8>,
++        data: [u8],
++        mut taken: std.ffi.CSize,
++        mut out: [u8],
++        mut sealed: std.ffi.CSize,
++    ) -> i32 = "blood_quic_pipe_seal"
++
++    priv fn pipe_rekey(pipe: std.ffi.MutPtr<u8>) -> i32 = "blood_quic_pipe_rekey"
++
+     priv fn conn_client_new(
+         tls_ctx: std.ffi.MutPtr<u8>,
+         server_name: [u8],
+@@ -186,6 +232,27 @@ pub shareable extern service Native {
+         mut err_len: std.ffi.CSize,
+     ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_conn_server_new"
+ 
++    priv fn conn_server_retried(
++        secret: [u8],
++        tls_ctx: std.ffi.MutPtr<u8>,
++        initial_pkt: [u8],
++        mut local: RawAddr,
++        mut remote: RawAddr,
++        mut cfg: RawTransportCfg,
++        now_ns: u64,
++        mut err_buf: [u8],
++        mut err_len: std.ffi.CSize,
++    ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_conn_server_retried"
++
++    priv fn write_retry(
++        secret: [u8],
++        initial_pkt: [u8],
++        mut remote: RawAddr,
++        now_ns: u64,
++        mut out: [u8],
++        mut written_out: std.ffi.CSize,
++    ) -> i32 = "blood_quic_write_retry"
++
+     priv fn conn_free(conn: std.ffi.MutPtr<u8>) = "blood_quic_conn_free"
+ 
+     priv fn conn_read_pkt(
+@@ -238,6 +305,8 @@ pub shareable extern service Native {
+ 
+     priv fn conn_remote_addr(conn: std.ffi.MutPtr<u8>, mut out: RawAddr) -> i32 = "blood_quic_conn_remote_addr"
+ 
++    priv fn conn_migrate(conn: std.ffi.MutPtr<u8>, mut local: RawAddr, mut remote: RawAddr, now_ns: u64) -> i32 = "blood_quic_conn_migrate"
++
+     priv fn conn_key_update(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "blood_quic_conn_key_update"
+ 
+     priv fn conn_scids(
+@@ -319,6 +388,15 @@ pub shareable extern service Native {
+         mut written_out: std.ffi.CSize,
+     ) -> i32 = "blood_quic_write_version_neg"
+ 
++    priv fn conn_send_packets(conn: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "blood_quic_conn_send_packets"
++    /// Has `fd` send every packet whole or not at all.
++    priv fn whole_udp_fd(fd: i32) = "blood_quic_whole_udp_fd"
++
++    /// A socket on the port of `fd` for `remote` alone, or -1.
++    priv fn udp_beside(fd: i32, mut remote: RawAddr) -> i32 = "blood_quic_udp_beside"
++
++    priv fn peer_of_fd(fd: i32, mut out: RawAddr) -> i32 = "blood_quic_peer_of_fd"
++
+     priv fn tune_udp_fd(fd: i32, buf_bytes: u32) -> i32 = "blood_quic_tune_udp_fd"
+ 
+     priv fn udp_send_batch(
+@@ -340,6 +418,25 @@ pub shareable extern service Native {
+         mut recv_out: std.ffi.CSize,
+     ) -> i32 = "blood_quic_udp_recv_batch"
+ 
++    priv fn udp_send_each(
++        fd: i32,
++        mut remote: RawAddr,
++        @ptr buf: [u8],
++        @ptr lens: [u32],
++        count: std.ffi.CSize,
++        mut sent_out: std.ffi.CSize,
++    ) -> i32 = "blood_quic_udp_send_each"
++
++    priv fn udp_recv_each(
++        fd: i32,
++        @ptr mut buf: [u8],
++        slot_stride: std.ffi.CSize,
++        @ptr mut lens_out: [u32],
++        @ptr mut addrs_out: [RawAddr],
++        max_pkts: std.ffi.CSize,
++        mut recv_out: std.ffi.CSize,
++    ) -> i32 = "blood_quic_udp_recv_each"
++
+     priv fn conn_recv_udp_batch(
+         fd: i32,
+         conn: std.ffi.MutPtr<u8>,
+@@ -405,6 +502,8 @@ priv fn raw_transport_cfg(cfg: TransportConfig) -> RawTransportCfg {
+         handshake_timeout_ns: cfg.handshake_timeout_ms * 1_000_000u64,
+         cc_algo,
+         grease_quic_bit: if cfg.grease_quic_bit { 1u32 } else { 0u32 },
++        allow_migration: if cfg.allow_migration { 1u32 } else { 0u32 },
++        pad: 0u32,
+     }
+ }
+ 
+diff --git a/pkg/quic/package.blood b/pkg/quic/package.blood
+index 8629b8b..6350fdc 100644
+--- a/pkg/quic/package.blood
++++ b/pkg/quic/package.blood
+@@ -17,14 +17,27 @@ Package {
+     src: "."
+     caps: [.Net, .Clock, .Fs]
+     test_caps: [.Fs, .Process, .Random, .Scheduler]
+-    deps: [Dep { name: "tls", caps: [.Fs] }]
++    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+     ffi: Ffi {
+         symbols: [
+             "blood_quic_tls_client_new",
+             "blood_quic_tls_server_new",
++            "blood_quic_tls_raw_key_new",
++            "blood_quic_conn_peer_key",
++            "blood_quic_conn_migrate",
+             "blood_quic_tls_free",
++            "blood_quic_tls_pin_ca",
++            "blood_quic_pipe_new",
++            "blood_quic_pipe_free",
++            "blood_quic_conn_send_packets",
++            "blood_quic_whole_udp_fd",
++            "blood_quic_pipe_open",
++            "blood_quic_pipe_seal",
++            "blood_quic_pipe_rekey",
+             "blood_quic_conn_client_new",
+             "blood_quic_conn_server_new",
++            "blood_quic_conn_server_retried",
++            "blood_quic_write_retry",
+             "blood_quic_conn_free",
+             "blood_quic_conn_read_pkt",
+             "blood_quic_conn_write_pkt",
+@@ -52,26 +65,21 @@ Package {
+             "blood_quic_dgram_send",
+             "blood_quic_dgram_recv",
+             "blood_quic_write_version_neg",
++            "blood_quic_peer_of_fd", "blood_quic_udp_beside",
+             "blood_quic_tune_udp_fd",
+             "blood_quic_udp_send_batch",
+             "blood_quic_udp_recv_batch",
++            "blood_quic_udp_send_each",
++            "blood_quic_udp_recv_each",
+             "blood_quic_conn_recv_udp_batch",
+         ]
+-        macos: Link {
++        // `native.sh` builds these, static, from pinned sources.
++        common: Link {
+             c_sources: ["quic_shim.c"]
+-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+-            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+-            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+-        }
+-        linux: Link {
+-            c_sources: ["quic_shim.c"]
+-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include"]
+-            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+-            ld_flags: ["-L/usr/local/lib"]
++            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
++            libs: ["ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto"]
+         }
++        macos: Link { include_dirs: ["native/macos/include"], lib_dirs: ["native/macos/lib"] }
++        linux: Link { include_dirs: ["native/linux/include"], lib_dirs: ["native/linux/lib"] }
+     }
+-    batches: [
+-        Batch { name: "quic", include: ["pkg/quic/*.blood"], exclude: ["pkg/quic/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/quic/*_tests.blood"] }
+-    ]
+-}
+\ No newline at end of file
++}
+diff --git b/pkg/quic/pipe.blood b/pkg/quic/pipe.blood
+new file mode 100644
+index 0000000..d55545a
+--- /dev/null
++++ b/pkg/quic/pipe.blood
+@@ -0,0 +1,91 @@
++/// TLS 1.3 over any byte stream, with the contexts QUIC uses.
++namespace quic
++
++/// Who is at the other end of a TCP connection. `std.sys.Net` does not say.
++pub fn peer_of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { Native } {
++    let raw = raw_addr_of(std.sys.SocketAddr.localhost(0))
++    if Native.peer_of_fd(fd.borrow().raw_fd(), mut raw) == BQ_OK { socket_addr_of_raw(raw) } else { .None }
++}
++
++/// One end of a TLS connection. It owns no socket: `open` what came in, send what `seal` gives.
++///
++/// Linear: release it with `TlsPipe.close`.
++pub linear struct TlsPipe {
++    priv ptr: std.ffi.MutPtr<u8>,
++}
++
++/// Has this context accept only servers whose last certificate has this SHA-256 and signed for the rest;
++/// no other root counts. Name and dates are still checked. Call it before the context's first use.
++pub fn ClientTlsCtx.pin_ca(mut tls: ClientTlsCtx, sha256: [u8; 32]) needs { Native } fails { Error } {
++    if Native.tls_pin_ca(tls.ptr, sha256) != BQ_OK { fail .InvalidConfig { detail: "this context cannot pin a CA" } }
++}
++
++priv fn pipe_of(tls: std.ffi.MutPtr<u8>, name: [u8], is_ip: u32) -> TlsPipe needs { Native } fails { Error } {
++    let err_buf = std.bytes.Bytes.zeroed(256)
++    let err_len = std.ffi.CSize.from_u64(0)
++    let .Some(ptr) = Native.pipe_new(tls, name, is_ip, mut err_buf.slice_mut(0, 256), mut err_len) else {
++        fail Error.TlsError { detail: err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "TLS setup failed") }
++    }
++    TlsPipe { ptr }
++}
++
++/// Starts a connection to `server_name`, a host name or an IP address without brackets.
++pub fn TlsPipe.client(tls: ClientTlsCtx, server_name: str) -> TlsPipe needs { Native } fails { Error } {
++    let (reference, is_ip) = client_reference(server_name, tls.verify)?
++    pipe_of(tls.ptr, reference.view_of(), is_ip)?
++}
++
++pub fn TlsPipe.server(tls: ServerTlsCtx) -> TlsPipe needs { Native } fails { Error } { pipe_of(tls.ptr, [], 0)? }
++
++pub fn TlsPipe.close(move p: TlsPipe) needs { Native } {
++    let TlsPipe { ptr } = move p
++    Native.pipe_free(ptr)
++}
++
++/// Appends to `plain` what the peer said in `sealed`, and moves the handshake on. True when the peer ended
++/// the connection properly.
++pub fn TlsPipe.open(mut p: TlsPipe, sealed: [u8], mut plain: std.bytes.Bytes) -> bool needs { Native } fails { Error } {
++    let (used, opened, err_len) = (std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(0))
++    let err: [u8; 256] = [0u8; 256]
++    let at: u64 = 0
++    // Enough, unless this is the end of a record that began earlier.
++    let room = std.num.max(sealed.len(), 1_024)
++    loop {
++        let start = plain.len()
++        plain.resize(start + room, 0u8)
++        let rc = Native.pipe_open(p.ptr, sealed[at..sealed.len()], mut used, mut plain.slice_mut(start, start + room), mut opened, mut err, mut err_len)
++        plain.truncate(start + opened.to_u64())
++        if rc == BQ_ERR_WOULD_BLOCK { return false }
++        if rc == BQ_ERR_CLOSING { return true }
++        if rc == BQ_ERR_TLS { fail Error.TlsError { detail: err_bytes_to_str(err, err_len.to_u64(), "TLS failed") } }
++        if rc != BQ_OK { fail map_ffi_err(rc, 0) }
++        at += used.to_u64()
++        room = 16_384
++    }
++}
++
++/// Appends to `sealed` what waits for the peer, a handshake say, and then `plain`. Returns how much of
++/// `plain` it took: nothing before the handshake is over, else all.
++pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) -> u64 needs { Native } fails { Error } {
++    let (taken, added) = (std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(0))
++    let at: u64 = 0
++    loop {
++        // A record adds 22 bytes to its 16,384.
++        let rest = plain.len() - at
++        let room = rest + rest / 512 + 1_024
++        let start = sealed.len()
++        sealed.resize(start + room, 0u8)
++        let rc = Native.pipe_seal(p.ptr, plain[at..plain.len()], mut taken, mut sealed.slice_mut(start, start + room), mut added)
++        sealed.truncate(start + added.to_u64())
++        at += taken.to_u64()
++        if rc == BQ_OK { return at }
++        if rc != BQ_ERR_WOULD_BLOCK { fail map_ffi_err(rc, 0) }
++    }
++}
++
++/// Takes new keys and asks the peer to do the same, once the handshake is over. `seal` has the request. A peer
++/// that does this more than four times in a megabyte is given up: `open` fails.
++pub fn TlsPipe.rekey(mut p: TlsPipe) needs { Native } fails { Error } {
++    let rc = Native.pipe_rekey(p.ptr)
++    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
++}
+diff --git a/pkg/quic/quic_shim.c b/pkg/quic/quic_shim.c
+index fb4aa4f..2690c9d 100644
+--- a/pkg/quic/quic_shim.c
++++ b/pkg/quic/quic_shim.c
+@@ -17,9 +17,14 @@
+ #define _GNU_SOURCE
+ #endif
+ #endif
++#ifdef __APPLE__
++/* For IPV6_DONTFRAG. */
++#define __APPLE_USE_RFC_3542
++#endif
+ 
+ #include <arpa/inet.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
+ #include <netinet/in.h>
+ #include <pthread.h>
+@@ -29,6 +34,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/socket.h>
++#include <unistd.h>
+ 
+ #include <ngtcp2/ngtcp2.h>
+ #include <ngtcp2/ngtcp2_crypto.h>
+@@ -81,6 +87,8 @@
+ #define BQ_EV_RETIRE_SCID         11u
+ 
+ #define BQ_SCID_LEN               16u
++/* How long a client has to come back with the token of a Retry. */
++#define BQ_RETRY_TIMEOUT          (10u * NGTCP2_SECONDS)
+ #define BQ_CHUNK_SMALL            4096u
+ #define BQ_CHUNK_MED              16384u
+ #define BQ_CHUNK_LARGE            65536u
+@@ -118,6 +126,8 @@ typedef struct {
+     uint64_t handshake_timeout_ns;
+     uint32_t cc_algo; /* 0 = Reno, 1 = Cubic, 2 = BBR */
+     uint32_t grease_quic_bit;
++    uint32_t allow_migration;
++    uint32_t pad;
+ } bq_transport_cfg;
+ 
+ typedef struct {
+@@ -320,6 +330,9 @@ typedef struct {
+     _Atomic uint64_t refs;
+     uint32_t is_server;
+     uint32_t verify_peer;
++    uint32_t has_expected_peer;
++    uint8_t expected_peer[32];
++    uint8_t ca_sha256[32];
+ } bq_tls_ctx;
+ 
+ static bq_tls_ctx *bq_tls_retain(bq_tls_ctx *ctx) {
+@@ -487,6 +500,19 @@ void *blood_quic_tls_client_new(
+                 free(ctx);
+                 return NULL;
+             }
++#ifdef __linux__
++            /* The folder of hashes above is Debian's way. Others have one file, in one of these places. */
++            if (!getenv(X509_get_default_cert_file_env()) && !getenv(X509_get_default_cert_dir_env())) {
++                static const char *const bundles[] = {
++                    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
++                    "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
++                };
++                for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
++                    if (SSL_CTX_load_verify_locations(ctx->ssl_ctx, bundles[i], NULL) == 1) break;
++                }
++                ERR_clear_error();
++            }
++#endif
+         }
+     } else {
+         SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_NONE, NULL);
+@@ -621,10 +647,399 @@ fail:
+     return NULL;
+ }
+ 
++/*
++ * RFC 7250 raw public keys on both sides, Ed25519 only, always mutually authenticated. OpenSSL
++ * checks the CertificateVerify signature; this callback decides whether the key itself is wanted.
++ * A client context names the one key it dials (expected_peer); a server context takes any
++ * authenticated key, which its caller reads back with blood_quic_conn_peer_key.
++ */
++static int bq_raw_key_verify_cb(X509_STORE_CTX *store, void *arg) {
++    bq_tls_ctx *ctx = (bq_tls_ctx *)arg;
++    EVP_PKEY *peer = X509_STORE_CTX_get0_rpk(store);
++    uint8_t key[32];
++    size_t key_len = sizeof(key);
++    if (!peer || EVP_PKEY_get_id(peer) != EVP_PKEY_ED25519 ||
++        EVP_PKEY_get_raw_public_key(peer, key, &key_len) != 1 || key_len != sizeof(key) ||
++        (ctx->has_expected_peer && CRYPTO_memcmp(key, ctx->expected_peer, sizeof(key)) != 0)) {
++        X509_STORE_CTX_set_error(store, X509_V_ERR_RPK_UNTRUSTED);
++        return 0;
++    }
++    X509_STORE_CTX_set_error(store, X509_V_OK);
++    return 1;
++}
++
++void *blood_quic_tls_raw_key_new(
++    uint32_t is_server,
++    const uint8_t *seed,
++    size_t seed_len,
++    const uint8_t *expected_peer,
++    size_t expected_len,
++    const uint8_t *alpn_wire,
++    size_t alpn_len,
++    const uint8_t *groups,
++    size_t groups_len,
++    uint8_t *err_buf,
++    size_t err_cap,
++    size_t *err_len
++) {
++    static const unsigned char rpk_only[] = { TLSEXT_cert_type_rpk };
++    if (err_len) *err_len = 0;
++    if (bq_ensure_init() != 0) {
++        bq_set_err(err_buf, err_cap, err_len, "ngtcp2_crypto_ossl_init failed");
++        return NULL;
++    }
++    char group_list[256];
++    if (!seed || seed_len != 32 || (expected_len != 0 && expected_len != 32) ||
++        (!is_server && expected_len != 32) || !alpn_wire || alpn_len == 0 || alpn_len > 65535u ||
++        groups_len >= sizeof(group_list) || (groups_len > 0 && memchr(groups, 0, groups_len) != NULL)) {
++        bq_set_err(err_buf, err_cap, err_len, "invalid raw-key TLS config");
++        return NULL;
++    }
++    bq_tls_ctx *ctx = (bq_tls_ctx *)calloc(1, sizeof(*ctx));
++    if (!ctx) {
++        bq_set_err(err_buf, err_cap, err_len, "out of memory");
++        return NULL;
++    }
++    atomic_init(&ctx->refs, 1);
++    ctx->is_server = is_server ? 1u : 0u;
++    if (expected_len == 32) {
++        memcpy(ctx->expected_peer, expected_peer, 32);
++        ctx->has_expected_peer = 1;
++    }
++    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, seed_len);
++    ctx->ssl_ctx = SSL_CTX_new(is_server ? TLS_server_method() : TLS_client_method());
++    int ok = key && ctx->ssl_ctx &&
++        SSL_CTX_set_min_proto_version(ctx->ssl_ctx, TLS1_3_VERSION) == 1 &&
++        SSL_CTX_set_max_proto_version(ctx->ssl_ctx, TLS1_3_VERSION) == 1 &&
++        SSL_CTX_use_PrivateKey(ctx->ssl_ctx, key) == 1 &&
++        SSL_CTX_set1_sigalgs_list(ctx->ssl_ctx, "ed25519") == 1 &&
++        SSL_CTX_set1_client_cert_type(ctx->ssl_ctx, rpk_only, sizeof(rpk_only)) == 1 &&
++        SSL_CTX_set1_server_cert_type(ctx->ssl_ctx, rpk_only, sizeof(rpk_only)) == 1;
++    EVP_PKEY_free(key);
++    if (ok && groups_len > 0) {
++        memcpy(group_list, groups, groups_len);
++        group_list[groups_len] = '\0';
++        ok = SSL_CTX_set1_groups_list(ctx->ssl_ctx, group_list) == 1;
++    }
++    /* The client compares the server's choice with it. */
++    if (ok) {
++        ctx->alpn_wire = (uint8_t *)malloc(alpn_len);
++        ok = ctx->alpn_wire != NULL;
++    }
++    if (ok) {
++        memcpy(ctx->alpn_wire, alpn_wire, alpn_len);
++        ctx->alpn_wire_len = alpn_len;
++    }
++    if (ok && is_server) {
++        SSL_CTX_set_alpn_select_cb(ctx->ssl_ctx, bq_alpn_select_cb, ctx);
++        SSL_CTX_set_num_tickets(ctx->ssl_ctx, 0);
++    } else if (ok) {
++        ok = SSL_CTX_set_alpn_protos(ctx->ssl_ctx, alpn_wire, (unsigned int)alpn_len) == 0;
++    }
++    if (!ok) {
++        bq_set_ossl_err(err_buf, err_cap, err_len, "raw-key TLS setup failed");
++        bq_tls_release(ctx);
++        return NULL;
++    }
++    SSL_CTX_set_mode(ctx->ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
++    SSL_CTX_set_session_cache_mode(ctx->ssl_ctx, SSL_SESS_CACHE_OFF);
++    SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
++    SSL_CTX_set_cert_verify_callback(ctx->ssl_ctx, bq_raw_key_verify_cb, ctx);
++    return ctx;
++}
++
+ void blood_quic_tls_free(void *tls_ctx) {
+     bq_tls_release((bq_tls_ctx *)tls_ctx);
+ }
+ 
++/* Names the server: SNI for a host name, and what its certificate has to be for. */
++/* Blood supplies normalized DNS text or 4/16 network-order IP bytes. */
++static int bq_set_server_name(SSL *ssl, const uint8_t *name, size_t len, uint32_t is_ip, uint32_t verify,
++                              uint8_t *err_buf, size_t err_cap, size_t *err_len) {
++    char host[512];
++    if (is_ip ? (len != 4u && len != 16u) : (len >= sizeof(host) || memchr(name, 0, len) != NULL)) {
++        bq_set_err(err_buf, err_cap, err_len, "invalid server_name");
++        return -1;
++    }
++    if (!is_ip) {
++        memcpy(host, name, len);
++        host[len] = '\0';
++        if (SSL_set_tlsext_host_name(ssl, host) != 1) {
++            bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_set_tlsext_host_name failed");
++            return -1;
++        }
++    }
++    if (verify) {
++        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
++        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++        if ((is_ip ? X509_VERIFY_PARAM_set1_ip(param, name, len) : X509_VERIFY_PARAM_set1_host(param, host, len)) != 1) {
++            bq_set_ossl_err(err_buf, err_cap, err_len, "failed to configure peer host verification");
++            return -1;
++        }
++    }
++    return 0;
++}
++
++/* -------------------------------------------------------------------------- */
++/* TLS 1.3 over a byte stream that the caller moves                           */
++/* -------------------------------------------------------------------------- */
++
++/* The last certificate the server sent has to be the pinned CA, and is then the only root. The chain,
++ * the dates and the name are checked as always. */
++static int bq_pinned_ca_verify_cb(X509_STORE_CTX *store, void *arg) {
++    const bq_tls_ctx *ctx = (const bq_tls_ctx *)arg;
++    STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(store);
++    int count = sent ? sk_X509_num(sent) : 0;
++    X509 *ca = count > 1 ? sk_X509_value(sent, count - 1) : NULL;
++    unsigned char digest[EVP_MAX_MD_SIZE];
++    unsigned int digest_len = 0;
++    X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_UNTRUSTED);
++    if (!ca || X509_digest(ca, EVP_sha256(), digest, &digest_len) != 1 || digest_len != 32 ||
++        CRYPTO_memcmp(digest, ctx->ca_sha256, 32) != 0) {
++        return 0;
++    }
++    STACK_OF(X509) *roots = sk_X509_new_null();
++    if (!roots || sk_X509_push(roots, ca) <= 0) {
++        sk_X509_free(roots);
++        X509_STORE_CTX_set_error(store, X509_V_ERR_OUT_OF_MEM);
++        return 0;
++    }
++    X509_STORE_CTX_set_error(store, X509_V_OK);
++    X509_STORE_CTX_set0_trusted_stack(store, roots);
++    /* The pinned CA need not have signed itself. */
++    X509_STORE_CTX_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
++    int ok = X509_verify_cert(store);
++    X509_STORE_CTX_set0_trusted_stack(store, NULL);
++    sk_X509_free(roots);
++    return ok == 1;
++}
++
++/* Before the context's first use. */
++int32_t blood_quic_tls_pin_ca(void *tls_ctx, const uint8_t *sha256, size_t len) {
++    bq_tls_ctx *ctx = (bq_tls_ctx *)tls_ctx;
++    if (!ctx || ctx->is_server || !ctx->verify_peer || !sha256 || len != 32) return BQ_ERR_INVALID_ARG;
++    memcpy(ctx->ca_sha256, sha256, 32);
++    SSL_CTX_set_cert_verify_callback(ctx->ssl_ctx, bq_pinned_ca_verify_cb, ctx);
++    return BQ_OK;
++}
++
++/* TLS records go from the caller's bytes and into the caller's room, both lent for one call. */
++typedef struct {
++    SSL *ssl; /* owns its BIO, whose data is this */
++    const uint8_t *in;
++    size_t in_len;
++    uint8_t *out;
++    size_t out_len;
++    size_t out_cap;
++    BIO *held; /* sealed bytes there was no room for; NULL when there are none */
++    int updates; /* KeyUpdates of the peer, and what it said since they were last forgotten */
++    size_t heard;
++    bq_tls_ctx *tls_ctx;
++} bq_pipe;
++
++/* So many KeyUpdates for each so many bytes. One costs us two new keys, and an answer that waits in `held` for
++ * as long as the peer reads nothing. An honest peer sends one in millions of records. */
++#define BQ_MOST_UPDATES 4
++#define BQ_UPDATES_PER 1048576
++
++static void bq_pipe_saw(int writes, int version, int type, const void *data, size_t len, SSL *ssl, void *arg) {
++    (void)version; (void)ssl;
++    bq_pipe *p = (bq_pipe *)arg;
++    if (writes || type != SSL3_RT_HANDSHAKE || len == 0 || *(const uint8_t *)data != SSL3_MT_KEY_UPDATE) return;
++    p->updates++;
++}
++
++static BIO_METHOD *bq_pipe_method;
++static pthread_once_t bq_pipe_once = PTHREAD_ONCE_INIT;
++
++static int bq_pipe_bio_read(BIO *b, char *to, int len) {
++    bq_pipe *p = (bq_pipe *)BIO_get_data(b);
++    BIO_clear_retry_flags(b);
++    if (len <= 0) return 0;
++    if (p->updates > BQ_MOST_UPDATES) return -1; /* for good */
++    if (p->in_len == 0) {
++        BIO_set_retry_read(b);
++        return -1;
++    }
++    size_t n = p->in_len < (size_t)len ? p->in_len : (size_t)len;
++    memcpy(to, p->in, n);
++    p->in += n;
++    p->in_len -= n;
++    return (int)n;
++}
++
++static int bq_pipe_bio_write(BIO *b, const char *from, int len) {
++    bq_pipe *p = (bq_pipe *)BIO_get_data(b);
++    BIO_clear_retry_flags(b);
++    if (len <= 0) return 0;
++    if (!p->held && p->out_cap - p->out_len >= (size_t)len) {
++        memcpy(p->out + p->out_len, from, (size_t)len);
++        p->out_len += (size_t)len;
++        return len;
++    }
++    if (!p->held && !(p->held = BIO_new(BIO_s_mem()))) return -1;
++    return BIO_write(p->held, from, len);
++}
++
++static long bq_pipe_bio_ctrl(BIO *b, int cmd, long num, void *ptr) {
++    (void)b; (void)num; (void)ptr;
++    return cmd == BIO_CTRL_FLUSH;
++}
++
++static void bq_pipe_make_method(void) {
++    BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "pipe");
++    if (!m) return;
++    BIO_meth_set_read(m, bq_pipe_bio_read);
++    BIO_meth_set_write(m, bq_pipe_bio_write);
++    BIO_meth_set_ctrl(m, bq_pipe_bio_ctrl);
++    bq_pipe_method = m;
++}
++
++void blood_quic_pipe_free(void *pipe) {
++    bq_pipe *p = (bq_pipe *)pipe;
++    if (!p) return;
++    SSL_free(p->ssl);
++    BIO_free(p->held);
++    bq_tls_release(p->tls_ctx);
++    free(p);
++}
++
++/* Either end, as the context says. A client has to name the server, unless its context does not verify. */
++void *blood_quic_pipe_new(void *tls_ctx, const uint8_t *server_name, size_t server_name_len, uint32_t is_ip,
++                          uint8_t *err_buf, size_t err_cap, size_t *err_len) {
++    bq_tls_ctx *ctx = (bq_tls_ctx *)tls_ctx;
++    if (err_len) *err_len = 0;
++    if (!ctx || (!ctx->is_server && ctx->verify_peer && (!server_name || server_name_len == 0))) {
++        bq_set_err(err_buf, err_cap, err_len, "server_name must not be empty");
++        return NULL;
++    }
++    bq_pipe *p = (bq_pipe *)calloc(1, sizeof(*p));
++    if (!p) {
++        bq_set_err(err_buf, err_cap, err_len, "out of memory");
++        return NULL;
++    }
++    p->tls_ctx = bq_tls_retain(ctx);
++    ERR_clear_error();
++    p->ssl = SSL_new(ctx->ssl_ctx);
++    BIO *bio = pthread_once(&bq_pipe_once, bq_pipe_make_method) == 0 && bq_pipe_method ? BIO_new(bq_pipe_method) : NULL;
++    if (!p->ssl || !bio) {
++        BIO_free(bio);
++        bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_new failed");
++        blood_quic_pipe_free(p);
++        return NULL;
++    }
++    BIO_set_data(bio, p);
++    BIO_set_init(bio, 1);
++    SSL_set_bio(p->ssl, bio, bio);
++    SSL_set_msg_callback(p->ssl, bq_pipe_saw);
++    SSL_set_msg_callback_arg(p->ssl, p);
++    SSL_set_mode(p->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
++    if (ctx->is_server) {
++        SSL_set_accept_state(p->ssl);
++        return p;
++    }
++    if (server_name_len > 0 &&
++        bq_set_server_name(p->ssl, server_name, server_name_len, is_ip, ctx->verify_peer, err_buf, err_cap, err_len) != 0) {
++        blood_quic_pipe_free(p);
++        return NULL;
++    }
++    SSL_set_connect_state(p->ssl);
++    /* Queues the first flight. */
++    if (SSL_do_handshake(p->ssl) != 1 && SSL_get_error(p->ssl, -1) != SSL_ERROR_WANT_READ) {
++        bq_set_ossl_err(err_buf, err_cap, err_len, "TLS handshake failed");
++        blood_quic_pipe_free(p);
++        return NULL;
++    }
++    return p;
++}
++
++/* Opens what came from the peer, and moves the handshake on. `used` of `data` is taken in; the rest is
++ * for the next call. BQ_OK: `out` is full. BQ_ERR_WOULD_BLOCK: that was all. BQ_ERR_CLOSING: the peer ended it. */
++int32_t blood_quic_pipe_open(void *pipe, const uint8_t *data, size_t len, size_t *used,
++                             uint8_t *out, size_t cap, size_t *opened,
++                             uint8_t *err_buf, size_t err_cap, size_t *err_len) {
++    bq_pipe *p = (bq_pipe *)pipe;
++    if (!p || (!data && len > 0) || !used || !out || cap == 0 || !opened) return BQ_ERR_INVALID_ARG;
++    *opened = 0;
++    p->in = data;
++    p->in_len = len;
++    ERR_clear_error();
++    int rc = 1;
++    while (*opened < cap) {
++        size_t n = 0;
++        rc = SSL_read_ex(p->ssl, out + *opened, cap - *opened, &n);
++        if (rc != 1) break;
++        *opened += n;
++        p->heard += n;
++        if (p->heard >= BQ_UPDATES_PER) {
++            p->heard = 0;
++            p->updates = 0;
++        }
++    }
++    *used = len - p->in_len;
++    p->in = NULL;
++    p->in_len = 0;
++    if (rc == 1) return BQ_OK;
++    int why = SSL_get_error(p->ssl, rc);
++    if (why == SSL_ERROR_WANT_READ) {
++        /* 33 KiB a connection; refuses while part of a record waits in them. */
++        if (SSL_is_init_finished(p->ssl)) (void)SSL_free_buffers(p->ssl);
++        return BQ_ERR_WOULD_BLOCK;
++    }
++    if (why == SSL_ERROR_ZERO_RETURN) return BQ_ERR_CLOSING;
++    long verdict = SSL_get_verify_result(p->ssl);
++    int flood = p->updates > BQ_MOST_UPDATES;
++    if (flood || verdict != X509_V_OK) {
++        bq_set_err(err_buf, err_cap, err_len, flood ? "too many key updates" : X509_verify_cert_error_string(verdict));
++        ERR_clear_error();
++    } else {
++        bq_set_ossl_err(err_buf, err_cap, err_len, "TLS failed");
++    }
++    return BQ_ERR_TLS;
++}
++
++/* Asks the peer for new keys, and takes new ones. `seal` has the record. */
++int32_t blood_quic_pipe_rekey(void *pipe) {
++    bq_pipe *p = (bq_pipe *)pipe;
++    if (!p || !SSL_is_init_finished(p->ssl)) return BQ_ERR_INVALID_ARG;
++    ERR_clear_error();
++    return SSL_key_update(p->ssl, SSL_KEY_UPDATE_REQUESTED) == 1 && SSL_do_handshake(p->ssl) == 1 ? BQ_OK : BQ_ERR_TLS;
++}
++
++/* Puts into `out` what waits for the peer, then `data`, sealed. Takes none of `data` before the handshake
++ * is over: nothing may be said to a server that proved nothing. BQ_ERR_WOULD_BLOCK: call again with more room. */
++int32_t blood_quic_pipe_seal(void *pipe, const uint8_t *data, size_t len, size_t *taken,
++                             uint8_t *out, size_t cap, size_t *sealed) {
++    bq_pipe *p = (bq_pipe *)pipe;
++    if (!p || (!data && len > 0) || !taken || !out || !sealed) return BQ_ERR_INVALID_ARG;
++    *taken = 0;
++    *sealed = 0;
++    if (p->held) {
++        int n = BIO_read(p->held, out, cap > (size_t)INT_MAX ? INT_MAX : (int)cap);
++        if (n > 0) *sealed = (size_t)n;
++        if (BIO_ctrl_pending(p->held) > 0) return BQ_ERR_WOULD_BLOCK;
++        BIO_free(p->held);
++        p->held = NULL;
++    }
++    if (len == 0 || !SSL_is_init_finished(p->ssl)) return BQ_OK;
++    p->out = out;
++    p->out_len = *sealed;
++    p->out_cap = cap;
++    ERR_clear_error();
++    int rc = 1;
++    while (rc == 1 && *taken < len && !p->held) {
++        size_t n = 0;
++        rc = SSL_write_ex(p->ssl, data + *taken, len - *taken, &n);
++        *taken += n;
++    }
++    *sealed = p->out_len;
++    p->out = NULL;
++    p->out_len = p->out_cap = 0;
++    if (rc != 1) return BQ_ERR_TLS;
++    (void)SSL_free_buffers(p->ssl);
++    return p->held ? BQ_ERR_WOULD_BLOCK : BQ_OK;
++}
++
+ /* -------------------------------------------------------------------------- */
+ /* Fixed-address chunk pool, streams, datagrams, events                       */
+ /* -------------------------------------------------------------------------- */
+@@ -653,6 +1068,8 @@ typedef struct bq_stream {
+     uint32_t tx_send_pos;
+     size_t tx_unacked;
+     size_t tx_unsent;
++    /* Since when bytes are under way and none was acknowledged; 0 when none are. */
++    uint64_t tx_since;
+ 
+     /* RX chunk queue */
+     bq_chunk *rx_head;
+@@ -700,6 +1117,16 @@ typedef struct {
+     uint64_t max_stream_tx_buf;
+     uint64_t next_dgram_id;
+ 
++    /* The longest packet for now, and when to try the next longer one. See bq_fit_len. */
++    size_t most;
++    uint64_t longer_at;
++    /* The path that is for, since when, and when to look at the streams again. */
++    bq_addr most_to;
++    uint64_t most_since;
++    uint64_t look_at;
++    /* When the packet being read came. */
++    uint64_t read_at;
++
+     /* Path storage */
+     struct sockaddr_storage local_ss;
+     socklen_t local_len;
+@@ -979,6 +1406,7 @@ static void bq_stream_free_tx(bq_conn *c, bq_stream *s) {
+     s->tx_send_pos = 0;
+     s->tx_unacked = 0;
+     s->tx_unsent = 0;
++    s->tx_since = 0;
+ }
+ 
+ static size_t bq_stream_free_rx(bq_conn *c, bq_stream *s) {
+@@ -1208,6 +1636,7 @@ static int bq_acked_stream_data_offset_cb(
+     size_t rem = (size_t)datalen;
+     if (rem > s->tx_unacked) rem = s->tx_unacked;
+     s->tx_unacked -= rem;
++    s->tx_since = s->tx_unacked > s->tx_unsent ? c->read_at : 0;
+ 
+     while (rem > 0 && s->tx_head) {
+         bq_chunk *ch = s->tx_head;
+@@ -1416,6 +1845,9 @@ static int bq_recv_datagram_cb(
+     return 0;
+ }
+ 
++/* The longest UDP payload to try: a jumbo frame's 9,000 bytes less the headers. `JUMBO` in burst.blood. */
++#define BQ_JUMBO 8940
++
+ static int bq_apply_settings_and_params(
+     ngtcp2_settings *settings,
+     ngtcp2_transport_params *params,
+@@ -1436,16 +1868,20 @@ static int bq_apply_settings_and_params(
+     if (max_tx < NGTCP2_MAX_UDP_PAYLOAD_SIZE) max_tx = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+     if (max_tx > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) max_tx = NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE;
+     settings->max_tx_udp_payload_size = max_tx;
++    /* Ethernet's size first: where that fails, ngtcp2 tries nothing longer. Then jumbo frames, which this machine's
++     * own loopback takes as well, then ngtcp2's own. None is longer than max_tx or than the peer takes. */
++    static const uint16_t probes[] = {1452, BQ_JUMBO, 1406, 1342, 1232, 1444};
++    settings->pmtud_probes = probes;
++    settings->pmtud_probeslen = sizeof(probes) / sizeof(probes[0]);
++    /* An answer for every ten packets, or once an eighth of the round trip has passed, or at once where one is missing.
++     * RFC 9000, section 13.2.2 allows it. For every two, answers cost both ends as much as the data. */
++    settings->ack_thresh = 10;
+     if (cfg->handshake_timeout_ns > 0) {
+         settings->handshake_timeout = cfg->handshake_timeout_ns;
+     }
+-    uint64_t max_win = cfg->initial_max_data * 2u;
+-    if (max_win < 32u * 1024u * 1024u) max_win = 32u * 1024u * 1024u;
+-    settings->max_window = max_win;
+-
+-    uint64_t max_swin = cfg->initial_max_stream_data_bidi_local * 2u;
+-    if (max_swin < 16u * 1024u * 1024u) max_swin = 16u * 1024u * 1024u;
+-    settings->max_stream_window = max_swin;
++    /* No auto-tuning: what may wait to be read is what the config says. */
++    settings->max_window = 0;
++    settings->max_stream_window = 0;
+ 
+     ngtcp2_transport_params_default(params);
+     params->max_idle_timeout = cfg->max_idle_timeout_ns;
+@@ -1462,7 +1898,7 @@ static int bq_apply_settings_and_params(
+         params->max_datagram_frame_size = cfg->max_datagram_frame_size;
+     }
+     if (is_server) {
+-        params->disable_active_migration = 1;
++        params->disable_active_migration = cfg->allow_migration ? 0 : 1;
+         if (RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
+             params->stateless_reset_token_present = 0;
+             return -1;
+@@ -1510,6 +1946,7 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote,
+     c->max_tx_udp_payload_size = cfg->max_udp_payload_size >= NGTCP2_MAX_UDP_PAYLOAD_SIZE
+         ? cfg->max_udp_payload_size
+         : NGTCP2_MAX_UDP_PAYLOAD_SIZE;
++    c->most = (size_t)c->max_tx_udp_payload_size;
+     c->max_stream_tx_buf = cfg->initial_max_stream_data_bidi_local;
+     if (c->max_stream_tx_buf < 256u * 1024u) c->max_stream_tx_buf = 256u * 1024u;
+     if (c->max_stream_tx_buf > BQ_MAX_TX_BUF_PER_STREAM) c->max_stream_tx_buf = BQ_MAX_TX_BUF_PER_STREAM;
+@@ -1578,6 +2015,20 @@ void blood_quic_conn_free(void *ptr) {
+     free(c);
+ }
+ 
++/* The peer's authenticated Ed25519 raw public key, once the handshake has completed. */
++int32_t blood_quic_conn_peer_key(void *ptr, uint8_t *out, size_t out_cap) {
++    bq_conn *c = (bq_conn *)ptr;
++    if (!c || !c->conn || !c->ssl || !out || out_cap < 32) return BQ_ERR_INVALID_ARG;
++    if (!ngtcp2_conn_get_handshake_completed(c->conn)) return BQ_ERR_INVALID_STATE;
++    EVP_PKEY *peer = SSL_get0_peer_rpk(c->ssl);
++    size_t len = 32;
++    if (!peer || SSL_get_verify_result(c->ssl) != X509_V_OK ||
++        EVP_PKEY_get_raw_public_key(peer, out, &len) != 1 || len != 32) {
++        return BQ_ERR_TLS;
++    }
++    return BQ_OK;
++}
++
+ void *blood_quic_conn_client_new(
+     void *tls_ctx_ptr,
+     const uint8_t *server_name,
+@@ -1614,36 +2065,10 @@ void *blood_quic_conn_client_new(
+     SSL_set_app_data(c->ssl, &c->conn_ref);
+     SSL_set_connect_state(c->ssl);
+ 
+-    /* Blood supplies normalized DNS text or 4/16 network-order IP bytes. */
+-    if (server_name && server_name_len > 0) {
+-        char host_buf[512];
+-        if (is_ip ? (server_name_len != 4u && server_name_len != 16u)
+-                  : (server_name_len >= sizeof(host_buf) || memchr(server_name, 0, server_name_len) != NULL)) {
+-            bq_set_err(err_buf, err_cap, err_len, "invalid server_name");
+-            blood_quic_conn_free(c);
+-            return NULL;
+-        }
+-        if (!is_ip) {
+-            memcpy(host_buf, server_name, server_name_len);
+-            host_buf[server_name_len] = '\0';
+-            if (SSL_set_tlsext_host_name(c->ssl, host_buf) != 1) {
+-                bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_set_tlsext_host_name failed");
+-                blood_quic_conn_free(c);
+-                return NULL;
+-            }
+-        }
+-        if (tctx->verify_peer) {
+-            X509_VERIFY_PARAM *vparam = SSL_get0_param(c->ssl);
+-            X509_VERIFY_PARAM_set_hostflags(vparam, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+-            int ok = is_ip
+-                ? X509_VERIFY_PARAM_set1_ip(vparam, server_name, server_name_len)
+-                : X509_VERIFY_PARAM_set1_host(vparam, host_buf, server_name_len);
+-            if (ok != 1) {
+-                bq_set_ossl_err(err_buf, err_cap, err_len, "failed to configure peer host verification");
+-                blood_quic_conn_free(c);
+-                return NULL;
+-            }
+-        }
++    if (server_name && server_name_len > 0 &&
++        bq_set_server_name(c->ssl, server_name, server_name_len, is_ip, tctx->verify_peer, err_buf, err_cap, err_len) != 0) {
++        blood_quic_conn_free(c);
++        return NULL;
+     }
+ 
+     if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0) {
+@@ -1714,7 +2139,10 @@ void *blood_quic_conn_client_new(
+     return c;
+ }
+ 
+-void *blood_quic_conn_server_new(
++/* `secret`: that of the Retry this Initial has to answer, or NULL. */
++static void *bq_conn_server(
++    const uint8_t *secret,
++    size_t secret_len,
+     void *tls_ctx_ptr,
+     const uint8_t *initial_pkt,
+     size_t initial_len,
+@@ -1758,6 +2186,14 @@ void *blood_quic_conn_server_new(
+         bq_set_err(err_buf, err_cap, err_len, "invalid address or out of memory");
+         return NULL;
+     }
++    ngtcp2_cid odcid = hd.dcid;
++    if (secret && ngtcp2_crypto_verify_retry_token2(&odcid, hd.token, hd.tokenlen, secret, secret_len, hd.version,
++                                                    (const struct sockaddr *)&c->remote_ss, c->remote_len, &hd.dcid,
++                                                    BQ_RETRY_TIMEOUT, now_ns) != 0) {
++        bq_set_err(err_buf, err_cap, err_len, "no valid Retry token");
++        blood_quic_conn_free(c);
++        return NULL;
++    }
+ 
+     c->ssl = SSL_new(tctx->ssl_ctx);
+     if (!c->ssl) {
+@@ -1798,8 +2234,15 @@ void *blood_quic_conn_server_new(
+         return NULL;
+     }
+     settings.rand_ctx.native_handle = c;
+-    params.original_dcid = hd.dcid;
++    params.original_dcid = odcid;
+     params.original_dcid_present = 1;
++    if (secret) {
++        params.retry_scid = hd.dcid;
++        params.retry_scid_present = 1;
++        settings.token = hd.token;
++        settings.tokenlen = hd.tokenlen;
++        settings.token_type = NGTCP2_TOKEN_TYPE_RETRY;
++    }
+ 
+     ngtcp2_path path;
+     path.local.addr = (struct sockaddr *)&c->local_ss;
+@@ -1860,6 +2303,72 @@ void *blood_quic_conn_server_new(
+     return c;
+ }
+ 
++void *blood_quic_conn_server_new(
++    void *tls_ctx_ptr,
++    const uint8_t *initial_pkt,
++    size_t initial_len,
++    const bq_addr *local,
++    const bq_addr *remote,
++    const bq_transport_cfg *cfg,
++    uint64_t now_ns,
++    uint8_t *err_buf,
++    size_t err_cap,
++    size_t *err_len
++) {
++    return bq_conn_server(NULL, 0, tls_ctx_ptr, initial_pkt, initial_len, local, remote, cfg, now_ns, err_buf, err_cap, err_len);
++}
++
++void *blood_quic_conn_server_retried(
++    const uint8_t *secret,
++    size_t secret_len,
++    void *tls_ctx_ptr,
++    const uint8_t *initial_pkt,
++    size_t initial_len,
++    const bq_addr *local,
++    const bq_addr *remote,
++    const bq_transport_cfg *cfg,
++    uint64_t now_ns,
++    uint8_t *err_buf,
++    size_t err_cap,
++    size_t *err_len
++) {
++    return bq_conn_server(secret, secret_len, tls_ctx_ptr, initial_pkt, initial_len, local, remote, cfg, now_ns, err_buf, err_cap, err_len);
++}
++
++/* Answers a first packet with a Retry and keeps nothing: only who really has the address `remote` can go on. */
++int32_t blood_quic_write_retry(
++    const uint8_t *secret,
++    size_t secret_len,
++    const uint8_t *initial_pkt,
++    size_t initial_len,
++    const bq_addr *remote,
++    uint64_t now_ns,
++    uint8_t *out,
++    size_t out_cap,
++    size_t *written_out
++) {
++    if (!secret || !initial_pkt || !remote || !out || !written_out) return BQ_ERR_INVALID_ARG;
++    *written_out = 0;
++    ngtcp2_pkt_hd hd;
++    struct sockaddr_storage ss;
++    socklen_t ss_len = 0;
++    if (ngtcp2_accept(&hd, initial_pkt, initial_len) != 0 || hd.version != NGTCP2_PROTO_VER_V1 ||
++        bq_addr_to_sockaddr(remote, &ss, &ss_len) != 0) {
++        return BQ_ERR_INVALID_ARG;
++    }
++    ngtcp2_cid scid;
++    scid.datalen = BQ_SCID_LEN;
++    if (RAND_bytes(scid.data, (int)scid.datalen) != 1) return BQ_ERR_TLS;
++    uint8_t token[NGTCP2_CRYPTO_MAX_RETRY_TOKENLEN2];
++    ngtcp2_ssize token_len = ngtcp2_crypto_generate_retry_token2(
++        token, secret, secret_len, hd.version, (const struct sockaddr *)&ss, ss_len, &scid, &hd.dcid, now_ns);
++    if (token_len < 0) return BQ_ERR_TLS;
++    ngtcp2_ssize n = ngtcp2_crypto_write_retry(out, out_cap, hd.version, &hd.scid, &scid, &hd.dcid, token, (size_t)token_len);
++    if (n < 0) return BQ_ERR_TLS;
++    *written_out = (size_t)n;
++    return BQ_OK;
++}
++
+ /* -------------------------------------------------------------------------- */
+ /* Packet pump (read, write, batch write, expiry, close)                      */
+ /* -------------------------------------------------------------------------- */
+@@ -1899,6 +2408,7 @@ int32_t blood_quic_conn_read_pkt(
+     memset(&ci_before, 0, sizeof(ci_before));
+     ngtcp2_conn_get_conn_info2(c->conn, &ci_before);
+ 
++    c->read_at = now_ns;
+     int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, pkt_len, now_ns);
+     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
+     if (rv == NGTCP2_ERR_DISCARD_PKT) {
+@@ -1927,6 +2437,50 @@ int32_t blood_quic_conn_read_pkt(
+     return bq_map_ngtcp2_err(rv);
+ }
+ 
++/* A path may stop taking long packets while its address stays: a VPN comes up, a route changes. ngtcp2 learns a path's
++ * length only upwards, and what is short still arrives, so nothing would ever time out. So when nothing of a stream's
++ * bytes under way is acknowledged for 3 PTO and a second, packets are as short as every path takes them. Each stream by
++ * itself: others may get on with short packets. And whatever length they left in: what was lost goes out again in long
++ * packets. Ten minutes later (RFC 8899, PMTU_RAISE_TIMER) Ethernet's length is tried again, after ten more the longest.
++ * Another path starts anew.
++ * note: that is tried with real data, which waits about a second if the path is still short; an own probe would not. */
++#define BQ_ETHERNET 1452
++#define BQ_LONGER_AFTER (600 * NGTCP2_SECONDS)
++
++static size_t bq_len(const bq_conn *c) {
++    size_t len = ngtcp2_conn_get_path_max_tx_udp_payload_size2(c->conn);
++    return len < c->most ? len : c->most;
++}
++
++static void bq_fit_len(bq_conn *c, uint64_t now_ns) {
++    bq_addr to;
++    bq_copy_path_remote(ngtcp2_conn_get_path2(c->conn), &to);
++    if (memcmp(&to, &c->most_to, sizeof(to)) != 0) {
++        c->most_to = to;
++        c->most_since = now_ns;
++        c->most = (size_t)c->max_tx_udp_payload_size;
++        return;
++    }
++    if (c->most < c->max_tx_udp_payload_size && now_ns >= c->longer_at) {
++        c->most = c->most < BQ_ETHERNET ? BQ_ETHERNET : (size_t)c->max_tx_udp_payload_size;
++        c->longer_at = now_ns + BQ_LONGER_AFTER;
++        c->most_since = now_ns;
++    }
++    if (now_ns < c->look_at || bq_len(c) <= NGTCP2_MAX_UDP_PAYLOAD_SIZE) return;
++    c->look_at = now_ns + 100 * NGTCP2_MILLISECONDS;
++    uint64_t wait = 3 * ngtcp2_conn_get_pto2(c->conn);
++    if (wait < NGTCP2_SECONDS) wait = NGTCP2_SECONDS;
++    if (now_ns < c->most_since + wait) return;
++    for (size_t i = 0; i < c->bucket_cap; i++) {
++        for (const bq_stream *s = c->buckets[i]; s; s = s->hash_next) {
++            if (s->tx_since == 0 || now_ns < s->tx_since + wait) continue;
++            c->most = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
++            c->longer_at = now_ns + BQ_LONGER_AFTER;
++            return;
++        }
++    }
++}
++
+ static int32_t bq_write_one_pkt(
+     bq_conn *c,
+     uint8_t *out,
+@@ -1945,6 +2499,7 @@ static int32_t bq_write_one_pkt(
+     if (pkt_cap > c->max_tx_udp_payload_size) {
+         pkt_cap = (size_t)c->max_tx_udp_payload_size;
+     }
++    if (pkt_cap > c->most) pkt_cap = c->most;
+     if (pkt_cap < NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
+         return BQ_ERR_BUF_TOO_SMALL;
+     }
+@@ -2082,6 +2637,7 @@ static int32_t bq_write_one_pkt(
+         if (wdatalen >= 0 && sends_fin && s->tx_unsent == 0) {
+             s->tx_fin_sent = 1;
+         }
++        if (wdatalen > 0 && s->tx_since == 0) s->tx_since = now_ns;
+ 
+         if (nwrite == NGTCP2_ERR_WRITE_MORE) {
+             coalescing = 1;
+@@ -2153,6 +2709,7 @@ int32_t blood_quic_conn_write_pkt(
+     if (!c || !c->conn || !out || !written_out) return BQ_ERR_INVALID_ARG;
+     *written_out = 0;
+     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
++    bq_fit_len(c, now_ns);
+     int32_t rv = bq_write_one_pkt(c, out, out_cap, now_ns, written_out, NULL);
+     if (bq_transport_error(c) != BQ_OK) {
+         *written_out = 0;
+@@ -2185,6 +2742,7 @@ int32_t blood_quic_conn_write_batch(
+     *bytes_out = 0;
+     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
+     if (max_pkts == 0) return BQ_OK;
++    bq_fit_len(c, now_ns);
+ 
+     size_t used = 0;
+     size_t count = 0;
+@@ -2228,6 +2786,13 @@ int32_t blood_quic_conn_write_batch(
+     return BQ_OK;
+ }
+ 
++/* How many packets of the path's size may leave at once at the present pace: about a millisecond's worth. */
++size_t blood_quic_conn_send_packets(void *ptr) {
++    bq_conn *c = (bq_conn *)ptr;
++    if (!c || !c->conn) return 0;
++    return ngtcp2_conn_get_send_quantum2(c->conn) / bq_len(c);
++}
++
+ uint64_t blood_quic_conn_expiry(void *ptr) {
+     bq_conn *c = (bq_conn *)ptr;
+     if (!c || !c->conn) return UINT64_MAX;
+@@ -2270,7 +2835,13 @@ int32_t blood_quic_conn_close(
+     }
+     ngtcp2_ccerr ccerr;
+     ngtcp2_ccerr_default(&ccerr);
+-    ngtcp2_ccerr_set_application_error(&ccerr, app_code, reason, reason_len);
++    /* A handshake that TLS refused: the peer has to hear why. */
++    uint8_t alert = ngtcp2_conn_get_tls_alert2(c->conn);
++    if (alert != 0) {
++        ngtcp2_ccerr_set_tls_alert(&ccerr, alert, reason, reason_len);
++    } else {
++        ngtcp2_ccerr_set_application_error(&ccerr, app_code, reason, reason_len);
++    }
+ 
+     ngtcp2_path_storage ps;
+     ngtcp2_path_storage_zero(&ps);
+@@ -2401,6 +2972,24 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
+     return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
+ }
+ 
++int32_t blood_quic_conn_migrate(void *ptr, const bq_addr *local, const bq_addr *remote, uint64_t now_ns) {
++    bq_conn *c = (bq_conn *)ptr;
++    /* ngtcp2 asserts on a server: only a client may move. */
++    if (!c || !c->conn || c->is_server || !local || !remote) return BQ_ERR_INVALID_ARG;
++    struct sockaddr_storage lss, rss;
++    socklen_t llen = 0, rlen = 0;
++    if (bq_addr_to_sockaddr(local, &lss, &llen) != 0 || bq_addr_to_sockaddr(remote, &rss, &rlen) != 0) {
++        return BQ_ERR_INVALID_ARG;
++    }
++    ngtcp2_path path;
++    path.local.addr = (struct sockaddr *)&lss;
++    path.local.addrlen = llen;
++    path.remote.addr = (struct sockaddr *)&rss;
++    path.remote.addrlen = rlen;
++    path.user_data = NULL;
++    return bq_map_ngtcp2_err(ngtcp2_conn_initiate_migration(c->conn, &path, now_ns));
++}
++
+ int32_t blood_quic_conn_key_update(void *ptr, uint64_t now_ns) {
+     bq_conn *c = (bq_conn *)ptr;
+     if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
+@@ -2790,6 +3379,35 @@ int32_t blood_quic_write_version_neg(
+     return BQ_OK;
+ }
+ 
++/* Who is at the other end of a TCP connection. */
++int32_t blood_quic_peer_of_fd(int32_t fd, bq_addr *out) {
++    if (!out) return BQ_ERR_INVALID_ARG;
++    memset(out, 0, sizeof(*out));
++    struct sockaddr_storage ss;
++    socklen_t len = sizeof(ss);
++    if (getpeername(fd, (struct sockaddr *)&ss, &len) != 0) return BQ_ERR_INVALID_STATE;
++    bq_sockaddr_to_addr((const struct sockaddr *)&ss, len, out);
++    return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
++}
++
++/* No packet is cut in pieces on its way, so that a long one arrives only where the path takes it whole. As far as
++ * the system can: without it packets still arrive, in pieces. */
++void blood_quic_whole_udp_fd(int32_t fd) {
++    int on = 1;
++#if defined(__APPLE__)
++    (void)setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof(on));
++    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof(on));
++#elif defined(__linux__)
++    /* PROBE: the kernel's own idea of the path, which anyone's ICMP could shrink, is not asked. */
++    on = IP_PMTUDISC_PROBE;
++    (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &on, sizeof(on));
++    on = IPV6_PMTUDISC_PROBE;
++    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &on, sizeof(on));
++#else
++    (void)fd; (void)on;
++#endif
++}
++
+ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+     if (fd < 0) return BQ_ERR_INVALID_ARG;
+     int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
+@@ -2803,6 +3421,47 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+     return BQ_OK;
+ }
+ 
++/* A UDP socket on the same port as `fd` that talks with `remote` only: the system finds the way once and not for each
++ * packet. What `remote` sends comes in there, all else still at `fd`. -1 where it can't be had: `fd` does it all then.
++ *
++ * It is bound to one address, never to all of them: macOS keeps other users away from a port only if one of the two
++ * sockets names an address (in_pcbbind in XNU's bsd/netinet/in_pcb.c). `fd` takes SO_REUSEPORT only while this binds,
++ * and only if it names an address itself. */
++int32_t blood_quic_udp_beside(int32_t fd, const bq_addr *remote) {
++#ifdef __APPLE__
++    struct sockaddr_storage to;
++    struct sockaddr_in at;
++    socklen_t to_len = 0, len = sizeof(at);
++    if (!remote || bq_addr_to_sockaddr(remote, &to, &to_len) != 0 || to.ss_family != AF_INET) return -1;
++    if (getsockname(fd, (struct sockaddr *)&at, &len) != 0 || at.sin_family != AF_INET || at.sin_port == 0) return -1;
++    int on = 1, off = 0;
++    int all = at.sin_addr.s_addr == htonl(INADDR_ANY);
++    if (all) {
++        /* The address that packets to `remote` leave from. */
++        struct sockaddr_in me;
++        len = sizeof(me);
++        int way = socket(AF_INET, SOCK_DGRAM, 0);
++        if (way < 0) return -1;
++        int known = connect(way, (struct sockaddr *)&to, to_len) == 0 && getsockname(way, (struct sockaddr *)&me, &len) == 0;
++        close(way);
++        if (!known || me.sin_addr.s_addr == htonl(INADDR_ANY)) return -1;
++        at.sin_addr = me.sin_addr;
++    }
++    int s = socket(AF_INET, SOCK_DGRAM, 0);
++    if (s < 0) return -1;
++    int ok = fcntl(s, F_SETFD, FD_CLOEXEC) == 0 && fcntl(s, F_SETFL, O_NONBLOCK) == 0
++        && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0
++        && (all || setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) == 0);
++    ok = ok && bind(s, (struct sockaddr *)&at, sizeof(at)) == 0;
++    if (!all) (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &off, sizeof(off));
++    if (ok && connect(s, (struct sockaddr *)&to, to_len) == 0) return s;
++    close(s);
++#else
++    (void)fd; (void)remote;
++#endif
++    return -1;
++}
++
+ #define BQ_UDP_BATCH_MAX 64u
+ 
+ #ifdef __APPLE__
+@@ -2816,10 +3475,40 @@ struct bq_msghdr_x {
+     int msg_flags;
+     size_t msg_datalen;
+ };
+-extern ssize_t sendmsg_x(int s, const struct bq_msghdr_x *msgp, unsigned int cnt, int flags);
+-extern ssize_t recvmsg_x(int s, struct bq_msghdr_x *msgp, unsigned int cnt, int flags);
++/* Private to Apple, so bound weakly: a macOS without them has to start this program all the same. */
++extern ssize_t sendmsg_x(int s, const struct bq_msghdr_x *msgp, unsigned int cnt, int flags) __attribute__((weak_import));
++extern ssize_t recvmsg_x(int s, struct bq_msghdr_x *msgp, unsigned int cnt, int flags) __attribute__((weak_import));
+ #endif
+ 
++/* One call for each packet: where the system has no call for many, or refuses it. Up to the first that fails. */
++int32_t blood_quic_udp_send_each(int32_t fd, const bq_addr *remote, const uint8_t *buf, const uint32_t *lens, size_t count, size_t *sent_out) {
++    struct sockaddr_storage ss;
++    socklen_t slen = 0;
++    *sent_out = 0;
++    if (remote->family != 0 && bq_addr_to_sockaddr(remote, &ss, &slen) != 0) return BQ_ERR_INVALID_ARG;
++    for (size_t i = 0; i < count; i++) {
++        ssize_t n = sendto(fd, buf, lens[i], 0, slen ? (const struct sockaddr *)&ss : NULL, slen);
++        if (n < 0 && errno == EMSGSIZE) return *sent_out > 0 ? BQ_OK : BQ_ERR_INVALID_ARG;
++        if (n < 0) return (*sent_out > 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) ? BQ_OK : BQ_ERR_INTERNAL;
++        buf += lens[i];
++        (*sent_out)++;
++    }
++    return BQ_OK;
++}
++
++int32_t blood_quic_udp_recv_each(int32_t fd, uint8_t *buf, size_t slot_stride, uint32_t *lens_out, bq_addr *addrs_out, size_t max_pkts, size_t *recv_out) {
++    for (*recv_out = 0; *recv_out < max_pkts; (*recv_out)++) {
++        struct sockaddr_storage from;
++        socklen_t flen = (socklen_t)sizeof(from);
++        ssize_t n = recvfrom(fd, buf + *recv_out * slot_stride, slot_stride, MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
++        /* What came before an error is still good. */
++        if (n < 0) return (*recv_out > 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? BQ_OK : BQ_ERR_INTERNAL;
++        lens_out[*recv_out] = (uint32_t)n;
++        bq_sockaddr_to_addr((const struct sockaddr *)&from, flen, &addrs_out[*recv_out]);
++    }
++    return BQ_OK;
++}
++
+ int32_t blood_quic_udp_send_batch(
+     int32_t fd,
+     const bq_addr *remote,
+@@ -2842,6 +3531,7 @@ int32_t blood_quic_udp_send_batch(
+     }
+ 
+ #ifdef __APPLE__
++    if (!sendmsg_x) return blood_quic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+     struct iovec iovs[BQ_UDP_BATCH_MAX];
+     struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
+     size_t off = 0;
+@@ -2857,10 +3547,12 @@ int32_t blood_quic_udp_send_batch(
+     }
+     ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
+     if (n < 0) {
++        if (errno == ENOSYS || errno == EINVAL) return blood_quic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+             return BQ_OK;
+         }
+-        return BQ_ERR_INTERNAL;
++        /* Too long for the path, which says nothing about the socket. */
++        return errno == EMSGSIZE ? BQ_ERR_INVALID_ARG : BQ_ERR_INTERNAL;
+     }
+     *sent_out = (size_t)n;
+     return BQ_OK;
+@@ -2888,23 +3580,7 @@ int32_t blood_quic_udp_send_batch(
+     *sent_out = (size_t)n;
+     return BQ_OK;
+ #else
+-    size_t off = 0;
+-    size_t sent = 0;
+-    for (size_t i = 0; i < count; i++) {
+-        ssize_t n = msg_name
+-            ? sendto(fd, buf + off, lens[i], 0, (const struct sockaddr *)msg_name, slen)
+-            : send(fd, buf + off, lens[i], 0);
+-        if (n < 0) {
+-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS || errno == EINTR) {
+-                break;
+-            }
+-            return BQ_ERR_INTERNAL;
+-        }
+-        off += lens[i];
+-        sent++;
+-    }
+-    *sent_out = sent;
+-    return BQ_OK;
++    return blood_quic_udp_send_each(fd, remote, buf, lens, count, sent_out);
+ #endif
+ }
+ 
+@@ -2928,6 +3604,7 @@ int32_t blood_quic_udp_recv_batch(
+     struct iovec iovs[BQ_UDP_BATCH_MAX];
+ 
+ #ifdef __APPLE__
++    if (!recvmsg_x) return blood_quic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+     struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
+     for (size_t i = 0; i < max_pkts; i++) {
+         iovs[i].iov_base = buf + i * slot_stride;
+@@ -2941,6 +3618,7 @@ int32_t blood_quic_udp_recv_batch(
+     ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
+     if (n < 0) {
+         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
++        if (errno == ENOSYS || errno == EINVAL) return blood_quic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+         return BQ_ERR_INTERNAL;
+     }
+     for (ssize_t i = 0; i < n; i++) {
+@@ -2972,20 +3650,7 @@ int32_t blood_quic_udp_recv_batch(
+     *recv_out = (size_t)n;
+     return BQ_OK;
+ #else
+-    size_t got = 0;
+-    for (size_t i = 0; i < max_pkts; i++) {
+-        socklen_t alen = (socklen_t)sizeof(addrs[i]);
+-        ssize_t n = recvfrom(fd, buf + i * slot_stride, slot_stride, 0, (struct sockaddr *)&addrs[i], &alen);
+-        if (n < 0) {
+-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+-            return BQ_ERR_INTERNAL;
+-        }
+-        lens_out[got] = (uint32_t)n;
+-        bq_sockaddr_to_addr((const struct sockaddr *)&addrs[i], alen, &addrs_out[got]);
+-        got++;
+-    }
+-    *recv_out = got;
+-    return BQ_OK;
++    return blood_quic_udp_recv_each(fd, buf, slot_stride, lens_out, addrs_out, max_pkts, recv_out);
+ #endif
+ }
+ 
+@@ -3042,6 +3707,7 @@ int32_t blood_quic_conn_recv_udp_batch(
+         path.remote.addr = (struct sockaddr *)&rss;
+         path.remote.addrlen = rlen;
+         path.user_data = NULL;
++        c->read_at = now_ns;
+         int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
+         if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
+         if (rv == 0) {
+diff --git a/pkg/quic/types.blood b/pkg/quic/types.blood
+index 5389aa1..2861e13 100644
+--- a/pkg/quic/types.blood
++++ b/pkg/quic/types.blood
+@@ -225,6 +225,8 @@ pub struct TransportConfig {
+     pub handshake_timeout_ms: u64 = 10_000u64,
+     pub congestion_control: CongestionControl = .Cubic,
+     pub grease_quic_bit: bool = true,
++    /// Server: lets the client move the connection to another path (`Connection.migrate`).
++    pub allow_migration: bool = false,
+ }
+ 
+ /// Client TLS + QUIC configuration.

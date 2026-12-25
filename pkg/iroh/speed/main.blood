@@ -1,0 +1,228 @@
+/// `iroh_speed`: what the parts of a connection cost. `measure.py` beside it runs this and iroh in turns.
+namespace iroh_speed
+
+/// Nanoseconds for one message of `size` bytes that a relay takes in and passes on, both ends counted.
+priv fn tls(size: u64, rounds: u64) -> u64 needs { quic.Native, std.sys.Fs } fails { quic.Error, std.sys.IoError } {
+    let srv_tls = quic.ServerTlsCtx.new(quic.ServerConfig {
+        cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/cert.pem")?), key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/key.pem")?), alpn: ["http/1.1"],
+    })?
+    defer srv_tls.close()
+    let cli_tls = quic.ClientTlsCtx.new(quic.ClientConfig { alpn: ["http/1.1"], verify: .InsecureSkipVerify })?
+    defer cli_tls.close()
+    let srv = quic.TlsPipe.server(srv_tls)?
+    defer srv.close()
+    let cli = quic.TlsPipe.client(cli_tls, "localhost")?
+    defer cli.close()
+    let (wire, heard) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for _ in 0..4 {
+        let _ = cli.seal(b"", mut wire)?
+        let _ = srv.open(wire, mut heard)?
+        wire.clear()
+        let _ = srv.seal(b"", mut wire)?
+        let _ = cli.open(wire, mut heard)?
+        wire.clear()
+    }
+    let text = std.bytes.Bytes.zeroed(size)
+    let start = std.perf.now_ns()
+    // Four halves: the client seals and opens as well.
+    for _ in 0..rounds {
+        let _ = cli.seal(text, mut wire)?
+        heard.clear()
+        let _ = srv.open(wire, mut heard)?
+        wire.clear()
+        let _ = srv.seal(heard, mut wire)?
+        heard.clear()
+        let _ = cli.open(wire, mut heard)?
+        wire.clear()
+    }
+    if heard.len() != size { fail quic.Error.InvalidState { detail: "nothing went through" } }
+    (std.perf.now_ns() - start) / rounds
+}
+
+priv const URL: str = "http://127.0.0.1:45000"
+priv const TLS_URL: str = "https://localhost:45000"
+/// Of `testdata/ca.pem`.
+priv const CA_SHA256: str = "f5c8b7ac5c3210689629ff75ae6e9397cf9a675b282bb501645ec3bc31145ce5"
+
+priv fn relay_at(how: str) -> iroh.Relay {
+    if how != "tls" { return iroh.Relay { url: URL } }
+    let pin: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(CA_SHA256, mut pin) ?? 0
+    iroh.Relay { url: TLS_URL, ca_sha256: .Some(pin) }
+}
+
+priv fn goes_by_relay(how: str) -> bool { how != "direct" && how != "shaped" }
+
+/// Where `take` is. For `shaped` a program of yours stands at port 45003 and passes packets on to 45002.
+priv fn other(how: str) -> iroh.EndpointAddr {
+    let two = iroh.SecretKey.from_bytes([2u8; 32])
+    defer two.wipe()
+    if goes_by_relay(how) { return iroh.EndpointAddr { id: two.id(), relay: .Some(relay_at(how).url) } }
+    iroh.EndpointAddr { id: two.id(), direct: [std.sys.SocketAddr.localhost(if how == "shaped" { 45_003 } else { 45_002 })] }
+}
+
+priv fn bound(byte: u8, how: str) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([byte; 32])
+    defer key.wipe()
+    let relayed = goes_by_relay(how)
+    let config = iroh.Config { alpns: ["speed"], listen: if relayed { [] } else { [std.sys.SocketAddr.localhost(45_000 + byte.to_u16())] } }
+    if relayed { config.relay = .Some(relay_at(how)) }
+    let at = iroh.Endpoint.bind(key, config)?
+    while relayed && iroh.Endpoint.address(at)?.relay == .None {
+        if iroh.Endpoint.next(at, 1_000)? is .Some(.RelayFailed { why, .. }) { fail .Io { why: why.clone() } }
+    }
+    at
+}
+
+/// How the program waits for the endpoint: by `next`, or by `work` with a poller of its own.
+/// One poller for that, or none.
+priv struct Ears { poller: Vec<std.sys.Poller>, events: Vec<iroh.Event> }
+
+priv fn Ears.next(mut e: Ears, at: iroh.Binding, ms: u64) -> Option<iroh.Event> needs { iroh.Endpoint, std.sys.Dns } fails { iroh.Error } {
+    if e.poller.is_empty() { return iroh.Endpoint.next(at, ms)? }
+    if e.events.is_empty() {
+        let ready: Vec<std.sys.PollEvent> = []
+        iroh.Endpoint.work(at, mut e.poller[0], mut e.events, mut ready, ms * 1_000_000)?
+        // On this thread, since the relay is on this machine.
+        for x in e.events { if x is .LookUp { host } { iroh.Endpoint.found(at, host, (try std.sys.Dns.resolve(host)).unwrap_or([]))? } }
+    }
+    e.events.try_remove(0)
+}
+
+/// Reads all that comes until the other side goes, and says how fast each stream was.
+priv fn take(at: iroh.Binding, mut ears: Ears) needs { iroh.Endpoint, std.sys.Dns, std.sys.Stdio } fails { iroh.Error } {
+    let got = std.bytes.Bytes.new()
+    let (heard, start) = (0u64, 0u64)
+    while true {
+        let next = ears.next(at, 1_000)?
+        if next is .Some(.Closed { .. }) { return }
+        // As an app does with peers it knows, so that a direct connection gets a socket of its own.
+        if next is .Some(.Connected { conn, .. }) { iroh.Endpoint.trust(conn) }
+        let .Some(.Readable { stream }) = next else { continue }
+        if heard == 0 { start = std.perf.now_ns() }
+        loop {
+            got.clear()
+            let r = iroh.Endpoint.read(stream, mut got, 65_536)?
+            // A key press, which `keys` wants back.
+            if r.len == 1 { let _ = iroh.Endpoint.write(stream, got.view_of())? }
+            heard += r.len
+            if r.fin {
+                std.sys.Stdio.eprintln("$heard bytes, ${heard * 1_000 / (std.perf.now_ns() - start)} MB/s")
+                heard = 0
+            }
+            if r.fin || r.len == 0 { break }
+        }
+    }
+}
+
+/// How long one byte takes there and back every 5 ms, for 2 seconds alone and for 5 beside a stream that never ends.
+priv fn keys(at: iroh.Binding, how: str, mut ears: Ears) needs { iroh.Endpoint, std.sys.Dns, std.sys.Stdio } fails { iroh.Error } {
+    let conn = iroh.Endpoint.connect(at, other(how), "speed")?
+    while !(ears.next(at, 1_000)? is .Some(.Connected { .. })) {}
+    let (key, bulk) = (iroh.Endpoint.open(conn)?, iroh.Endpoint.open(conn)?)
+    let (block, got) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
+    for beside in [false, true] {
+        let took: Vec<u64> = []
+        let (start, pressed, due, sent) = (std.perf.now_ns(), 0u64, 0u64, 0u64)
+        let end = start + if beside { 5_000_000_000 } else { 2_000_000_000 }
+        // To the last answer: two keys under way could arrive as one piece, which `take` would not know for keys.
+        while std.perf.now_ns() < end || pressed != 0 {
+            let now = std.perf.now_ns()
+            if now > end + 5_000_000_000 { fail .Io { why: "a key press did not come back" } }
+            if pressed == 0 && now >= due {
+                pressed = now
+                let _ = iroh.Endpoint.write(key, block.view_of()[0..1])?
+            }
+            let n = if beside { iroh.Endpoint.write(bulk, block)? } else { 0 }
+            sent += n
+            if n > 0 { continue }
+            if ears.next(at, 1)? is .Some(.Readable { stream }) && stream == key {
+                got.clear()
+                if iroh.Endpoint.read(key, mut got, 16)?.len > 0 {
+                    took.push(std.perf.now_ns() - pressed)
+                    pressed = 0
+                    due = std.perf.now_ns() + 5_000_000
+                }
+            }
+        }
+        took.sort()
+        if took.is_empty() { fail .Io { why: "no key press came back" } }
+        let what = if beside { "beside a stream of ${sent * 1_000 / (std.perf.now_ns() - start)} MB/s" } else { "alone" }
+        std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us")
+    }
+}
+
+/// `take` or `keys`.
+priv fn listen(what: str, how: str, by_work: bool) needs { iroh.Endpoint, std.sys.Dns, std.sys.Poll, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
+    let at = bound(if what == "take" { 2 } else { 1 }, how)?
+    let ears = Ears { poller: [], events: [] }
+    if by_work { ears.poller.push(iroh.Endpoint.lend(at)?) }
+    if what == "take" { take(at, mut ears)? } else { keys(at, how, mut ears)? }
+    iroh.Endpoint.close(at)?
+    if by_work { std.sys.Poll.close(mut ears.poller[0])? }
+}
+
+/// Sends `rounds` streams of 100 MiB, one after the other.
+priv fn give(how: str, rounds: u64) needs { iroh.Endpoint } fails { iroh.Error } {
+    let at = bound(1, how)?
+    let conn = iroh.Endpoint.connect(at, other(how), "speed")?
+    while !(iroh.Endpoint.next(at, 1_000)? is .Some(.Connected { .. })) {}
+    let block = std.bytes.Bytes.zeroed(65_536)
+    for _ in 0..rounds {
+        let out = iroh.Endpoint.open(conn)?
+        let left: u64 = 104_857_600
+        while left > 0 {
+            let n = iroh.Endpoint.write(out, block.view_of()[0..std.num.min(block.len(), left)])?
+            left -= n
+            if n == 0 { let _ = iroh.Endpoint.next(at, 1_000)? }
+        }
+        iroh.Endpoint.finish(out)?
+    }
+    // Until the last bytes are through.
+    let end = std.perf.now_ns() + 3_000_000_000
+    while std.perf.now_ns() < end { let _ = iroh.Endpoint.next(at, 100)? }
+    iroh.Endpoint.close(at)?
+}
+
+priv fn relay(how: str) needs { std.sys.Fs, quic.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error } {
+    let config = iroh.live.RelayServerConfig { listen: std.sys.SocketAddr.localhost(45_000) }
+    if how == "tls" {
+        let chain = std.bytes.Bytes.new()
+        for name in ["cert", "ca"] { chain.push_bytes(std.sys.Fs.read("pkg/iroh/live/testdata/$name.pem") ?? []) }
+        config.urls = [TLS_URL.clone()]
+        config.cert = .Some(iroh.live.RelayCert { chain, key: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/key.pem") ?? []) })
+    }
+    let r = iroh.live.RelayServer.bind(config)?
+    defer r.close()
+    while true { r.step(1_000)? }
+}
+
+priv fn run(what: str, how: str, by_work: bool) needs { std.tasks.Tasks, quic.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, quic.Error, std.sys.IoError } {
+    match what {
+        "relay" => relay(how)?,
+        "take" | "keys" => listen(what, how, by_work)?,
+        "give" => give(how, 6)?,
+        _ => {
+            for size in [16_000u64, 1_200u64] {
+                let ns = tls(size, 200_000)?
+                std.sys.Stdio.eprintln("tls $size bytes: $ns ns, ${size * 8 * 1_000 / ns} Mbit/s")
+            }
+        },
+    }
+}
+
+/// `tls`, or in three processes `relay`, `take` and `give`, each with `direct`, `shaped`, `relayed` (over http) or `tls` after it. `keys` instead of `give` times key presses.
+/// `take` and `keys` with `work` at the end wait on a poller of their own.
+pub fn main() -> u8 fails { iroh.Error, quic.Error, std.sys.IoError } {
+    let ids: Vec<iroh.EndpointId> = []
+    for byte in [1u8, 2u8] {
+        let key = iroh.SecretKey.from_bytes([byte; 32])
+        ids.push(key.id())
+        key.wipe()
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
+        let args = std.os.args()
+        run(args.get_cloned(0) ?? "tls", args.get_cloned(1) ?? "direct", args.get_cloned(2) == .Some("work"))?
+    }
+    0
+}

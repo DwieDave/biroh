@@ -1,0 +1,815 @@
+/// Our relay, against a bare WebSocket client that can break the rules, our own endpoints and iroh's.
+namespace iroh.live
+
+/// The CA and the certificate for 127.0.0.1 of `vendor/quic/conn_tests.blood`, good until 2126.
+priv const TESTDATA: str = "pkg/iroh/live/testdata"
+priv const TEST_CA_SHA256: str = "f5c8b7ac5c3210689629ff75ae6e9397cf9a675b282bb501645ec3bc31145ce5"
+
+/// Lets a test move the clock on.
+priv shareable service Warp {
+    fn skip(seconds: u64);
+    fn by() -> u64;
+}
+
+priv fn unwarp(move state: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex<u64>(move state) }
+
+priv layer Warped: Warp {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer unwarp(move state)
+    fn skip(seconds: u64) { std.sync.Shared.with_mutex(state) { mut s => s += seconds * SECOND } }
+    fn by() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s } }
+}
+
+priv layer WarpClock: std.sys.Clock needs { std.sys.Clock, Warp } {
+    fn now() -> u64 { std.sys.Clock.now() + Warp.by() }
+    ..
+}
+
+/// A client made of a socket and a WebSocket, which says only what it is told to. `asked` once the relay's first
+/// frame is there, `owed` while a ping of the WebSocket is unanswered; a `deaf` one doesn't read.
+priv linear struct Raw { fd: std.os.Fd, wire: Wire, out: std.bytes.Bytes, ws: http.WsClient, heard: Vec<iroh.RelayFrame>, packets: Vec<str>, bytes: u64, asked: bool, owed: u64, deaf: bool, over: bool }
+
+/// Where these clients find `relay`.
+priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { "http" } else { "https" }}://${relay.addr.text()}" }
+
+priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { quic.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
+    let at = relay.addr
+    let pin: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
+    let url = iroh.RelayUrl.parse(url_of(relay))?
+    let wire = Wire.new(url, .Some(pin), .None) catch { Broken { why } => fail iroh.Error.Invalid { why: why.clone() } }
+    errdefer wire.close()
+    let headers: Vec<(str, str)> = []
+    if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }
+    let ws = http.WsClient.connect(at.text(), "/relay", nonce()?, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {})?
+    let fd = std.sys.Net.connect(at, .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Raw { fd: move fd, wire: move wire, out: std.bytes.Bytes.new(), ws, heard: [], packets: [], bytes: 0, asked: false, owed: 0, deaf: false, over: false }
+}
+
+priv fn raw_close(move r: Raw) needs { quic.Native, std.sys.Net } {
+    let Raw { fd, wire, .. } = move r
+    wire.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what is queued, and with `listen` takes in what is there.
+priv fn Raw.turn(mut r: Raw, listen: bool) needs { quic.Native, std.sys.Net } {
+    loop {
+        if r.out.is_empty() {
+            r.ws.consume_tx(r.wire.write(r.ws.tx_view()) ?? 0)
+            r.wire.take(mut r.out) ?? ()
+        }
+        let n = if r.out.is_empty() { 0 } else { std.sys.Net.send_vectored2(r.fd, r.out, b"") ?? 0 }
+        if n == 0 { break }
+        r.out.consume(n)
+    }
+    if !listen || r.deaf || r.over { return }
+    let (raw, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let events: Vec<http.WsEvent> = []
+    let n = std.sys.Net.recv_upto(r.fd, mut raw, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => { return }, std.sys.IoError { .. } => 0 }
+    r.bytes += n
+    if n == 0 || (r.wire.feed(raw, mut got) ?? true) { r.over = true }
+    if (try r.ws.receive(got.view_of(), mut events)) is .Err(_) { r.over = true }
+    for e in events {
+        if e is .Pong(_) { r.owed -= 1 }
+        if e is .Message(.Binary(m)) && (try iroh.RelayFrame.decode(m)) is .Ok(f) {
+            r.asked = true
+            if f is .Packets { at, .. } { r.packets.push(std.text.from_utf8_slice(m[at..m.len()]) ?? "") }
+            r.heard.push(f)
+        }
+    }
+}
+
+priv fn Raw.is_sending(r: Raw) -> bool { r.ws.has_tx() || !r.out.is_empty() }
+
+/// Has the relay say when it has handled everything up to here.
+priv fn Raw.mark(mut r: Raw) { if !r.deaf && !r.over && (try r.ws.send_ping(b"", [1, 2, 3, 4])) is .Ok(_) { r.owed += 1 } }
+
+/// Runs the relay and these clients until `done`. False when that takes ten seconds, which only a failure does.
+priv fn until(mut relay: RelayServer, mut all: Vec<Raw>, done: |RelayServer, Vec<Raw>| -> bool) -> bool
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
+{
+    let end = std.sys.Clock.now() + 10 * SECOND
+    while std.sys.Clock.now() < end {
+        for i in 0..all.len_linear() { all[i].turn(true) }
+        if done(relay, all) { return true }
+        relay.step(1)?
+    }
+    false
+}
+
+priv fn is_settled(all: Vec<Raw>) -> bool {
+    for r in all.view_linear() { if !r.over && !r.deaf && (!r.asked || r.owed > 0) { return false } }
+    true
+}
+
+/// Somebody has said `n` bytes that are no whole request.
+priv fn has_read(relay: RelayServer, n: u64) -> bool {
+    for g in relay.guests.view_linear() { if g.rx.len() == n { return true } }
+    false
+}
+
+/// How many connections of `seed` are logged in.
+priv fn inside(relay: RelayServer, seed: u8) -> u64 {
+    let n: u64 = 0
+    for g in relay.guests.view_linear() { if g.phase == .In && g.id == id_of(seed).to_bytes() { n += 1 } }
+    n
+}
+
+/// Runs the relay and these clients until all that was said is handled and has arrived. After the first round the
+/// relay has read everything; the second brings what it then sent to others.
+priv fn run(mut relay: RelayServer, mut all: Vec<Raw>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error } {
+    for _ in 0..2 {
+        for i in 0..all.len_linear() { all[i].mark() }
+        assert until(mut relay, mut all) { _, all => is_settled(all) }?
+    }
+}
+
+priv fn Raw.put(mut r: Raw, message: std.bytes.Bytes) fails { http.WsError } { r.ws.send_binary(message.view_of(), [1, 2, 3, 4])? }
+
+/// Everything heard since the last time.
+priv fn Raw.news(mut r: Raw) -> Vec<iroh.RelayFrame> {
+    r.packets.clear()
+    std.mem.replace(mut r.heard, [])
+}
+
+/// Answers the challenge as `seed`, for a relay at `url`.
+priv fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Error, std.NotFound } {
+    let news = r.news()
+    let .Some(.Challenge(challenge)) = news.get_cloned(0) else { fail std.NotFound {} }
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    let message = std.bytes.Bytes.new()
+    iroh.push_login(mut message, key, challenge, iroh.RelayUrl.parse(url)?)
+    r.put(message)?
+}
+
+priv fn raw_close_all(move all: Vec<Raw>) needs { quic.Native, std.sys.Net } { std.Vec.drain_with(move all) { move r => raw_close(move r) } }
+
+/// Clients of these seeds, all logged in.
+priv fn guests(mut relay: RelayServer, seeds: Vec<u8>, token: Option<str>) -> Vec<Raw>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound }
+{
+    let all: Vec<Raw> = Vec.new_linear()
+    errdefer raw_close_all(move all)
+    for seed in seeds {
+        all.push_linear(raw_open(relay, token)?)
+        run(mut relay, mut all)?
+        let last = all.len_linear() - 1
+        all[last].log_in(seed, url_of(relay))?
+        run(mut relay, mut all)?
+    }
+    all
+}
+
+priv fn plain() -> RelayServerConfig { RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) } }
+
+priv fn packet_to(seed: u8, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    iroh.push_packet(mut out, id_of(seed).to_bytes(), 0, std.bytes.of_str(text))
+    out
+}
+
+priv fn is_packet_from(f: iroh.RelayFrame, seed: u8) -> bool { f is .Packets { from, .. } && from == id_of(seed).to_bytes() }
+
+/// What an HTTP client that sends `request` gets back, up to the first frame when it is an upgrade. The `rest` goes
+/// out once the relay has the request, and has not answered it.
+priv fn ask(mut relay: RelayServer, request: str, rest: str) -> str
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.Malformed }
+{
+    let fd = std.sys.Net.connect(relay.addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, std.bytes.of_str(request))?
+    let nobody: Vec<Raw> = Vec.new_linear()
+    defer raw_close_all(move nobody)
+    let got = std.bytes.Bytes.new()
+    if !rest.is_empty() {
+        assert until(mut relay, mut nobody) { relay, _ => has_read(relay, request.len()) }?
+        relay.step(0)?
+        assert (try std.sys.Net.recv_upto(fd, mut got, 1)) is .Err(e) && e.kind == .WouldBlock
+        std.sys.Net.send(fd, std.bytes.of_str(rest))?
+    }
+    let end = std.sys.Clock.now() + 10 * SECOND
+    while std.sys.Clock.now() < end && std.bytes.find_byte_opt(got.view_of(), 0x82) == .None {
+        relay.step(1)?
+        let n = std.sys.Net.recv_upto(fd, mut got, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => { continue }, std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let end = std.bytes.find_byte_opt(got.view_of(), 0x82) ?? got.len()
+    std.text.from_utf8_slice(got.view_of()[0..end])?
+}
+
+test "nobody gets in unless they are listed or bring the token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19)], .Some("secret")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for token in [Option<str>.None, .Some("wrong"), .Some("secret"), .None] { all.push_linear(raw_open(relay, token)?) }
+        run(mut relay, mut all)?
+        let url = "http://${relay.addr.text()}"
+        for i in 0..3 { all[i].log_in(0x33 + i.to_u8(), url)? }
+        all[3].log_in(0x19, url)?
+        run(mut relay, mut all)?
+        let no: Vec<iroh.RelayFrame> = [.Denied { why: "not admitted to this relay" }]
+        assert all[0].news() == no && all[1].news() == no
+        assert all[0].over && all[1].over
+        let yes: Vec<iroh.RelayFrame> = [.Confirmed]
+        assert all[2].news() == yes && all[3].news() == yes
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        all.push_linear(raw_open(relay, .Some(""))?)
+        run(mut relay, mut all)?
+        all[0].log_in(0x19, url_of(relay))?
+        run(mut relay, mut all)?
+        assert all[0].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }]
+    }
+}
+
+test "a login for another relay, or with somebody else's signature, is turned away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x33)], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for _ in 0..3 { all.push_linear(raw_open(relay, .None)?) }
+        run(mut relay, mut all)?
+        all[0].log_in(0x19, "http://127.0.0.1:1")?
+        // The id of 0x19 over a signature by 0x33.
+        let news = all[1].news()
+        let .Some(.Challenge(challenge)) = news.get_cloned(0) else { fail std.NotFound {} }
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let forged = std.bytes.Bytes.new()
+        iroh.push_login(mut forged, key, challenge, iroh.RelayUrl.parse("http://${relay.addr.text()}")?)
+        let victim = id_of(0x19).to_bytes()
+        for i in 0..32 { forged.set(i + 1, victim[i]) }
+        all[1].put(forged)?
+        // Packets before the login.
+        all[2].put(packet_to(0x33, "too soon"))?
+        run(mut relay, mut all)?
+        for i in 0..3 {
+            assert all[i].news().contains(.Denied { why: "signature invalid" })
+            assert all[i].over
+        }
+    }
+}
+
+test "packets go to the newest connection of an id, and who leaves is announced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        // Two connections of 0x33.
+        let all = guests(mut relay, [0x19, 0x33, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        assert all[1].news() == [iroh.RelayFrame.Confirmed, iroh.RelayFrame.Replaced]
+        assert all[2].news() == [iroh.RelayFrame.Confirmed]
+        let _ = all[0].news()
+        all[0].put(packet_to(0x33, "hello"))?
+        all[0].put(packet_to(0x42, "nobody"))?
+        run(mut relay, mut all)?
+        let got = all[2].news()
+        assert got.len() == 1 && is_packet_from(got[0], 0x19) && all[1].news().is_empty()
+
+        // The newer one leaves: the older one is back, and gets the packets.
+        all[2].put(packet_to(0x19, "bye"))?
+        run(mut relay, mut all)?
+        raw_close(std.mem.replace(mut all[2], raw_open(relay, .None)?))
+        assert until(mut relay, mut all) { _, all => !all[1].heard.is_empty() }?
+        assert all[1].news() == [iroh.RelayFrame.Other]
+        all[0].put(packet_to(0x33, "again"))?
+        run(mut relay, mut all)?
+        assert all[1].news().len() == 1
+        let said = all[0].news()
+        assert said.len() == 1 && is_packet_from(said[0], 0x33)
+
+        // Now the id is gone, and the one it had written to hears it, although the other connection wrote.
+        relay.disconnect(id_of(0x33))
+        run(mut relay, mut all)?
+        assert all[1].over
+        assert all[0].news() == [iroh.RelayFrame.Gone(id_of(0x33).to_bytes())]
+    }
+}
+
+test "a client that stops reading loses packets and holds up nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33, 0x42], .Some("t"))?
+        defer raw_close_all(move all)
+        for i in 0..3 { let _ = all[i].news() }
+        let big = "x".repeat(60_000)
+        // 60 MB for 0x42, which does not read.
+        all[2].deaf = true
+        for _ in 0..1_000 {
+            all[0].put(packet_to(0x42, big))?
+            while all[0].is_sending() {
+                all[0].turn(true)
+                relay.step(0)?
+            }
+        }
+        let waiting = relay.guests[2].tx.len() + relay.guests[2].sealed.len() - relay.guests[2].sealed_at
+        assert waiting > 200_000 && waiting <= 262_144 + 14
+        all[0].put(packet_to(0x33, "still here?"))?
+        run(mut relay, mut all)?
+        assert all[1].news().len() == 1
+        // It reads again: what waited arrives whole, and then new packets do.
+        all[2].deaf = false
+        assert until(mut relay, mut all) { relay, _ => relay.guests[2].tx.is_empty() && relay.guests[2].sealed_at == relay.guests[2].sealed.len() }?
+        run(mut relay, mut all)?
+        assert !all[2].over && all[2].bytes < 20_000_000
+        let _ = all[2].news()
+        all[0].put(packet_to(0x42, "back"))?
+        run(mut relay, mut all)?
+        assert all[2].news().len() == 1
+    }
+}
+
+test "a relay lets go of clients that do not log in or fell silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        for i in 0..2 { let _ = all[i].news() }
+        all.push_linear(raw_open(relay, .None)?)
+        run(mut relay, mut all)?
+        Warp.skip(11)
+        assert until(mut relay, mut all) { _, all => all[2].over }?
+        assert !all[0].over
+        Warp.skip(5)
+        assert until(mut relay, mut all) { _, all => !all[0].heard.is_empty() && !all[1].heard.is_empty() }?
+        assert all[0].news() == [iroh.RelayFrame.Ping([0; 8])] && all[1].news() == [iroh.RelayFrame.Ping([0; 8])]
+        // One answers.
+        let pong = std.bytes.Bytes.new()
+        iroh.push_pong(mut pong, [0; 8])
+        all[0].put(pong)?
+        all[0].mark()
+        assert until(mut relay, mut all) { _, all => all[0].owed == 0 }?
+        Warp.skip(14)
+        assert until(mut relay, mut all) { _, all => all[1].over }?
+        assert !all[0].over && all[1].over
+    } }
+}
+
+test "a relay takes only so many clients" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+        let config = plain()
+        config.max_clients = 2
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        let url = "http://${relay.addr.text()}"
+        all.push_linear(raw_open(relay, .Some("t"))?)
+        run(mut relay, mut all)?
+        all[2].log_in(0x42, url)?
+        run(mut relay, mut all)?
+        assert all[2].news() == [iroh.RelayFrame.Denied { why: "the relay is full" }]
+        assert all[2].over && !all[0].over && !all[1].over
+        // One leaves, and the next gets its place.
+        raw_close(std.mem.replace(mut all[0], raw_open(relay, .Some("t"))?))
+        assert until(mut relay, mut all) { relay, _ => inside(relay, 0x19) == 0 }?
+        run(mut relay, mut all)?
+        all[0].log_in(0x42, url)?
+        run(mut relay, mut all)?
+        assert all[0].news() == [iroh.RelayFrame.Confirmed]
+    }
+}
+
+test "one endpoint cannot take all the places at a relay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19], .None)?
+        defer raw_close_all(move all)
+        // The last four are still there.
+        for i in 0..8 { assert all[i].over == (i < 4) }
+        all.push_linear(raw_open(relay, .None)?)
+        run(mut relay, mut all)?
+        assert all[8].heard.len() == 1
+    }
+}
+
+test "those who do not log in keep nobody out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19)], .None) } {
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
+        defer relay.close()
+        let all = guests(mut relay, [0x19], .None)?
+        defer raw_close_all(move all)
+        for i in 0..MAX_WAITING + 8 {
+            all.push_linear(raw_open(relay, .None)?)
+            if i % 16 == 15 { relay.step(0)? }
+        }
+        run(mut relay, mut all)?
+        // The first of them had to go, and the last one is asked who it is.
+        assert !all[0].over && all[1].over && !all[all.len_linear() - 1].over && all[all.len_linear() - 1].heard.len() == 1
+        assert relay.guests.len_linear() == MAX_WAITING + 1
+        // Had the last ones come from another machine, there would be fewer.
+        let far = std.sys.SocketAddr.parse("[2001:db8::1]:5")?
+        let end = relay.guests.len_linear()
+        for i in end - MAX_OF_HOST + 1..end { relay.guests[i].host = .Some(far) }
+        let near = RelayServer.has_place(mut relay, .Some(std.sys.SocketAddr.parse("[2001:db8::2]:7")?))
+        relay.guests[relay.guests.len_linear() - MAX_OF_HOST].host = .Some(far)
+        let full = !RelayServer.has_place(mut relay, .Some(std.sys.SocketAddr.parse("[2001:db8::2]:7")?))
+        let beside = RelayServer.has_place(mut relay, .Some(std.sys.SocketAddr.parse("[2001:db8:0:1::1]:7")?))
+        let other = RelayServer.has_place(mut relay, .Some(std.sys.SocketAddr.parse("192.0.2.1:7")?))
+        assert near && full && beside && other
+    }
+}
+
+test "a relay answers what is not a client in plain HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let tail = " HTTP/1.1\r\nHost: x\r\n"
+        assert ask(mut relay, "GET /ping$tail\r\n", "")?.starts_with("HTTP/1.1 200 ")
+        assert ask(mut relay, "GET /$tail\r\n", "")?.starts_with("HTTP/1.1 404 ")
+        assert ask(mut relay, "POST /relay$tail\r\n", "")?.starts_with("HTTP/1.1 404 ")
+        let upgrade = "Connection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n"
+        let old = ask(mut relay, "GET /relay$tail${upgrade}Sec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v1\r\n\r\n", "")?
+        assert old.starts_with("HTTP/1.1 426 ") && old.contains("sec-websocket-protocol: iroh-relay-v3")
+        assert ask(mut relay, "GET /relay$tail${upgrade}Sec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v3\r\n\r\n", "")?.starts_with("HTTP/1.1 101 ")
+        assert ask(mut relay, "GET /relay${tail}Sec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n", "")?.starts_with("HTTP/1.1 400 ")
+        assert ask(mut relay, "\u{16}\u{3}\u{1} what is this\r\n\r\n", "")?.starts_with("HTTP/1.1 400 ")
+        assert ask(mut relay, "GET /${"a".repeat(20_000)}", "")?.starts_with("HTTP/1.1 4")
+        let nobody: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move nobody)
+        assert until(mut relay, mut nobody) { relay, _ => relay.guests.is_empty_linear() }?
+    }
+}
+
+/// Everybody may stay until somebody posts "out". Every answer is large.
+priv layer Moody: Admission {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer unwarp(move state)
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {}
+    fn stays(id: iroh.EndpointId) -> bool { std.sync.Shared.with_mutex(state) { mut posted => posted == 0 } }
+    fn answer(ask: Ask) -> Option<Reply> {
+        if ask.path() != "/v1/x" { return .None }
+        if ask.body() == std.bytes.of_str("out") { std.sync.Shared.with_mutex(state) { mut posted => posted += 1 } }
+        .Some(Reply { status: "201 Created", json: "${ask.is_post()} ${ask.query("a") ?? "-"} ${ask.query("b") ?? "-"} ${ask.header("X-Y")} ${"z".repeat(300_000)}" })
+    }
+}
+
+test "requests for other pages are answered by who admits, and who may not stay is let go at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Moody } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [1], .None)?
+        defer raw_close_all(move all)
+        assert ask(mut relay, "GET /v2 HTTP/1.1\r\nHost: x\r\n\r\n", "")?.starts_with("HTTP/1.1 404 ")
+        assert ask(mut relay, "POST /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n", "")?.starts_with("HTTP/1.1 413 ")
+        assert ask(mut relay, "POST /v1/x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", "")?.starts_with("HTTP/1.1 413 ")
+        // Not all of it is there at first.
+        assert ask(mut relay, "POST /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nout", "x")?.contains("\r\n\r\ntrue - - ")
+        let page = ask(mut relay, "GET /v1/x?b=2&a=1 HTTP/1.1\r\nHost: x\r\nx-y: hi\r\n\r\n", "")?
+        assert page.starts_with("HTTP/1.1 201 Created\r\n") && page.contains("\r\n\r\nfalse 1 2 hi zzz")
+        run(mut relay, mut all)?
+        assert !all[0].over
+        assert ask(mut relay, "POST /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nout", "")?.contains("\r\n\r\ntrue - - ")
+        run(mut relay, mut all)?
+        assert all[0].over
+    }
+}
+
+test "only a relay with a certificate serves other machines" {
+    provide { std.sys.Host, quic.Native } {
+        let open = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.unspecified(0) })
+        match move open {
+            .Ok(relay) => {
+                relay.close()
+                assert false
+            },
+            .Err(e) => { assert e == iroh.Error.Invalid { why: "a relay without a certificate serves this machine only" } },
+        }
+    }
+}
+
+/// Where a relay in a task of its own listens, and its reflector.
+priv struct Up { relay: std.sys.SocketAddr, reflector: Option<std.sys.SocketAddr> }
+
+/// Serves until `stop`. Closes `up` when it cannot.
+priv fn serve(tls: bool, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Admission }
+{
+    defer std.sync.Channel.close(up)
+    let config = if tls { https() } else { plain() }
+    config.reflector = .Some(std.sys.SocketAddr.localhost(0))
+    let bound = try RelayServer.bind(config)
+    let .Ok(relay) = move bound else { return }
+    defer relay.close()
+    let _ = up.try_send(Up { relay: relay.addr, reflector: relay.reflector() })
+    while !stop.load(.Acquire) { if (try relay.step(20)) is .Err(_) { return } }
+}
+
+priv fn https() -> RelayServerConfig needs { std.sys.Fs } {
+    let config = plain()
+    let chain = "${std.sys.Fs.read_text("$TESTDATA/cert.pem") ?? ""}\n${std.sys.Fs.read_text("$TESTDATA/ca.pem") ?? ""}"
+    config.cert = .Some(RelayCert { chain: std.bytes.Bytes.from_vec(std.bytes.of_str(chain)), key: std.bytes.Bytes.from_vec(std.sys.Fs.read("$TESTDATA/key.pem") ?? []) })
+    config
+}
+
+/// Our endpoint and iroh's talk through the relay at `url`, whose CA is in the file `ca`.
+priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+    let pin: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
+    let relay = iroh.Relay { url: url.clone(), ca_sha256: .Some(pin) }
+    let long = std.text.repeat("0123456789abcdef", 6_000)
+    provide { Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()) })?
+        let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()) })?
+        for at in [a, b] { let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })? }
+        // Ours to ours.
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url.clone()) }, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let ours = iroh.Endpoint.open(conn)?
+        say(ours, long)?
+        let .Some(.Opened { stream }) = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })? else { fail std.NotFound {} }
+        assert hear(a, b, stream, long.len(), 10_000)? == long
+        iroh.Endpoint.close(b)?
+
+        let .Some(path) = peer_path() else { return true }
+        let there = spawn(path, ["serve", "--at", url.clone(), "--ca", ca.clone()])?
+        defer there.abort()
+        let seen = std.bytes.Bytes.new()
+        let id = said(mut there, mut seen, "id")?
+        // iroh to iroh.
+        let caller = spawn(path, ["connect", id.clone(), "--relay", url.clone(), "--ca", ca.clone()])?
+        defer caller.abort()
+        let heard = std.bytes.Bytes.new()
+        assert said(mut caller, mut heard, "echo")? == "hello from rust"
+        // Ours to iroh.
+        let to = iroh.EndpointAddr { id: iroh.EndpointId.parse(id) catch { _ => fail std.NotFound {} }, relay: .Some(url.clone()) }
+        let dialled = iroh.Endpoint.connect(a, to, NET)?
+        assert wait_for(a, { e => e.is_of(dialled) })? is .Connected { incoming: false, .. }
+        assert echo(a, dialled, long)? == long
+        iroh.Endpoint.close_conn(dialled, 0, "")?
+        // iroh to ours.
+        assert take_call(a, path, ["--relay", url.clone(), "--ca", ca.clone()])?
+        iroh.Endpoint.close(a)?
+    }
+    true
+}
+
+test "our endpoints and iroh's talk through our https relay, in every combination" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
+        let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(true, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            assert every_pair("https://${up.recv()?.relay.text()}", ca)?
+        }
+    }
+}
+
+/// A name with several addresses.
+priv layer Homes(all: Vec<str>): std.sys.Dns {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { all.clone() }
+}
+
+/// Serves on `port` of this machine as `http://localhost` until `stop`.
+priv fn serve_named(port: u16, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>)
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission }
+{
+    defer std.sync.Channel.close(up)
+    let bound = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(port), urls: ["http://localhost:$port"] })
+    let .Ok(relay) = move bound else { return }
+    defer relay.close()
+    let _ = up.try_send(Up { relay: relay.addr, reflector: .None })
+    while !stop.load(.Acquire) { if (try relay.step(20)) is .Err(_) { return } }
+}
+
+/// How long it takes to get in at a relay on 127.0.0.1 whose name has these addresses.
+priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, quic.Native, std.tasks.Tasks, Admission } fails { iroh.Error, std.NotFound, std.sync.ChannelClosed } {
+    let probe = RelayServer.bind(plain())?
+    let port = probe.addr.port()
+    probe.close()
+    let up = std.sync.Channel.new<Up>(1)
+    defer std.sync.Channel.release(move up)
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork { serve_named(port, up, stop) }
+        defer serving.cancel()
+        defer stop.store(true, .Release)
+        let _ = up.recv()?
+        let start = std.sys.Clock.now()
+        provide { Homes(all) } {
+            provide { Live } {
+                let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://localhost:$port" }) })?
+                defer iroh.Endpoint.close(at) ?? ()
+                let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+            }
+        }
+        std.sys.Clock.now() - start
+    }
+}
+
+test "a relay whose name has several addresses is found at the one that answers" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+        // Nobody listens at ::1, which refuses at once.
+        for names in ["127.0.0.1", "::1 127.0.0.1", "::1 ::1 127.0.0.1", "127.0.0.1 ::1"] { assert time_to_get_in(names.split(" "))? < SECOND }
+        // On a Mac nothing at all comes back from 127.0.0.2.
+        assert time_to_get_in(["127.0.0.2", "127.0.0.1"])? < 3 * SECOND
+    }
+}
+
+test "an id that logs in many times at once still has four places" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for _ in 0..40 { all.push_linear(raw_open(relay, .None)?) }
+        run(mut relay, mut all)?
+        // All answers are there before the relay looks.
+        for i in 0..40 { all[i].log_in(0x19, "http://${relay.addr.text()}")? }
+        for i in 0..40 { all[i].turn(false) }
+        run(mut relay, mut all)?
+        let places = inside(relay, 0x19)
+        // Another member is told that the relay is full.
+        all.push_linear(raw_open(relay, .None)?)
+        run(mut relay, mut all)?
+        all[40].log_in(0x20, url_of(relay))?
+        run(mut relay, mut all)?
+        let last = all[40].news()
+        assert places <= 4
+        assert last == [iroh.RelayFrame.Confirmed]
+    }
+}
+
+test "waves of logins of one id leave the others where they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20), id_of(0x21)], .None) } {
+        let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 6 })?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for _ in 0..2 { all.push_linear(raw_open(relay, .None)?) }
+        run(mut relay, mut all)?
+        all[0].log_in(0x20, "http://${relay.addr.text()}")?
+        all[1].log_in(0x21, url_of(relay))?
+        run(mut relay, mut all)?
+        for _ in 0..4 {
+            let from = all.len_linear()
+            for _ in 0..30 { all.push_linear(raw_open(relay, .None)?) }
+            run(mut relay, mut all)?
+            for i in from..from + 30 { all[i].log_in(0x19, "http://${relay.addr.text()}")? }
+            for i in from..from + 30 { all[i].turn(false) }
+            run(mut relay, mut all)?
+            assert inside(relay, 0x19) == 4 && inside(relay, 0x20) == 1 && inside(relay, 0x21) == 1
+        }
+    }
+}
+
+test "a connection is in one job at a time, and one that failed comes back whole for the relay to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for _ in 0..2 { all.push_linear(raw_open(relay, .None)?) }
+        while relay.guests.len_linear() < 2 { relay.step(1)? }
+        let (bad, good) = (relay.guests[0].n, relay.guests[1].n)
+        // Not TLS. The other one says nothing.
+        std.sys.Net.send(all[0].fd, b"GET / HTTP/1.1\r\n\r\n")?
+        while (std.sys.Net.readable(relay.guests[0].fd) ?? 1) == 0 {}
+        for writing in [false, true] {
+            if writing {
+                relay.guests[0].sealed.push_str("last words")
+                std.sys.Net.shutdown_write(relay.guests[0].fd)?
+            }
+            let works = relay.lend([bad, good, bad], writing)
+            assert works.len_linear() == 2
+            // Neither for the same nor for the other direction.
+            for other in [false, true] {
+                let more = relay.lend([good, bad], other)
+                assert more.is_empty_linear()
+                std.Vec.drain_with(move more) { move m => let _ = relay.take_back(move m) }
+            }
+            each(works.view_linear(), relay.guests.view_linear(), 2)
+            let outcome: Vec<(u64, bool)> = []
+            std.Vec.drain_with(move works) { move m =>
+                let (n, _, _, over) = relay.take_back(move m)
+                outcome.push((n, over))
+            }
+            assert outcome == [(bad, true), (good, false)]
+            // Nobody left meanwhile, and nothing is missing.
+            assert relay.guests.len_linear() == 2
+            for i in 0..2 { assert relay.guests[i].tls.len_linear() == 1 && !relay.guests[i].lent }
+        }
+        assert relay.guests[0].sealed.view_of() == b"last words" && relay.guests[0].sealed_at == 0
+        relay.flush([good, bad])
+        assert relay.guests.len_linear() == 1 && relay.guests[0].n == good
+        // The other way, by what comes in.
+        std.sys.Net.send(all[1].fd, b"GET / HTTP/1.1\r\n\r\n")?
+        while relay.guests.len_linear() > 0 { relay.step(1)? }
+    }
+}
+
+test "with TLS packets arrive whole and in order, whichever threads carry them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        let all = guests(mut relay, [1, 2, 3, 4, 5, 6], .Some("t"))?
+        defer raw_close_all(move all)
+        for i in 0..6 { let _ = all[i].news() }
+        let most: u64 = 0
+        // Less than a guest's queue holds, so nothing may be dropped.
+        for round in 0..40 {
+            for k in 0..12 { for i in 0..6 { all[i].put(packet_to((i + 1).to_u8() % 6 + 1, "$round.$k ${"${i + 1}".repeat(15_000)}"))? } }
+            let done = until(mut relay, mut all) { relay, all =>
+                most = std.num.max(most, relay.hands(relay.came, 6))
+                let whole = true
+                for r in all.view_linear() { if r.heard.len() < 12 { whole = false } }
+                whole
+            }?
+            assert done
+            for i in 0..6 {
+                let from = (i + 5) % 6 + 1
+                for k in 0..12 { assert all[i].packets[k] == "$round.$k ${"$from".repeat(15_000)}" }
+                let news = all[i].news()
+                assert news.len() == 12
+                for f in news { assert is_packet_from(f, from.to_u8()) }
+            }
+        }
+        // Several did.
+        assert most > 1
+    }
+}
+
+test "who asks for new keys again and again has to go, logged in or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        for member in [false, true] {
+            let all = if member { guests(mut relay, [1], .Some("t"))? } else { Vec.new_linear<Raw>() }
+            defer raw_close_all(move all)
+            if !member { all.push_linear(raw_open(relay, .Some("t"))?) }
+            run(mut relay, mut all)?
+            // As often as anybody may, it is still served.
+            for _ in 0..4 { all[0].wire.tls[0].rekey()? }
+            run(mut relay, mut all)?
+            assert !all[0].over && inside(relay, 1) == (if member { 1 } else { 0 })
+            // A word in between, which each `run` is, doesn't make it better.
+            all[0].wire.tls[0].rekey()?
+            all[0].turn(false)
+            assert until(mut relay, mut all) { relay, all => all[0].over && relay.guests.is_empty_linear() }?
+        }
+    }
+}
+
+/// Has the relay and these endpoints work, a second of the test's clock each time, and counts how often each
+/// heard that another has its key.
+priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) -> Vec<u64>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint } fails { iroh.Error }
+{
+    let times: Vec<u64> = []
+    for _ in ends { times.push(0) }
+    for _ in 0..seconds {
+        Warp.skip(1)
+        for _ in 0..4 {
+            relay.step(0)?
+            for i in 0..ends.len() { if iroh.Endpoint.next(ends[i], 1)? is .Some(.RelayFailed { why, .. }) && why == iroh.OUSTED { times[i] += 1 } }
+        }
+    }
+    times
+}
+
+test "two endpoints with one key take turns at the relay ever more slowly, and one that comes back is not taken for two" {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
+        provide { WarpClock } {
+            provide { Live } {
+                let relay = RelayServer.bind(plain())?
+                defer relay.close()
+                // What is left of an earlier run, and still open.
+                let old = guests(mut relay, [0x33], .None)?
+                defer raw_close_all(move old)
+                let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }), listen: [std.sys.SocketAddr.localhost(0)] }
+                let a = bind_as(0x33, config)?
+                defer iroh.Endpoint.close(a) ?? ()
+                assert ousted(mut relay, [a], 3)? == [0]
+                old[0].turn(true)
+                assert old[0].news().contains(iroh.RelayFrame.Replaced) && inside(relay, 0x33) == 2
+                // The relay lets go of both. Ours is back a second later.
+                relay.disconnect(id_of(0x33))
+                assert ousted(mut relay, [a], 5)? == [0] && inside(relay, 0x33) == 1
+                let b = bind_as(0x33, config)?
+                defer iroh.Endpoint.close(b) ?? ()
+                // Waits of 1, 2, 4, 8, 16 and 32 seconds for each.
+                let times = ousted(mut relay, [a, b], 150)?
+                assert times[0] + times[1] >= 6 && times[0] + times[1] <= 13
+            }
+        }
+    }
+}

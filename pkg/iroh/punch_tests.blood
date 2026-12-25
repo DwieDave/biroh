@@ -1,0 +1,60 @@
+namespace iroh
+
+priv fn addr(text: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(text)? }
+
+test "an offer survives the trip, and nothing cut or padded passes" {
+    let offer = Offer { key: ProbeKey { tag: 77, secret: [9u8; 32] }, addrs: [addr("192.168.1.7:4040")?, addr("[2001:db8::5]:65535")?] }
+    let bytes = offer.encode()
+    assert Offer.decode(bytes.view_of())? == offer
+    for n in 0..bytes.len() { assert (try Offer.decode(bytes.view_of()[0..n])).is_err() }
+    bytes.push_byte(0)
+    assert (try Offer.decode(bytes.view_of())).is_err()
+}
+
+test "an offer holds eight addresses" {
+    let many = Offer { key: ProbeKey { tag: 1, secret: [0u8; 32] }, addrs: [] }
+    for i in 0..20u16 { many.addrs.push(std.sys.SocketAddr.localhost(i)) }
+    assert Offer.decode(many.encode().view_of())?.addrs.len() == OFFER_MAX
+}
+
+test "only the right secret makes a probe" {
+    let key = ProbeKey { tag: 5, secret: [7u8; 32] }
+    let probe = Probe { answer: true, number: 300 }
+    let packet = probe.encode(key)
+    assert Probe.tag(packet.view_of()) == .Some(5)
+    assert Probe.decode(packet.view_of(), key)? == probe
+    assert (try Probe.decode(packet.view_of(), ProbeKey { tag: 5, secret: [8u8; 32] })).is_err()
+    for i in 0..packet.len() {
+        let bent = std.bytes.Bytes.new()
+        bent.push_bytes(packet.view_of()[0..i])
+        bent.push_byte(packet.view_of()[i] ^ 1)
+        bent.push_bytes(packet.view_of()[i + 1..packet.len()])
+        assert (try Probe.decode(bent.view_of(), key)).is_err()
+    }
+    assert Probe.tag(b"ff-probe") == .None
+}
+
+/// Answers as another server could write them, with attributes around the address that ours leaves out.
+test "reads the address out of a STUN answer with more in it" {
+    let txid: [u8; 12] = [0u8; 12]
+    for i in 0..12u8 { txid[i.to_u64()] = 0xa0 + i }
+    let v4 = std.enc.hex_decode_vec("010100202112a442a0a1a2a3a4a5a6a7a8a9aaab802200056f74686572000000002000080001f523ea12d54b8028000401020304")?
+    assert read_address_answer(v4, txid) == .Some(addr("203.0.113.9:54321")?)
+    let v6 = std.enc.hex_decode_vec("0101002c2112a442a0a1a2a3a4a5a6a7a8a9aaab802200056f7468657200000000200014000220a90113a9faa0a1a2a3a4a5a6a7a8a8aaa98028000401020304")?
+    assert read_address_answer(v6, txid) == .Some(addr("[2001:db8::1:2]:443")?)
+    txid[0] = 0
+    assert read_address_answer(v4, txid) == .None
+}
+
+test "a reflector answers a request and nothing else" {
+    let id: [u8; 12] = [3u8; 12]
+    let ask = std.bytes.Bytes.new()
+    push_address_request(mut ask, id)
+    for from in [addr("203.0.113.9:54321")?, addr("[2001:db8::1]:443")?] {
+        let answer = answer_address_request(ask.view_of(), from) ?? std.bytes.Bytes.new()
+        assert read_address_answer(answer.view_of(), id) == .Some(from)
+        assert answer_address_request(answer.view_of(), from) is .None
+    }
+    ask.push_byte(0)
+    assert answer_address_request(ask.view_of(), addr("203.0.113.9:54321")?) is .None
+}

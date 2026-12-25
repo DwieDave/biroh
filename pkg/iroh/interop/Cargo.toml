@@ -1,0 +1,24 @@
+# Test tooling, not part of the packages: a peer built on iroh itself.
+[package]
+name = "iroh-interop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+data-encoding = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+sha2 = "=0.11.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time"] }
+
+# As iroh-relay is built for the comparison.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
