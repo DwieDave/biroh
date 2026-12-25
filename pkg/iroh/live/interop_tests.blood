@@ -27,8 +27,12 @@ priv fn spawn(path: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Proc
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
+/// What a test waited for in vain, and what there was instead.
+@derive(Show)
+priv struct Missing { what: str, instead: str }
+
 /// Reads what the peer prints until a line starts with `word`; the rest of that line.
-priv fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str fails { std.sys.IoError, std.Malformed, std.NotFound } {
+priv fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -> str fails { std.sys.IoError, std.Malformed, Missing } {
     for _ in 0..50 {
         let text = seen.to_str()?
         for line in text.lines() {
@@ -36,7 +40,7 @@ priv fn said(mut child: std.sys.IoChild, mut seen: std.bytes.Bytes, word: str) -
         }
         let _ = child.read_stdout_within(mut seen, 200_000_000) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, e => fail e }
     }
-    fail std.NotFound {}
+    fail Missing { what: "the peer's '$word'", instead: seen.to_str()? }
 }
 
 priv fn id_of(seed: u8) -> iroh.EndpointId {
@@ -53,19 +57,23 @@ priv fn bind_as(seed: u8, config: iroh.Config) -> iroh.Binding needs { iroh.Endp
 }
 
 /// Waits for an event `want` takes, for at most ten seconds.
-priv fn wait_for(at: iroh.Binding, want: |iroh.Event| -> bool) -> iroh.Event needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+priv fn wait_for(at: iroh.Binding, want: |iroh.Event| -> bool) -> iroh.Event needs { iroh.Endpoint } fails { iroh.Error, Missing } {
+    let instead = ""
     for _ in 0..100 {
-        if iroh.Endpoint.next(at, 100)? is .Some(event) && want(event) { return event }
+        if iroh.Endpoint.next(at, 100)? is .Some(event) {
+            if want(event) { return event }
+            instead = "$instead $event"
+        }
     }
-    fail std.NotFound {}
+    fail Missing { what: "an event", instead }
 }
 
 /// Opens a stream, says `text`, and returns what comes back.
-priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.Endpoint } fails { iroh.Error, std.NotFound, std.Malformed } {
+priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.Endpoint } fails { iroh.Error, Missing, std.Malformed } {
     let stream = iroh.Endpoint.open(conn)?
     let bytes = std.bytes.of_str(text)
     let sent = iroh.Endpoint.write(stream, bytes)?
-    if sent != bytes.len() { fail std.NotFound {} }
+    if sent != bytes.len() { fail Missing { what: "room for ${bytes.len()} bytes", instead: "$sent" } }
     iroh.Endpoint.finish(stream)?
     let got = std.bytes.Bytes.new()
     for _ in 0..100 {
@@ -73,7 +81,7 @@ priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.E
         if r.fin { return got.to_str()? }
         if r.len == 0 { let _ = iroh.Endpoint.next(at, 100)? }
     }
-    fail std.NotFound {}
+    fail Missing { what: "the end of an echo of ${bytes.len()} bytes", instead: "${got.len()} bytes" }
 }
 
 /// How to reach the Rust peer.
@@ -81,7 +89,7 @@ priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.E
 priv enum By { Udp, Relay, TlsRelay }
 
 /// Why the relay at `url` does not get us as a client.
-priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpoint } fails { iroh.Error, Missing } {
     let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone(), ca_sha256 }) })?
     let said = wait_for(at, { e => e is .RelayFailed { .. } || e is .Address(_) })?
     iroh.Endpoint.close(at)?
@@ -89,7 +97,7 @@ priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpo
 }
 
 /// Dials the Rust peer and talks to it. True when it went through, or when there is no peer to try it with.
-priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let .Some(path) = peer_path() else { return true }
     let relayed = by != .Udp
     let args: Vec<str> = ["serve"]
@@ -98,7 +106,7 @@ priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts
     let child = spawn(path, args)?
     defer child.abort()
     let seen = std.bytes.Bytes.new()
-    let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?) catch { _ => fail std.NotFound {} }
+    let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?) catch { _ => fail Missing { what: "an id", instead: seen.to_str()? } }
     let to = iroh.EndpointAddr { id }
     let config = iroh.Config { alpns: [NET.clone()] }
     if relayed {
@@ -145,7 +153,7 @@ priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts
 }
 
 /// Has the Rust peer dial `at` the way `how` says, and echoes what it says.
-priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { iroh.Endpoint, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { iroh.Endpoint, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let here = iroh.Endpoint.address(at)?
     let args: Vec<str> = ["connect", std.text.show(here.id)]
     for word in how { args.push(word.clone()) }
@@ -174,7 +182,7 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
 }
 
 /// Lets the Rust peer dial us, and echoes what it says. True as for `dial`.
-priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let .Some(path) = peer_path() else { return true }
     // The relay runs inside a serving peer.
     let host = spawn(path, ["serve", "--relay"])?

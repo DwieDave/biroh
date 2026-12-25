@@ -52,7 +52,7 @@ priv fn hear(a: iroh.Binding, b: iroh.Binding, stream: iroh.Stream, len: u64, ms
 @derive(Copy)
 priv struct Pair { a: iroh.Binding, b: iroh.Binding, ours: iroh.Stream, theirs: iroh.Stream }
 
-priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { Missing, iroh.Error, std.NotFound, std.Malformed } {
     let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone(), reflectors: if reflector is .Some(r) { [r] } else { [] } }), listen: [std.sys.SocketAddr.localhost(0)] }
     let a = bind_as(0x33, config)?
     let b = bind_as(0x77, config)?
@@ -79,7 +79,7 @@ priv fn both_move(p: Pair, ms: u64) -> (Option<std.sys.SocketAddr>, Option<std.s
     if conn == p.ours.conn { (x, y) } else { (y, x) }
 }
 
-priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.Malformed, std.NotFound, iroh.Error } {
+priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Plug } { provide { CutNet } { provide { Live } {
         let p = on_relay(url, reflector)?
         // b's app has answered but does not trust a, so b has told it nothing and both stay on the relay.
