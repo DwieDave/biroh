@@ -15,13 +15,17 @@ This is Blood's `pkg/quic` from v0.0.23, unchanged there since v0.0.22 (MIT, see
 
 ## The C libraries
 
-`native/macos` holds OpenSSL 3.5.10 and ngtcp2 1.27.0 with [`ngtcp2.patch`](ngtcp2.patch) as static libraries, with their headers, for macOS 15 and later on Apple silicon. `native.sh` built them on macOS 26.7.3 with the Command Line Tools 27.0, which is Apple clang 21.0.0 (clang-2100.3.34.2) and the macOS SDK 27.0: it downloads both at the versions and SHA-256 hashes written in it, applies the patch, which has to fit exactly, and its flags are in it too. It writes no date and no path into them, and with those tools it gives the bytes below again. **With any other compiler or SDK it gives others:** the SDK's version alone is in every object, and Xcode 26.6 has a clang that calls itself 21.0.0 as well but is another build. CI has that one, so it can only build twice and compare the two with each other; a run on `main` keeps them as an artifact, as it does for Linux x86-64. [`tools/check-macos.sh`](../../tools/check-macos.sh) builds them anew and compares them with those here, for whoever has these tools. Nobody but the author has done that so far. When the folder is already what the script describes it does nothing; remove `native/macos/built` to build again. It needs a C compiler, make, patch, perl and curl, takes about a minute, and installs nothing. A program that links the libraries needs only system libraries.
+**macOS:** `native/macos` holds OpenSSL 3.5.10 and ngtcp2 1.27.0 with [`ngtcp2.patch`](ngtcp2.patch) as static libraries, with their headers, for macOS 15 and later on Apple silicon. `native.sh` built them on macOS 26.7.3 with the Command Line Tools 27.0, which is Apple clang 21.0.0 (clang-2100.3.34.2) and the macOS SDK 27.0: it downloads both at the versions and SHA-256 hashes written in it, applies the patch, which has to fit exactly, and its flags are in it too. It writes no date and no path into them, and with those tools it gives the bytes below again. **With any other compiler or SDK it gives others:** the SDK's version alone is in every object, and Xcode 26.6 has a clang that calls itself 21.0.0 as well but is another build. CI has that one, so it can only build twice and compare the two with each other; a run on `main` keeps them as an artifact. [`tools/check-macos.sh`](../../tools/check-macos.sh) builds them anew and compares them with those here, for whoever has these tools. Nobody but the author has done that so far. When the folder is already what the script describes it does nothing; remove `native/macos/built` to build again. It needs a C compiler, make, patch, perl and curl, takes about a minute, and installs nothing. A program that links the libraries needs only system libraries.
 
 ```
-fa497bf763a7783721cf7eaa87af482eca1f4e0b514e833b94bccf231fbfdc4b  libcrypto.a
-537e88d83015304fb0c8bb38a7b67618432f067c52b935007fbe34b9dd05e83b  libngtcp2_crypto_ossl.a
-4ebfea670217b36e1b298241bb6363d3ed437c76d59b089c3c80fbe930b5f99e  libngtcp2.a
-082bc844a67f6f08694efa70a4705910aef5891e690d3e762581e377dabb7478  libssl.a
+fa497bf763a7783721cf7eaa87af482eca1f4e0b514e833b94bccf231fbfdc4b  native/macos/lib/libcrypto.a
+537e88d83015304fb0c8bb38a7b67618432f067c52b935007fbe34b9dd05e83b  native/macos/lib/libngtcp2_crypto_ossl.a
+4ebfea670217b36e1b298241bb6363d3ed437c76d59b089c3c80fbe930b5f99e  native/macos/lib/libngtcp2.a
+082bc844a67f6f08694efa70a4705910aef5891e690d3e762581e377dabb7478  native/macos/lib/libssl.a
+885f1bb997408bd5e549534e1de079f083289a34f41050b7fd055248225bce95  native/linux/lib/libcrypto.a
+9f8cc9e158569a9b001a96edefd0462afe97b051115956d7e2d170cda265b55f  native/linux/lib/libngtcp2_crypto_ossl.a
+3319f07f1220eca0584525654bc0a79bcc882c0710e96203923e4dd63868bfc0  native/linux/lib/libngtcp2.a
+a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  native/linux/lib/libssl.a
 ```
 
 **`ngtcp2.patch`** changes ngtcp2 in two places. The numbers are from a line of 100 ms there and back on one Mac, two runs each or more, iroh 1.7.0 beside it:
@@ -31,7 +35,9 @@ fa497bf763a7783721cf7eaa87af482eca1f4e0b514e833b94bccf231fbfdc4b  libcrypto.a
 
 `window_tests.blood` of `iroh.live` fails without either.
 
-**Linux** needs `native/linux`, which is not here yet. The repository's [CI](../../.github/workflows/ci.yml) builds it on Ubuntu 22.04, twice, and compares the two, which shows no more than that one run agrees with itself. A run on `main`, and no other, keeps the x86-64 one as an artifact, with its hashes, its commit and the versions of the compiler and tools; those come from Ubuntu's archive and are not pinned here. CI cannot write here: whoever adds the folder takes it from such a run, looks whether `commit.txt` in it names a commit of `main`, compares it with a second run, and names the run and the commit in this place. Blood puts a fetched package back to what its tag holds, so building inside the fetched copy does not last. Fork this repository, run `vendor/quic/native.sh` on Linux, commit `native/linux`, and name your fork in `package.blood`; or keep a clone inside your own workspace. One folder serves one processor.
+**Linux:** `native/linux` holds the same for x86-64. This repository's [CI](../../.github/workflows/ci.yml) built it on GitHub's machines in a container of Ubuntu 22.04 (glibc 2.35), with gcc 11.4.0-1ubuntu1~22.04.5 and binutils 2.38-4ubuntu2.14. The files come from two runs on `main` that gave the same bytes: [51832719707](https://github.com/DwieDave/blood-iroh/actions/runs/51832719707) at commit `81f6816` and [51839080318](https://github.com/DwieDave/blood-iroh/actions/runs/51839080318) at commit `2ecaa17`. Only `built`, the note by which `native.sh` knows its own work, was written by hand, since it names the processor from now on. CI cannot write here. It builds the folder twice in every run and fails when one of the two is not the same as this one to the byte. The compiler comes from Ubuntu's archive and is not pinned, so that will happen when Ubuntu changes it, and then the libraries are committed anew. On a system with an older glibc nobody has tried them.
+
+**Linux arm64** has no libraries here: one folder serves one processor. CI builds them and passes all tests with them. Blood puts a fetched package back to what its tag holds, so building inside the fetched copy does not last. Fork this repository, run `vendor/quic/native.sh` there on Linux arm64, which puts them in the place of those for x86-64, commit `native/linux`, and name your fork in `package.blood`; or keep a clone inside your own workspace.
 
 A program that ships these contains OpenSSL (Apache-2.0), ngtcp2 (MIT) and what ngtcp2 took from nghttp2 and PCG (MIT), so it has to carry their notices: the `LICENSE.*` files here.
 

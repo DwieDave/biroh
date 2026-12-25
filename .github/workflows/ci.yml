@@ -79,12 +79,15 @@ jobs:
           build 2
           wait "$first"
           cd "$RUNNER_TEMP"
+          (cd "$GITHUB_WORKSPACE/vendor/quic" && grep -E '^[0-9a-f]{64}  native/' README.md | sha256sum -c)
           (cd 1/native/linux/lib && sha256sum *.a) | tee 1/SHA256SUMS
           (cd 2/native/linux/lib && sha256sum *.a) | tee 2/SHA256SUMS
           diff -r 1 2
           cat 1/built-with.txt
           echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee 1/commit.txt
-          cp -R 1/native/linux "$GITHUB_WORKSPACE/vendor/quic/native/linux"
+          # Those for x86-64 are in the repository and have to be these. For arm64 there are none: it uses the new ones.
+          there=$GITHUB_WORKSPACE/vendor/quic/native/linux
+          if [ "$(uname -m)" = x86_64 ]; then diff -r 1/native/linux "$there"; else rm -rf "$there"; cp -R 1/native/linux "$there"; fi
 
       - name: Build the C libraries twice and compare
         if: runner.os == 'macOS'
@@ -93,7 +96,7 @@ jobs:
           # libraries have to be built with a newer one and committed anew. See vendor/quic/README.md.
           DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
         run: |
-          grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c)
+          (cd vendor/quic && grep -E '^[0-9a-f]{64}  native/' README.md | shasum -a 256 -c)
           build() {
             mkdir "$RUNNER_TEMP/$1"
             cp vendor/quic/native.sh vendor/quic/ngtcp2.patch "$RUNNER_TEMP/$1"

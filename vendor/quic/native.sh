@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the C libraries `quic` links, static, from pinned sources into ./native/macos or ./native/linux.
-# Those for macOS on Apple silicon are in the repository. On Linux run it once after cloning. It does nothing when
-# the folder is already what this file describes.
+# Those for macOS on Apple silicon and for Linux on x86-64 are in the repository. On Linux arm64 run it once after cloning:
+# it takes the place of the other one. It does nothing when the folder is already what this file describes.
 # ngtcp2 is built with ngtcp2.patch, see README.md.
 # Needs a C compiler, make, patch, perl, curl and xz-capable tar: on macOS that is Xcode's command line tools.
 set -eu
@@ -16,7 +16,7 @@ NGTCP2=1.27.0
 NGTCP2_SHA256=47a45831928b84f6829834326820b25ecc5728a4971dd1b0cbd7dd4aed99c4d7
 
 case $(uname -s) in Darwin) os=macos ;; Linux) os=linux ;; *) echo "only for macOS and Linux" >&2; exit 1 ;; esac
-want=$(cat native.sh ngtcp2.patch | cksum)
+want="$(uname -m) $(cat native.sh ngtcp2.patch | cksum)"
 [ "$(cat "native/$os/built" 2>/dev/null)" = "$want" ] && exit 0
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/quic-native.XXXXXX")

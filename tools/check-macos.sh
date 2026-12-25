@@ -16,8 +16,7 @@ clang -v 2>&1 | head -1
 blood --version
 
 echo; echo "== the C libraries"
-hashes=$(grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md)
-(cd vendor/quic/native/macos/lib && echo "$hashes" | shasum -a 256 -c)
+(cd vendor/quic && grep -E '^[0-9a-f]{64}  native/' README.md | shasum -a 256 -c)
 cp vendor/quic/native.sh vendor/quic/ngtcp2.patch "$work"
 "$work/native.sh"
 diff -r "$work/native/macos" vendor/quic/native/macos

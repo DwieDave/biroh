@@ -10,7 +10,7 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 | the same, for `live/link.blood` and `live/server.blood`: iroh's relay has parts derived from Tailscale's | [Tailscale](https://github.com/tailscale/tailscale), Copyright (c) 2020 Tailscale Inc & AUTHORS | BSD-3-Clause | [`pkg/iroh/LICENSE.tailscale`](pkg/iroh/LICENSE.tailscale) |
 | `vendor/quic`: Blood's package `quic`, with changes of ours | [Blood](https://github.com/anomalyco/blood) 0.0.23, `pkg/quic`, Copyright (c) 2026 Anomaly | MIT | [`vendor/quic/LICENSE`](vendor/quic/LICENSE) |
 
-## In the built libraries, `vendor/quic/native/macos`
+## In the built libraries, `vendor/quic/native`
 
 Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's source is unchanged. ngtcp2's is changed in two places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch), which [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains.
 

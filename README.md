@@ -4,7 +4,7 @@
 
 **Pre-alpha and unaudited. Don't use it to protect anything.** Nobody has reviewed this code. The cryptography comes from OpenSSL and from Blood's `std.crypto` and `tls`, and Blood itself calls the last two unaudited.
 
-**macOS on Apple silicon only, so far.** The C libraries for Linux are not in the repository yet.
+**macOS on Apple silicon and Linux on x86-64.** For Linux on arm64 the C libraries have to be built first.
 
 This is not iroh and not from its authors: number zero (N0, INC.) has nothing to do with it. "iroh" names the protocol it speaks.
 
@@ -19,15 +19,15 @@ This is not iroh and not from its authors: number zero (N0, INC.) has nothing to
 
 ## Adding it
 
-Needs Blood 0.0.23. On a Mac with Apple silicon nothing has to be built first, the C libraries are in the repository. For Linux they are not: see [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries).
+Needs Blood 0.0.23. On a Mac with Apple silicon and on Linux x86-64 nothing has to be built first, the C libraries are in the repository. For Linux arm64 they are not: see [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries).
 
 In `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.0", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.0", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.0", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.1.1", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -106,7 +106,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **No default relay, no discovery.** There is no relay address built in and no address lookup. You name the relay, and you bring the other side's address.
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
-- **Linux** passes all tests in this repository's CI, on x86-64 and arm64, but its C libraries are not here yet: see [`vendor/quic`](vendor/quic/README.md). Windows is not supported.
+- **Linux** passes all tests in this repository's CI, on x86-64 and arm64, and has not been measured or used beyond that. For arm64 the C libraries are not here: see [`vendor/quic`](vendor/quic/README.md#the-c-libraries). Windows is not supported.
 - **The first key beside a new stream** waits on a long line. Over 100 ms there and back the slowest of 113 keys took 138 ms, with iroh 113, in every one of six rounds.
 - **Streams on a line** are 1 to 3 % slower than iroh's, over 100 ms as well as over 20 Mbit/s.
 - **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream, where the queue is short the slowest of them longer than iroh's.
@@ -271,7 +271,7 @@ The tests against iroh itself need a small Rust program on iroh 1.7.0 in `pkg/ir
 IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
-[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. On Linux it builds the C libraries first; on macOS it uses those in the repository. On all three it also builds them twice and compares the two. GitHub often has no Mac free and then gives that job up after 15 minutes, so a run may be red for that alone. What counts for a release on macOS is `tools/check-macos.sh`, which does the same steps on a Mac of your own and is stricter about the libraries.
+[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. It uses the C libraries in the repository, only on Linux arm64 those it has just built. On all three it also builds them twice and compares the two, and on Linux x86-64 they have to be those in the repository to the byte. GitHub often has no Mac free and then gives that job up after 15 minutes, so a run may be red for that alone. What counts for a release on macOS is `tools/check-macos.sh`, which does the same steps on a Mac of your own and is stricter about the libraries.
 
 `pkg/iroh/live/testdata/key.pem` and the private keys inside `vendor/quic/*_tests.blood` and `vendor/quic/fuzz/pipe_fuzz.c` are test keys: they are used on 127.0.0.1 only and protect nothing. Secret scanners report them.
 
