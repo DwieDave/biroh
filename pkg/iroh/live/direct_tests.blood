@@ -514,6 +514,32 @@ test "on another network every reflector is asked, not only the one that answere
     } }
 }
 
+/// Whether an answer to a question from before a change of network counts after it, and when the next question is due.
+priv fn answered_late(mut e: End) -> (bool, u64) needs { std.sys.Host, quic.Native } fails { std.Malformed } {
+    let (count, id): (u64, [u8; 12]) = (0, [7u8; 12])
+    e.socks[0].asked = .Some(id)
+    e.socks[0].open = 1
+    let ask = std.bytes.Bytes.new()
+    iroh.push_address_request(mut ask, id)
+    let answer = iroh.answer_address_request(ask.view_of(), std.sys.SocketAddr.parse("192.0.2.1:1001")?) ?? std.bytes.Bytes.new()
+    e.network_changed()
+    End.take_udp(mut e, 0, answer.view_of(), e.reflectors[0], mut count, 100 * SECOND)
+    (e.socks[0].seen is .Some(_), e.socks[0].ask_at)
+}
+
+test "an answer from the last network does not count on the next" {
+    provide { std.sys.Host, quic.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let at = std.sys.SocketAddr.parse("192.0.2.7:1")?
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        e.reflectors = [at]
+        let got: Option<(bool, u64)> = try answered_late(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert got == .Some((false, 0))
+    }
+}
+
 /// What `e` learns from `r`, which is where the relay's name leads. None before somebody looked the name up.
 priv fn seen_by_name(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }

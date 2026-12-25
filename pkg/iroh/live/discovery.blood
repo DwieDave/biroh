@@ -41,6 +41,8 @@ fn End.ask_anew(mut e: End) needs { quic.Native } {
         drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear()))
         e.socks[i].ask_at = 0
         e.socks[i].by = .None
+        // An answer still on its way is about the network before.
+        e.socks[i].asked = .None
         e.socks[i].scouted = 0
     }
 }
