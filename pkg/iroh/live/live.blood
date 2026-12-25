@@ -918,12 +918,13 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { q
     drop_unopened(move links)
 }
 
-priv fn end_close(move e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll } {
+priv fn end_close(move e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
     let End { key, tls, poller, waker, socks, links, gone, lines, owns, .. } = move e
     key.wipe()
     tls.close()
+    for i in 0..links.len_linear() { link_leave(mut links[i]) }
     std.sync.Shared.with_mutex(poller) { mut p =>
         hang_up_all(move gone, mut p)
         hang_up_all(move links, mut p)
@@ -1018,13 +1019,18 @@ priv fn State.found(mut s: State, at: iroh.Binding, host: str, addrs: Vec<str>) 
     s.ends[e].wake()
 }
 
-priv fn State.close(mut s: State, at: iroh.Binding) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+priv fn close_at(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+    // Outside the lock: it waits for the relay, and the other endpoints need not.
+    let e = std.sync.Shared.with_mutex(state) { mut s => s.take(at)? }
+    end_close(move e, std.sys.Clock.now())
+}
+
+priv fn State.take(mut s: State, at: iroh.Binding) -> End fails { iroh.Error } {
     let i = s.end(at.raw)?
     let last = s.ends.len_linear() - 1
     let popped = try s.ends.pop_linear()
-    let .Ok(tail) = move popped else { return }
-    let gone = if i == last { tail } else { std.mem.replace(mut s.ends[i], move tail) }
-    end_close(move gone, std.sys.Clock.now())
+    let .Ok(tail) = move popped else { fail .NotOpen }
+    if i == last { tail } else { std.mem.replace(mut s.ends[i], move tail) }
 }
 
 /// Closes every endpoint still open and lets go of the state.
@@ -1103,5 +1109,5 @@ pub layer Live: iroh.Endpoint needs { quic.Native, std.sys.Net, std.sys.Poll, st
     fn read(stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read(stream, mut into, max)? } }
     fn reset(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.reset(stream, code)? } }
     fn stop(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stop(stream, code)? } }
-    fn close(at: iroh.Binding) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.close(at)? } }
+    fn close(at: iroh.Binding) fails { iroh.Error } { close_at(state, at)? }
 }

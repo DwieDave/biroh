@@ -200,12 +200,19 @@ priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.tes
     true
 }
 
+/// "" when we got through to iroh, or it to us, or else what was waited for in vain. Of an error that ends a test only the
+/// name is printed.
+priv fn missed(by: By, dials_us: bool) -> str needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
+    let went = try { if dials_us { answer(by == .Relay)? } else { dial(by)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
+    if went { "" } else { "it ended otherwise" }
+}
+
 test "dials iroh through a relay" {
-    provide { std.sys.Host, quic.Native } { assert dial(.Relay)? }
+    provide { std.sys.Host, quic.Native } { assert missed(.Relay, false)? == "" }
 }
 
 test "dials iroh through an https relay with a pinned CA, and no other" {
-    provide { std.sys.Host, quic.Native } { assert dial(.TlsRelay)? }
+    provide { std.sys.Host, quic.Native } { assert missed(.TlsRelay, false)? == "" }
 }
 
 /// Whether a link takes this relay.
@@ -232,13 +239,13 @@ test "a token leaves this machine only over https, and only https has a CA to pi
 }
 
 test "dials iroh directly, and refuses another id" {
-    provide { std.sys.Host, quic.Native } { assert dial(.Udp)? }
+    provide { std.sys.Host, quic.Native } { assert missed(.Udp, false)? == "" }
 }
 
 test "iroh dials us through a relay" {
-    provide { std.sys.Host, quic.Native } { assert answer(true)? }
+    provide { std.sys.Host, quic.Native } { assert missed(.Relay, true)? == "" }
 }
 
 test "iroh dials us directly" {
-    provide { std.sys.Host, quic.Native } { assert answer(false)? }
+    provide { std.sys.Host, quic.Native } { assert missed(.Udp, true)? == "" }
 }

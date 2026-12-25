@@ -131,6 +131,41 @@ priv fn Link.end_wire(mut l: Link) needs { quic.Native } {
     l.sealed_at = 0
 }
 
+/// Ends our side and waits until the relay has hung up too, for a second at most. Hanging up at once would lose what it has
+/// not read yet: when packets for us are still unread, or come later, the system sends a reset, and the relay throws away
+/// what came before that, such as the goodbye of a connection.
+fn link_leave(mut l: Link) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if l.stage != .Ready { return }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { return } }
+    l.leave_by(mut poller) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn Link.leave_by(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken, std.sys.IoError } {
+    let end = std.sys.Clock.now() + 1_000_000_000
+    let more = link_push(mut l)?
+    let .Some(fd) = l.fd else { return }
+    let token = std.sys.Token { raw: 0 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token, if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
+    if !more { std.sys.Net.shutdown_write(fd)? }
+    let (waste, ready): (std.bytes.Bytes, Vec<std.sys.PollEvent>) = (std.bytes.Bytes.new(), [])
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(end - now))? == 0 && !poller.was_interrupted() { return }
+        if more {
+            more = link_push(mut l)?
+            if !more {
+                std.sys.Net.shutdown_write(fd)?
+                std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+            }
+        }
+        waste.clear()
+        let n = std.sys.Net.recv_upto(fd, mut waste, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => { continue }, _ => ? }
+        if n == 0 { return }
+    }
+}
+
 priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
     l.hang_up(mut poller)
     let Link { fd, wire, .. } = move l

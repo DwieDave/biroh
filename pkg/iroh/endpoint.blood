@@ -231,6 +231,7 @@ pub shareable service Endpoint {
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.
     fn stop(stream: Stream, code: u64) fails { Error };
-    /// Closes every connection and the binding. A `next` under way fails with `NotOpen`.
+    /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
+    /// read what was sent last, for a second at most.
     fn close(at: Binding) fails { Error };
 }
