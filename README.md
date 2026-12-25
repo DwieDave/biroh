@@ -107,8 +107,9 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** passes all tests in this repository's CI, on x86-64 and arm64, but its C libraries are not here yet: see [`vendor/quic`](vendor/quic/README.md). Windows is not supported.
-- **The first key beside a new stream** waits on a long line. Over 100 ms there and back the slowest of about 113 keys took 138 ms, with iroh 113 to 129: the window is still small then, and the stream has it full. After the first quarter second they are as quick as iroh's.
-- **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream.
+- **The first key beside a new stream** waits on a long line. Over 100 ms there and back the slowest of 113 keys took 138 ms, with iroh 113, in every one of six rounds.
+- **Streams on a line** are 1 to 3 % slower than iroh's, over 100 ms as well as over 20 Mbit/s.
+- **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream, where the queue is short the slowest of them longer than iroh's.
 
 ### Proxies
 
@@ -132,28 +133,78 @@ iroh.Relay {
 
 ## Benchmarks
 
-Everything here is one Mac talking to itself on 127.0.0.1: no delay, no loss, no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `3432f8e`, with other work on the machine stopped.
+Everything here is one Mac talking to itself on 127.0.0.1, and where a table says "line", through a small program that holds the packets back: no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `2ecaa17`, with ngtcp2 1.27.0 and [`ngtcp2.patch`](vendor/quic/ngtcp2.patch), with other work on the machine stopped. The commits since then change nothing on a packet's way.
 
 A cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as level. iroh runs with its defaults: `pkg/iroh/interop` for the endpoints and `iroh-relay` 1.7.0, without its metrics, for the relay, both built with fat LTO and one codegen unit. Every single value is in [`measured.json`](pkg/iroh/speed/measured.json).
 
-Over a relay it hardly matters which of the two relays it is: four of the five rows are level, and in the fifth, the p99 of a key beside a stream, the ranges overlap.
+- **iroh is ahead** on the 100 ms line in the slowest key beside a stream, 113 ms against our 138, in every one of the six rounds. A larger window does not change that. The median is 100 ms for both.
+- **Streams on the three lines** read as level, with ours 1 to 3 % behind in the median: 11.18 against 11.27 MB/s, 2.40 against 2.44 and 2.38 against 2.44.
+- **Where the lead comes from:** on loopback not from BBR, since ours is as quick with CUBIC. On the narrow line from BBR and nothing else: with CUBIC a key waits 459 ms in ours and 470 in iroh, with BBR 44.
+- **Whoever sets CUBIC** should know that with the short queue the slowest key then takes longer than iroh's, 163 ms (156 to 222) against 141.
+- **A window of 10 MB** makes the stream on the 100 ms line eight times as fast, 88 MB/s instead of 11. The sender then needs 21 MB instead of 8, and a reader that stops 17 instead of 7.5.
+- **Over a relay** it hardly matters which of the two relays it is: four of the five rows are level, and in the fifth, the p99 of a key beside a stream, the ranges overlap.
 
 **A key press and its echo, direct** (6 rounds)
 
-On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours are held to that in the rows beside iroh's. Those marked "loopback only, larger packets" are ours without the limit and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each.
+On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours are held to that in the rows beside iroh's. Those marked "loopback only, larger packets" are ours without the limit and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each. The column with CUBIC shows what of the difference is that.
 
-| | better | ours | iroh 1.7.0 | ours ÷ iroh's |
-|---|---|--:|--:|--:|
-| a key alone, p50, us | lower | 87 (76 to 89) | 148 (144 to 153) | 0.59 |
-| a key alone, p99, us | lower | 146 (131 to 154) | 271 (265 to 298) | 0.54 |
-| a key beside a stream, p50, us | lower | 365 (357 to 384) | 3,418 (3,202 to 3,661) | 0.11 |
-| a key beside a stream, p99, us | lower | 545 (503 to 571) | 12,630 (11,746 to 14,425) | 0.04 |
-| the stream beside it, MB/s | higher | 1,088 (1,083 to 1,095) | 322 (319 to 323) | 3.38 |
-| a key alone, p50, us, loopback only, larger packets | lower | 86 (78 to 88) | – | – |
-| a key alone, p99, us, loopback only, larger packets | lower | 144 (138 to 159) | – | – |
-| a key beside a stream, p50, us, loopback only, larger packets | lower | 372 (370 to 377) | – | – |
-| a key beside a stream, p99, us, loopback only, larger packets | lower | 426 (417 to 473) | – | – |
-| the stream beside it, MB/s, loopback only, larger packets | higher | 2,933 (2,906 to 2,945) | – | – |
+| | better | ours | ours with CUBIC | iroh 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|--:|
+| a key alone, p50, us | lower | 88 (72 to 90) | 86 (84 to 89) | 148 (143 to 165) | 0.59 |
+| a key alone, p99, us | lower | 144 (118 to 234) | 146 (134 to 153) | 290 (253 to 344) | 0.50 |
+| a key beside a stream, p50, us | lower | 362 (356 to 379) | 382 (361 to 388) | 3,446 (3,045 to 3,766) | 0.11 |
+| a key beside a stream, p99, us | lower | 576 (530 to 626) | 626 (528 to 795) | 13,184 (11,973 to 14,479) | 0.04 |
+| the stream beside it, MB/s | higher | 1,084 (1,078 to 1,090) | 1,086 (1,082 to 1,092) | 320 (320 to 323) | 3.38 |
+| a key alone, p50, us, loopback only, larger packets | lower | 86 (64 to 109) | – | – | – |
+| a key alone, p99, us, loopback only, larger packets | lower | 140 (108 to 211) | – | – | – |
+| a key beside a stream, p50, us, loopback only, larger packets | lower | 374 (373 to 377) | – | – | – |
+| a key beside a stream, p99, us, loopback only, larger packets | lower | 444 (434 to 501) | – | – | – |
+| the stream beside it, MB/s, loopback only, larger packets | higher | 2,918 (2,913 to 2,929) | – | – | – |
+
+**A line of 100 ms there and back** (6 rounds)
+
+Through [`line.c`](pkg/iroh/speed/line.c), which holds every packet for 50 ms each way and loses none. Nor did macOS: a run in which it dropped a packet was done again. A stream carries at most its window per round trip: 12.5 MB/s with the 1.25 MB that ours and iroh start with, 100 MB/s with 10 MB, which is a setting.
+
+| | better | ours | ours, window up to 10 MB | iroh 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|--:|
+| a key alone, p50, ms | lower | 100 (100 to 100) | 100 (100 to 100) | 100 (100 to 100) | level |
+| a key beside a stream, p50, ms | lower | 100 (100 to 100) | 100 (100 to 100) | 100 (100 to 100) | level |
+| a key beside a stream, the slowest, ms | lower | 138 (138 to 139) | 138 (137 to 138) | 113 (111 to 117) | 1.22 |
+| how many keys that were |  | 113 (113 to 113) | 113 (113 to 113) | 112 (112 to 112) | – |
+| the stream beside it after its first 2 s, MB/s | higher | 11.18 (11.17 to 11.19) | 88 (88 to 88) | 11.27 (11.21 to 11.28) | level |
+| memory of the reader before anybody calls, MB | lower | 4.71 (4.69 to 4.75) | 4.72 (4.69 to 4.73) | 10.01 (9.97 to 10.06) | 0.47 |
+| memory of the reader, most, MB | lower | 6.16 (6.08 to 6.67) | 6.55 (6.44 to 6.95) | 12.99 (12.91 to 13.14) | 0.47 |
+| memory of the sender, most, MB | lower | 7.93 (7.89 to 8.02) | 21 (21 to 21) | 15.13 (14.94 to 15.42) | 0.52 |
+| memory of the reader when it stops for 3 s, most, MB | lower | 7.52 (7.45 to 7.84) | 17.02 (16.92 to 17.05) | 14.13 (14.05 to 14.17) | 0.53 |
+| memory of its sender, most, MB | lower | 7.96 (7.92 to 8.00) | 21 (21 to 21) | 15.12 (14.86 to 15.30) | 0.53 |
+
+**A line of 20 Mbit/s and 40 ms there and back, before which 1.25 MB can wait** (6 rounds)
+
+Through the same program. Where a line is the narrow place, congestion control decides how long the queue before it gets, and a key waits behind it. The queue here is as large as a stream's window, so it never overflows and nothing tells CUBIC to slow down: the case that suits BBR best.
+
+| | better | ours | ours with CUBIC | iroh 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|--:|
+| a key alone, p50, ms | lower | 40 (40 to 40) | 40 (40 to 40) | 40 (40 to 40) | level |
+| a key beside a stream, p50, ms | lower | 44 (42 to 47) | 459 (459 to 459) | 470 (469 to 471) | 0.09 |
+| a key beside a stream, the slowest, ms | lower | 94 (93 to 95) | 476 (475 to 480) | 495 (492 to 497) | 0.19 |
+| how many keys that were |  | 228 (224 to 232) | 32 (32 to 32) | 31 (31 to 31) | – |
+| the stream beside it after its first 2 s, MB/s | higher | 2.40 (2.37 to 2.41) | 2.42 (2.42 to 2.42) | 2.44 (2.44 to 2.44) | level |
+| packets the full queue dropped | lower | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | – |
+| packets macOS dropped | lower | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | – |
+
+**The same line, before which 250 kB can wait** (6 rounds)
+
+A queue of 100 ms. What does not fit is dropped, which is what CUBIC goes by.
+
+| | better | ours | ours with CUBIC | iroh 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|--:|
+| a key alone, p50, ms | lower | 40 (40 to 40) | 40 (40 to 40) | 40 (40 to 40) | level |
+| a key beside a stream, p50, ms | lower | 43 (42 to 47) | 117 (117 to 117) | 120 (120 to 121) | 0.36 |
+| a key beside a stream, the slowest, ms | lower | 92 (88 to 93) | 163 (156 to 222) | 141 (141 to 141) | 0.65 |
+| how many keys that were |  | 230 (224 to 235) | 99 (99 to 99) | 100 (100 to 100) | – |
+| the stream beside it after its first 2 s, MB/s | higher | 2.38 (2.30 to 2.41) | 2.42 (2.39 to 2.42) | 2.44 (2.44 to 2.44) | level |
+| packets the full queue dropped | lower | 0.00 (0.00 to 0.00) | 241 (205 to 253) | 353 (353 to 355) | 0.00 |
+| packets macOS dropped | lower | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | 0.00 (0.00 to 0.00) | – |
 
 **The same over an https relay: both ends are ours, only the relay changes** (6 rounds)
 
@@ -161,25 +212,25 @@ Packets between the two ends have up to 8,940 bytes here. They travel inside TCP
 
 | | better | our relay | iroh-relay 1.7.0 | ours ÷ iroh's |
 |---|---|--:|--:|--:|
-| a key alone, p50, us | lower | 179 (133 to 185) | 178 (133 to 184) | level |
-| a key alone, p99, us | lower | 295 (270 to 326) | 296 (241 to 325) | level |
-| a key beside a stream, p50, us | lower | 360 (339 to 375) | 392 (358 to 399) | level |
-| a key beside a stream, p99, us | lower | 534 (516 to 626) | 626 (573 to 733) | 0.85 |
-| the stream beside it, MB/s | higher | 1,834 (1,826 to 1,853) | 1,866 (1,820 to 1,900) | level |
+| a key alone, p50, us | lower | 176 (172 to 183) | 181 (149 to 189) | level |
+| a key alone, p99, us | lower | 298 (282 to 316) | 304 (294 to 379) | level |
+| a key beside a stream, p50, us | lower | 364 (330 to 380) | 404 (398 to 407) | level |
+| a key beside a stream, p99, us | lower | 524 (488 to 600) | 640 (566 to 670) | 0.82 |
+| the stream beside it, MB/s | higher | 1,832 (1,823 to 1,871) | 1,844 (1,828 to 1,865) | level |
 
 **The relay under load from iroh's own clients** (6 rounds)
 
 | | better | our relay | iroh-relay 1.7.0 | ours ÷ iroh's |
 |---|---|--:|--:|--:|
-| http, 16,000-byte packets, Gbit/s | higher | 41 (40 to 41) | 23 (23 to 23) | 1.76 |
-| http, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 24 (24 to 25) | 174 (173 to 175) | 0.14 |
-| http, 1,200-byte packets, Gbit/s | higher | 5.93 (5.89 to 5.95) | 1.82 (1.78 to 1.83) | 3.26 |
-| http, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 168 (168 to 169) | 2,111 (2,080 to 2,145) | 0.08 |
-| http, memory with 500 idle clients, MB | lower | 3.71 (3.67 to 3.72) | 27 (27 to 27) | 0.14 |
-| https, 16,000-byte packets, Gbit/s | higher | 24 (24 to 25) | 19.57 (19.50 to 19.60) | 1.25 |
-| https, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 98 (98 to 100) | 287 (285 to 288) | 0.34 |
-| https, 1,200-byte packets, Gbit/s | higher | 4.93 (4.83 to 4.94) | 1.73 (1.72 to 1.74) | 2.85 |
-| https, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 221 (219 to 225) | 2,449 (2,441 to 2,464) | 0.09 |
+| http, 16,000-byte packets, Gbit/s | higher | 41 (41 to 41) | 23 (23 to 23) | 1.78 |
+| http, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 24 (24 to 24) | 175 (175 to 176) | 0.14 |
+| http, 1,200-byte packets, Gbit/s | higher | 5.92 (5.77 to 5.96) | 1.83 (1.82 to 1.83) | 3.24 |
+| http, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 169 (168 to 173) | 2,107 (2,091 to 2,133) | 0.08 |
+| http, memory with 500 idle clients, MB | lower | 3.75 (3.69 to 3.77) | 27 (27 to 27) | 0.14 |
+| https, 16,000-byte packets, Gbit/s | higher | 24 (24 to 24) | 19.50 (19.39 to 19.67) | 1.24 |
+| https, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 99 (99 to 100) | 287 (285 to 291) | 0.35 |
+| https, 1,200-byte packets, Gbit/s | higher | 4.93 (4.91 to 4.95) | 1.73 (1.70 to 1.73) | 2.85 |
+| https, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 221 (219 to 222) | 2,455 (2,444 to 2,472) | 0.09 |
 | https, memory with 500 idle clients, MB | lower | 22 (22 to 22) | 32 (32 to 32) | 0.69 |
 
 **A stream by itself, ours only: a number, not a comparison** (6 rounds)
@@ -188,12 +239,12 @@ The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. "Loop
 
 | | better | ours |
 |---|---|--:|
-| 100 MiB direct, MB/s | higher | 1,101 (1,100 to 1,108) |
-| 100 MiB direct, MB/s, loopback only, larger packets | higher | 2,967 (2,940 to 2,986) |
-| 100 MiB over an http relay, MB/s | higher | 2,637 (2,501 to 2,690) |
-| 100 MiB over an https relay, MB/s | higher | 1,852 (1,836 to 1,864) |
+| 100 MiB direct, MB/s | higher | 1,099 (1,092 to 1,106) |
+| 100 MiB direct, MB/s, loopback only, larger packets | higher | 2,970 (2,945 to 2,982) |
+| 100 MiB over an http relay, MB/s | higher | 2,607 (2,542 to 2,650) |
+| 100 MiB over an https relay, MB/s | higher | 1,850 (1,818 to 1,862) |
 
-To repeat it, with a quarter of an hour in which nothing else runs:
+To repeat it, with 35 minutes in which nothing else runs:
 
 ```sh
 blood build iroh_speed.main -o target/iroh_speed
