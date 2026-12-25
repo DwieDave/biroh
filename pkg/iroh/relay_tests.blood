@@ -17,6 +17,7 @@ priv fn id_2a() -> [u8; 32] {
 priv fn canonical(url: str) -> str { try { RelayUrl.parse(url)?.canonical() } catch { Error.Invalid { .. } => "refused", e => std.text.show(e) } }
 
 test "relay URLs get one spelling" {
+    assert RelayUrl.parse("https://relay.example.com.:4/a")?.text() == "https://relay.example.com.:4/a/" && RelayUrl.parse("http://[::1]:4")?.text() == "http://[::1]:4/"
     assert canonical("https://relay.example.com") == "https://relay.example.com/"
     assert canonical("wss://Relay.Example.COM.:443/") == "https://relay.example.com/"
     assert canonical("ws://relay.example.com:80") == "http://relay.example.com/"

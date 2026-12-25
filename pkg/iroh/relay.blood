@@ -19,6 +19,8 @@ pub struct RelayUrl {
     priv given_port: Option<u16>
     /// Starts and ends with a slash.
     priv path: str
+    /// The name had a dot at its end.
+    priv dot: bool
 }
 
 /// Parses an http, https, ws or wss URL. User, query and fragment are dropped.
@@ -27,13 +29,23 @@ pub fn RelayUrl.parse(url: str) -> RelayUrl fails { Error } {
     let u = std.url.parse(url) catch { std.Malformed { .. } => fail bad }
     let tls = u.scheme == "https" || u.scheme == "wss"
     if !tls && u.scheme != "http" && u.scheme != "ws" { fail bad }
-    let host = if u.host.ends_with(".") { u.host[0..u.host.len() - 1].clone() } else { u.host.clone() }
+    let dot = u.host.ends_with(".")
+    let host = if dot { u.host[0..u.host.len() - 1].clone() } else { u.host.clone() }
     if host == "" || host.ends_with(".") { fail bad }
-    RelayUrl { tls, host, given_port: u.port, path: if u.path.ends_with("/") { u.path.clone() } else { "${u.path}/" } }
+    RelayUrl { tls, host, given_port: u.port, path: if u.path.ends_with("/") { u.path.clone() } else { "${u.path}/" }, dot }
 }
 
 /// The form logins are signed over.
 pub fn RelayUrl.canonical(u: RelayUrl) -> str { "${if u.tls { "https" } else { "http" }}://${u.authority()}${u.path}" }
+
+/// As iroh spells it, which keeps a dot at the end of the name. For others to read: an iroh endpoint takes two spellings
+/// for two relays.
+pub fn RelayUrl.text(u: RelayUrl) -> str {
+    let text = u.canonical()
+    if !u.dot { return text }
+    let end = (if u.tls { 8 } else { 7 }) + u.host.len()
+    "${text[0..end]}.${text[end..text.len()]}"
+}
 
 /// What the Host header says.
 pub fn RelayUrl.authority(u: RelayUrl) -> str {

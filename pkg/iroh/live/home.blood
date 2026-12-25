@@ -102,6 +102,6 @@ priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys
     e.reflect_at(.Some(e.ours[i].clone()))
     if e.is_linked(raw) {
         e.relay_up = true
-        e.events.push(.Address(e.address()))
+        e.tell_address()
     }
 }

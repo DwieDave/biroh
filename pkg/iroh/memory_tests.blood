@@ -148,3 +148,19 @@ test "relayed endpoints meet on a shared relay, and follow a change of it" {
         assert Endpoint.next(a, 0)? == .Some(Event.Connected { conn, peer: moved.id, alpn: ALPN, incoming: false })
     }
 }
+
+test "with a lookup an id is enough, for whoever says where it is" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let finding = listening()
+        finding.lookup = .Some(Lookup { url: "https://dns.example/pkarr", direct: true })
+        let quiet = finding.clone()
+        quiet.lookup = .Some(Lookup { url: "https://dns.example/pkarr" })
+        let (a, b, c) = (bound(1, finding)?, bound(2, finding)?, bound(3, quiet)?)
+        let up = Endpoint.connect(a, EndpointAddr { id: Endpoint.address(b)?.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn, .. }) && conn == up
+        // Its IP addresses are not told, and it has no relay.
+        let _ = Endpoint.connect(a, EndpointAddr { id: Endpoint.address(c)?.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Closed { .. })
+        assert (try Endpoint.connect(bound(4, listening())?, EndpointAddr { id: Endpoint.address(b)?.id }, ALPN)) is .Err(.Invalid { .. })
+    }
+}

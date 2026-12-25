@@ -17,20 +17,29 @@ priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now:
     needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
     if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() { fail iroh.Error.Invalid { why: "no address to connect to" } }
-    let ways: Vec<Route> = []
-    for a in to.direct { if ways.len() < MAX_WAYS && sock_for(e, a) is .Some(_) && !ways.contains(.Direct(a)) { ways.push(.Direct(a)) } }
-    let via = if to.relay is .Some(theirs) { e.link_to(theirs, now)? } else { 0 }
-    if e.is_linked(via) { ways.push(.Relayed) }
-    let conn = iroh.Conn { raw }
-    if ways.is_empty() && via == 0 {
-        e.events.push(.Closed { conn, why: .Lost { why: "no way to reach it from here" } })
-        return conn
-    }
+    if to.relay == .None && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
     errdefer e.drop_ways(raw)
-    if via != 0 && !e.is_linked(via) { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS }) }
-    e.start(to.id, ways, via, alpn, raw, now)?
-    conn
+    e.add_ways(raw, to, alpn, now)?
+    e.seek(raw, to.id, alpn, now)
+    e.lose_dial(raw, "no way to reach it from here")
+    iroh.Conn { raw }
+}
+
+/// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
+fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    let ways: Vec<Route> = []
+    let had: u64 = 0
+    for l in e.lines.view_linear() { if l.raw == raw { had += 1 } }
+    for a in to.direct {
+        let way: Route = .Direct(a)
+        if had + ways.len() < MAX_WAYS && sock_for(e, a) is .Some(_) && !ways.contains(way) && !e.lines.view_linear().any({ l => l.raw == raw && l.route == way }) { ways.push(way) }
+    }
+    let via = if to.relay is .Some(theirs) { e.link_to(theirs, now)? } else { 0 }
+    let known = e.lines.view_linear().any({ l => l.raw == raw && l.route == .Relayed }) || e.dials.any({ d => d.raw == raw })
+    if !known && e.is_linked(via) { ways.push(.Relayed) }
+    if !known && via != 0 && !e.is_linked(via) { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS }) }
+    for i in 0..e.lines.len_linear() { if e.lines[i].raw == raw && e.lines[i].via == 0 { e.lines[i].via = via } }
+    if !ways.is_empty() { e.start(to.id, ways, via, alpn, raw, now)? }
 }
 
 /// Starts these ways of the dial `raw`.
@@ -93,7 +102,10 @@ fn End.end_ways(mut e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.
 }
 
 /// Whether some way of the dial `raw` may still get there, or did.
-fn End.is_trying(e: End, raw: u64) -> bool { e.lines.view_linear().any({ l => l.raw == raw }) || e.dials.any({ d => d.raw == raw }) }
+fn End.has_way(e: End, raw: u64) -> bool { e.lines.view_linear().any({ l => l.raw == raw }) || e.dials.any({ d => d.raw == raw }) }
+
+/// Whether the dial `raw` is not over: it has a way, or somebody may still name one.
+fn End.is_trying(e: End, raw: u64) -> bool { e.has_way(raw) || e.seeks.any({ s => s.raw == raw }) }
 
 /// Tells the app that nothing came of the dial `raw`, unless something still may.
 fn End.lose_dial(mut e: End, raw: u64, why: str) { if !e.is_trying(raw) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: why.clone() } }) } }
@@ -140,7 +152,7 @@ fn End.drop_links(mut e: End, now: u64) {
     let k: u64 = 0
     while k < e.links.len_linear() {
         let raw = e.links[k].raw
-        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) { e.links[k].needed = now }
+        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) || e.told.via == raw || e.seeks.any({ s => s.via == raw }) { e.links[k].needed = now }
         if now >= e.links[k].needed + KEEP_NS || (e.links[k].needed < now && e.links[k].stage != .Ready) { e.leave(k) } else { k += 1 }
     }
 }
@@ -181,6 +193,7 @@ fn End.move_home(mut e: End, move to: Vec<Link>) {
 /// Forgets the ways of the dial `raw` that are no connection.
 fn End.drop_ways(mut e: End, raw: u64) needs { quic.Native } {
     e.dials.retain() { d => d.raw != raw }
+    e.seeks.retain() { s => s.raw != raw }
     while e.lines.view_linear().find_index({ l => l.raw == raw && !l.up }) is .Some(i) { e.drop_line(i, .None) }
 }
 

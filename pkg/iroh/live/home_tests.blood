@@ -30,7 +30,7 @@ test "an HTTP answer counts once it is all there" {
 }
 
 /// Runs `e` until `done`, for five seconds at most.
-priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 0
     for _ in 0..500 {
         if done(e) { return true }
@@ -40,7 +40,7 @@ priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.
 }
 
 /// `two` and `three` end the relays at these places.
-priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let start = std.sys.Clock.now()
     let up = go_on(mut e, { e => e.relay_up })?
     // Long before the dead ones are given up.

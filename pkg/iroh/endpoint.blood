@@ -64,6 +64,23 @@ pub enum TunnelError {
     Tls { detail: str },
 }
 
+/// Servers through which endpoints find each other by id alone. They hear which ids this endpoint dials, and from where.
+pub struct Lookup {
+    /// Where the pkarr server takes and gives records, `https://dns.example/pkarr`. It cannot forge one: they are signed.
+    pub url: str
+    /// As in `Relay`.
+    pub ca_sha256: Option<[u8; 32]> = .None
+    pub proxy: Option<Proxy> = .None
+    /// The domain under which name servers have the same records. They are asked at the same time.
+    pub dns: Option<str> = .None
+    /// Whom to ask for that. Without any, those in `/etc/resolv.conf`.
+    pub name_servers: Vec<std.sys.SocketAddr> = []
+    /// Say where this endpoint is, so that others find it. Anyone who knows its id can read that.
+    pub publish: bool = true
+    /// Say its IP addresses as well, and not only its relay.
+    pub direct: bool = false
+}
+
 pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
@@ -71,6 +88,8 @@ pub struct Config {
     /// Instead of `relay`, several to choose from: whichever answers fastest is this endpoint's. It is looked for again
     /// every five minutes, after `network_changed`, and when that relay goes away.
     pub relays: Vec<Relay> = []
+    /// With it, `connect` needs no more than an id, and asks for newer addresses even when it was given some.
+    pub lookup: Option<Lookup> = .None
     /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.
     pub listen: Vec<std.sys.SocketAddr> = []
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
@@ -111,6 +130,9 @@ pub enum Event {
     /// wants to say that in words of their own: all that fails before the proxy opened the tunnel, from looking up its name to
     /// its answer. What the proxy itself said has gone through `tidy`.
     RelayFailed { why: str, proxy: Option<TunnelError> },
+    /// The lookup server did not take our address, so nobody finds us by our id. It is tried again; this comes once until
+    /// it works.
+    LookupFailed { why: str },
     /// Only from `work`: somebody has to look this name up and tell `found`. That can take many seconds, so not on
     /// the thread that calls `work`, or every connection waits for it. It is not asked for again before that.
     LookUp { host: str },
@@ -121,7 +143,7 @@ pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
         .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } => c == conn,
         .Opened { stream } | .Readable { stream } | .Writable { stream } => stream.conn == conn,
-        .Address(_) | .RelayFailed { .. } | .LookUp { .. } => false,
+        .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } => false,
     }
 }
 

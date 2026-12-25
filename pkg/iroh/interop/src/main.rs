@@ -5,12 +5,16 @@
 //!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic]   send one line, print the echo
+//!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take                             what `iroh_speed take shaped` does, on 127.0.0.1:45002
 //!   iroh-interop keys [--port N]                  what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
 //!
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
+//! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
+//!
 //! Key exchange is X25519MLKEM768 only, as our endpoints ask for; --classic allows the rest.
+use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::presets;
 use iroh::dns::DnsResolver;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
@@ -32,6 +36,14 @@ use tokio::io::AsyncReadExt;
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ALPN: &[u8] = b"interop/1";
 const SPEED: &[u8] = b"speed";
+
+/// What `iroh_dns_server` calls its own by default.
+const ORIGIN: &str = "irohdns.example.";
+
+fn value(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -122,6 +134,15 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
         .alpns(vec![ALPN.to_vec(), SPEED.to_vec()])
         .clear_address_lookup()
         .clear_ip_transports();
+    if let Some(url) = value("--pkarr") {
+        let filter = if relay.is_some() { AddrFilter::relay_only() } else { AddrFilter::unfiltered() };
+        builder = builder
+            .address_lookup(PkarrPublisher::builder(url.parse()?).addr_filter(filter))
+            .address_lookup(PkarrResolver::builder(url.parse()?));
+    }
+    if let Some(addr) = value("--dns") {
+        builder = builder.address_lookup(DnsAddressLookup::builder(ORIGIN.into()).dns_resolver(DnsResolver::with_nameserver(addr.parse()?)));
+    }
     if let Some(ca) = ca {
         builder = builder.ca_tls_config(CaTlsConfig::custom_roots([ca]));
     }
@@ -208,7 +229,7 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     if let Some(addr) = addr {
         to = to.with_ip_addr(addr);
     }
-    if let Some(url) = relay {
+    if let Some(url) = relay.filter(|_| value("--pkarr").is_none() && value("--dns").is_none()) {
         to = to.with_relay_url(url);
     }
     let conn = ep.connect(to, ALPN).await?;
@@ -219,6 +240,27 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     println!("echo {}", String::from_utf8_lossy(&rx.read_to_end(1 << 20).await?));
     conn.close(0u32.into(), b"done");
     ep.close().await;
+    Ok(())
+}
+
+/// Nothing but 127.0.0.1: no DHT, no metrics.
+async fn lookup() -> Res<()> {
+    use iroh_dns_server::{Server, config};
+    let here = Some(Ipv4Addr::LOCALHOST.into());
+    let dir = std::env::temp_dir().join(format!("iroh-interop-{}", std::process::id()));
+    let mut c = config::Config::default();
+    let http = c.http.as_mut().ok_or("no http")?;
+    (http.port, http.bind_addr) = (0, here);
+    (c.dns.port, c.dns.bind_addr) = (0, here);
+    (c.https, c.mainline, c.metrics) = (None, None, Some(config::MetricsConfig::disabled()));
+    (c.data_dir, c.pkarr_put_rate_limit) = (Some(dir.clone()), config::RateLimitConfig::Disabled);
+    let server = Server::bind(c).await;
+    // It is open, and whoever stops us does not ask us to tidy up.
+    let _ = std::fs::remove_dir_all(dir);
+    let server = server?;
+    println!("pkarr http://{}/pkarr", server.http_addr().ok_or("no http")?);
+    println!("dns {}", server.dns_addr());
+    tokio::io::stdin().read_to_end(&mut Vec::new()).await?;
     Ok(())
 }
 
@@ -386,7 +428,6 @@ async fn idle(to: Target, clients: usize, seconds: u64) -> Res<()> {
 async fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let ca = value("--ca").map(CertificateDer::from_pem_file).transpose()?;
     match args.first().map(String::as_str) {
         Some("identity") => identity(),
@@ -397,6 +438,7 @@ async fn main() -> Res<()> {
             let relay = value("--relay").map(|r| r.parse()).transpose()?;
             connect(id, addr, relay, ca, flag("--classic")).await?
         }
+        Some("lookup") => lookup().await?,
         Some("take") => take().await?,
         Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?).await?,
         Some(what @ ("load" | "idle")) => {
@@ -409,7 +451,7 @@ async fn main() -> Res<()> {
                 idle(to, number("--clients")?, seconds).await?
             }
         }
-        _ => return Err("usage: iroh-interop identity | serve | connect | take | keys | load | idle".into()),
+        _ => return Err("usage: iroh-interop identity | serve | connect | lookup | take | keys | load | idle".into()),
     }
     Ok(())
 }

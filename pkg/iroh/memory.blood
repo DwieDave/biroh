@@ -22,7 +22,7 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 
 priv struct MemConn { ends: [u64; 2], open: bool, streams: Vec<MemStream> }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event> }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup> }
 
 priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
 
@@ -66,7 +66,7 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [] })
+    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone() })
     Binding { raw: n.ends.len() - 1 }
 }
 
@@ -82,6 +82,20 @@ priv fn Network.next(mut n: Network, at: Binding) -> Option<Event> fails { Error
     n.ends[i].events.try_remove(0)
 }
 
+/// `to`, with what the lookup server that `from` asks has heard from it.
+priv fn Network.found(n: Network, from: u64, to: EndpointAddr) -> EndpointAddr {
+    let all = to.clone()
+    let .Some(asked) = n.ends[from].lookup.clone() else { return all }
+    for e in n.ends {
+        if !e.open || e.addr.id != to.id { continue }
+        if e.lookup is .Some(l) && l.publish && l.url == asked.url {
+            if all.relay == .None { all.relay = e.addr.relay.clone() }
+            if l.direct { for a in e.addr.direct { all.direct.push(a) } }
+        }
+    }
+    all
+}
+
 priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bool {
     if to.relay is .Some(a) && there.relay is .Some(b) && a == b { return true }
     // A relay-only endpoint has no socket to dial from.
@@ -93,11 +107,12 @@ priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bo
 priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } {
     let from = n.end(at)?
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() { fail .Invalid { why: "no address to connect to" } }
+    if to.relay == .None && to.direct.is_empty() && n.ends[from].lookup is .None { fail .Invalid { why: "no address to connect to" } }
+    let known = n.found(from, to)
     let conn = Conn { raw: n.conns.len() * 2 }
     let target: Option<u64> = .None
     for i in 0..n.ends.len() {
-        if n.ends[i].open && n.ends[i].addr.id == to.id && reaches(n.ends[from].addr, to, n.ends[i].addr) { target = .Some(i) }
+        if n.ends[i].open && n.ends[i].addr.id == to.id && reaches(n.ends[from].addr, known, n.ends[i].addr) { target = .Some(i) }
     }
     let there = target ?? from
     let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !n.ends[there].alpns.contains(alpn) { .Some(.NoProtocol) } else { .None }

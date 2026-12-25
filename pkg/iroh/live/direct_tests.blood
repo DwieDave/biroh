@@ -121,7 +121,7 @@ test "a relayed connection goes direct, and back to the relay when the direct pa
 }
 
 /// Runs `e` alone for `ms`, or until it has an event.
-priv fn alone(mut e: End, ms: u64, mut count: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn alone(mut e: End, ms: u64, mut count: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let end = std.sys.Clock.now() + ms * MILLI
     let ready: Vec<std.sys.PollEvent> = []
     loop {
@@ -136,7 +136,7 @@ priv fn alone(mut e: End, ms: u64, mut count: u64) needs { quic.Native, std.sys.
 
 /// What the reflector told the first socket of `e`, once it has.
 priv fn seen_by(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let count: u64 = 1
     for _ in 0..50 {
@@ -149,7 +149,7 @@ priv fn seen_by(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
 
 /// Sends `probe` to line 0 of `e` from a socket of its own, and has `e` take it in.
 priv fn poke(mut e: End, sock: std.os.Fd, probe: std.bytes.Bytes)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let _ = std.sys.Net.send_to(sock, e.socks[0].near, probe.view_of()) catch { x => fail io(x) }
     until_there(e.socks[0].fd)?
@@ -159,7 +159,7 @@ priv fn poke(mut e: End, sock: std.os.Fd, probe: std.bytes.Bytes)
 
 /// Probe 1 has the wrong secret, probe 2 the right one: the first answer, and the peer's addresses after each.
 priv fn poke_twice(mut e: End, theirs: iroh.ProbeKey) -> (std.bytes.Bytes, u64, u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { x => fail io(x) }
     defer std.sys.Net.close_quiet(move sock)
@@ -195,7 +195,7 @@ test "a probe with the wrong secret gets no answer" {
 
 /// Whether the only endpoint of `state` still has its room for packets after one round of `work`, `ago` after its last packet.
 priv fn keeps_room(state: std.sync.Shared<std.sync.Mutex<State>>, mut poller: std.sys.Poller, ago: u64) -> bool
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     std.sync.Shared.with_mutex(state) { mut s =>
         s.ends[0].burst = [quic.Burst.new()]
@@ -242,7 +242,7 @@ priv fn until_there(fd: std.os.Fd) needs { std.sys.Poll } fails { iroh.Error } {
 
 /// Whether the only endpoint of `state`, long without a packet, still has its room soon after `packet` came from `sock`.
 priv fn keeps_room_after(state: std.sync.Shared<std.sync.Mutex<State>>, mut poller: std.sys.Poller, sock: std.os.Fd, packet: [u8]) -> bool
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let near: std.sys.SocketAddr = std.sync.Shared.with_mutex(state) { mut s =>
         s.ends[0].used = std.sys.Clock.now() - QUIET_ROOM_NS
@@ -291,7 +291,7 @@ test "a probe is answered and does not keep the room for packets, another packet
 }
 
 /// Both ends work in turn until each has `lines` connections and has asked for a socket of its own, for two seconds at most.
-priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 50
     for _ in 0..200 {
         alone(mut a, 5, mut count)?
@@ -305,7 +305,7 @@ priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { quic.Nativ
 }
 
 /// Whether what `a` tells `b` over QUIC arrives.
-priv fn gets_through(mut a: End, mut b: End) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn gets_through(mut a: End, mut b: End) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     b.lines[0].punch.theirs = .None
     send_offer(mut a, 0)
     let count: u64 = 50
@@ -322,7 +322,7 @@ priv fn has_own(e: End, to: std.sys.SocketAddr) -> bool { e.owns.len_linear() ==
 
 /// Two direct connections over one socket of their own, which loses their packets, and paths that are left. What went wrong.
 priv fn own_sockets(mut a: End, mut b: End, sink: std.os.Fd) -> str
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let (from, to) = (a.socks[0].near, b.socks[0].near)
     for raw in [5u64, 6] { let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [to] }, "x", raw, std.sys.Clock.now())? }
@@ -436,7 +436,7 @@ test "a reflector tells an endpoint its address" {
 
 /// What `e` learns from `r`, which is where the relay's name leads. None before somebody looked the name up.
 priv fn seen_by_name(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let count: u64 = 1
     alone(mut e, 5, mut count)?
@@ -496,7 +496,7 @@ test "the relay's word for who sent a packet is only taken if it is a key" {
 }
 
 /// Connects `a` to `b` directly.
-priv fn meet(mut a: End, mut b: End) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn meet(mut a: End, mut b: End) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", 5, std.sys.Clock.now())?
     let count: u64 = 50
     for _ in 0..200 {
@@ -509,7 +509,7 @@ priv fn meet(mut a: End, mut b: End) needs { quic.Native, std.sys.Net, std.sys.P
 /// Moves `a`'s connection between its two sockets `times` times, with something said both ways on each path. How many ids
 /// each side had by then, 0 when something did not arrive.
 priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     meet(mut a, mut b)?
     let count: u64 = 50
@@ -575,7 +575,7 @@ priv layer Leaping: std.sys.Clock needs { std.sys.Clock } {
 /// How many times of 20 `a` would sleep for more than a millisecond after it sent one small packet, with nothing else to
 /// send. And how many timers it handles once more in a round when one is due each time somebody looks, since `b` never answers:
 /// after a burst, and after a single packet. Last whether a packet counts as single that goes out when a large one came in.
-priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let count: u64 = 50
     for _ in 0..20 {

@@ -1,0 +1,139 @@
+namespace iroh.live
+
+priv const ORIGIN: str = "irohdns.example"
+
+/// Both sides with iroh, by the id alone, over HTTP or a name server. True as for `dial` with the Rust peer.
+priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error, iroh.KeyError } {
+    let .Some(path) = peer_path() else { return true }
+    let server = spawn(path, ["lookup"])?
+    defer server.abort()
+    let told = std.bytes.Bytes.new()
+    let pkarr = said(mut server, mut told, "pkarr")?
+    let names = said(mut server, mut told, "dns")?
+    let there = spawn(path, ["serve", "--relay", "--pkarr", pkarr.clone()])?
+    defer there.abort()
+    let seen = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut there, mut seen, "id")?)?
+    let relay = iroh.Relay { url: said(mut there, mut seen, "relay")? }
+    provide { Live } {
+        let ways: iroh.Lookup = iroh.Lookup { url: pkarr.clone() }
+        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()), lookup: .Some(ways.clone()) }
+        let b = bind_as(0x33, config)?
+        // The one that only asks: nobody at the other place, so what it knows it has from here.
+        ways.publish = false
+        if by_name {
+            ways.url = "http://127.0.0.1:1/pkarr"
+            ways.dns = .Some(ORIGIN.clone())
+            ways.name_servers = [std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.parse(names)?]
+        }
+        config.lookup = .Some(ways)
+        let a = bind_as(0x77, config)?
+        // Its record may still be on its way.
+        let up = false
+        for _ in 0..20 {
+            let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id }, NET)?
+            up = wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
+            if up {
+                assert echo(a, conn, "found")? == "found"
+                break
+            }
+            let _ = iroh.Endpoint.next(a, 100)?
+        }
+        assert up
+
+        // And iroh finds us.
+        let ask: Vec<str> = if by_name { ["--dns", names.clone()] } else { ["--pkarr", pkarr.clone()] }
+        let args: Vec<str> = ["connect", std.text.show(id_of(0x33)), "--relay", relay.url.clone()]
+        for x in ask { args.push(x.clone()) }
+        let caller = spawn(path, args)?
+        defer caller.abort()
+        let came = wait_for(b, { e => e is .Connected { .. } })?
+        assert came is .Connected { incoming, .. } && incoming
+    }
+    true
+}
+
+test "finds an iroh endpoint by its id, and is found, through iroh's own server over HTTP" {
+    provide { std.sys.Host, quic.Native } { assert iroh_found(false)? }
+}
+
+test "finds an iroh endpoint by its id, and is found, through iroh's own name server" {
+    provide { std.sys.Host, quic.Native } { assert iroh_found(true)? }
+}
+
+priv fn reply_of(status: u16, body: Vec<u8>) -> http.Reply { http.Reply { status, headers: "", body: body.clone() } }
+
+priv fn found_by(url: str) -> iroh.Config { iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: url.clone(), direct: true }) } }
+
+test "a server that takes no records is told once, and asked again later each time" {
+    provide { std.sys.Host, quic.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
+        let dues: Vec<u64> = []
+        let now = 1_000 * SECOND
+        for _ in 0..3 {
+            e.tell_tick(now)
+            let _ = e.take_page(e.told.via, .Ok(reply_of(429, [])), now)
+            dues.push(e.told.due - now)
+            now = e.told.due
+        }
+        // One that says nothing.
+        e.tell_tick(now)
+        let silent = e.told.via != 0
+        e.tell_tick(now + TRY_NS)
+        dues.push(e.told.due - now - TRY_NS)
+        let events = e.events.clone()
+        // It works again, and is told every five minutes, or when something changed.
+        now = e.told.due
+        e.tell_tick(now)
+        let micros = e.told.micros
+        let _ = e.take_page(e.told.via, .Ok(reply_of(204, [])), now)
+        dues.push(e.told.due - now)
+        e.tell_address()
+        let same = e.told.due
+        e.told.said = .None
+        e.tell_address()
+        let changed = e.told.due
+        e.tell_tick(now)
+        let later = e.told.micros > micros
+        end_close(move e, now)
+        assert dues == [SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND, 300 * SECOND] && silent && later
+        assert events == [iroh.Event.LookupFailed { why: "HTTP 429" }] && same != 0 && changed == 0
+    }
+}
+
+/// What the app hears when a lookup server gives `reply` for the endpoint with seed 0x77.
+priv fn told_of(reply: Result<http.Reply, str>) -> (Vec<iroh.Event>, u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
+    let dialled = try end_connect(mut e, iroh.EndpointAddr { id: id_of(0x77) }, "x", 5, 0)
+    let via = if e.seeks.is_empty() { 0 } else { e.seeks[0].via }
+    let _ = e.take_page(via, reply, 0)
+    let (events, ways) = (e.events.clone(), e.lines.len_linear())
+    end_close(move e, 0)
+    let _ = dialled?
+    (events, ways)
+}
+
+priv fn lost(why: str) -> Vec<iroh.Event> { [.Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "no address for it: $why" } }] }
+
+/// What the endpoint with this seed says of itself.
+priv fn record(seed: u8) -> Vec<u8> fails { std.Malformed } {
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    let out = std.bytes.Bytes.new()
+    iroh.push_record(mut out, key, iroh.EndpointAddr { id: key.id(), direct: [std.sys.SocketAddr.localhost(9)] }, 1)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a dial by id ends when nobody knows the peer, and believes only what the peer signed" {
+    provide { std.sys.Host, quic.Native } {
+        assert told_of(.Ok(reply_of(404, [])))? == (lost("nobody knows where it is"), 0)
+        assert told_of(.Err("refused"))? == (lost("refused"), 0)
+
+        assert told_of(.Ok(reply_of(200, record(0x42)?)))? == (lost("its record is not signed by it"), 0)
+        assert told_of(.Ok(reply_of(200, record(0x77)?)))? == ([], 1)
+    }
+}
