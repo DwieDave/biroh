@@ -924,15 +924,16 @@ priv fn end_close(move e: End, now: u64) needs { quic.Native, std.sys.Net, std.s
     let End { key, tls, poller, waker, socks, links, gone, lines, owns, .. } = move e
     key.wipe()
     tls.close()
-    for i in 0..links.len_linear() { link_leave(mut links[i]) }
-    std.sync.Shared.with_mutex(poller) { mut p =>
-        hang_up_all(move gone, mut p)
-        hang_up_all(move links, mut p)
-    }
+    // Before the wait for the relay: whoever starts anew on this machine finds the ports free.
     drop_socks(move socks)
     std.Vec.drain_with(move owns) { move o =>
         let Own { fd, .. } = move o
         std.Vec.drain_with(move fd) { move x => std.sys.Net.close_quiet(move x) }
+    }
+    for i in 0..links.len_linear() { link_leave(mut links[i]) }
+    std.sync.Shared.with_mutex(poller) { mut p =>
+        hang_up_all(move gone, mut p)
+        hang_up_all(move links, mut p)
     }
     std.Vec.drain_with(move lines) { move l => let Line { quic, .. } = move l; quic.destroy() }
     std.sys.Waker.release(move waker)
