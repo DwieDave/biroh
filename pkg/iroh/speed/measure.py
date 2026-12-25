@@ -6,7 +6,7 @@ build what it needs.
 
 Every single value goes to target/measured.json.
 
-Everything runs on 127.0.0.1, ports 45000 to 45004. Ours and iroh's take turns, each round the other one begins, and
+Everything runs on 127.0.0.1, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
 every value comes from newly started processes. A cell is the median of the rounds, with the lowest and the highest.
 Besides that file it writes one temporary folder, and it ends only what it started. Let nothing else run meanwhile."""
 import json, os, re, statistics, subprocess, sys, tempfile, time
@@ -17,6 +17,7 @@ IROH = os.path.join(ROOT, "pkg/iroh/interop/target/release/iroh-interop")
 IROH_RELAY = os.path.join(ROOT, "target/bin/iroh-relay")
 PEMS = os.path.join(ROOT, "pkg/iroh/live/testdata")
 KEYS = re.compile(r"key presses (alone|beside a stream)(?: of (\d+) MB/s| \((\d+) MB/s\))?: half within (\d+) us, 99 % within (\d+) us")
+LARGER = ", loopback only, larger packets"
 results = {}
 
 
@@ -82,24 +83,24 @@ def cpu(p):
     return seconds
 
 
-def keys(table, side, said):
+def keys(table, side, said, mark=""):
     found = KEYS.findall(said)
     if len(found) != 2:
         sys.exit(f"{table}, {side}: {said}")
     for how, speed, other_speed, half, most in found:
-        note(table, f"a key {how}, p50, us", side, half)
-        note(table, f"a key {how}, p99, us", side, most)
+        note(table, f"a key {how}, p50, us{mark}", side, half)
+        note(table, f"a key {how}, p99, us{mark}", side, most)
         if how != "alone":
-            note(table, "the stream beside it, MB/s", side, speed or other_speed)
+            note(table, f"the stream beside it, MB/s{mark}", side, speed or other_speed)
 
 
-def one_round(sides, folder):
-    for side in sides:
+def one_round(i, folder):
+    sides = ("ours", "iroh") if i % 2 == 0 else ("iroh", "ours")
+    direct = [("ours", [OURS], ["direct", "1452"], ""), ("iroh", [IROH], [], ""), ("ours", [OURS], ["direct"], LARGER)]
+    for side, program, tail, mark in direct[i % 3:] + direct[:i % 3]:
         with Running() as programs:
-            program = [OURS] if side == "ours" else [IROH]
-            tail = ["direct"] if side == "ours" else []
             programs.start(*program, "take", *tail)
-            keys("direct", side, run(*program, "keys", *tail))
+            keys("direct", side, run(*program, "keys", *tail), mark)
     for side in sides:
         with Running() as programs:
             relay(programs, side, "https", folder)
@@ -123,15 +124,17 @@ def one_round(sides, folder):
                 programs.start(IROH, "idle", *reach, "--clients", "500", "--seconds", "20")
                 time.sleep(4)
                 note("relay", f"{scheme}, memory with 500 idle clients, MB", side, int(ps(p, "rss")) / 1024)
-    for name, how in (("direct", "direct"), ("over an http relay", "relayed"), ("over an https relay", "tls")):
+    streams = [("direct, MB/s", ["direct", "1452"]), ("direct, MB/s" + LARGER, ["direct"]),
+               ("over an http relay, MB/s", ["relayed"]), ("over an https relay, MB/s", ["tls"])]
+    for name, (how, *size) in streams if i % 2 == 0 else streams[::-1]:
         with Running() as programs:
             if how != "direct":
                 relay(programs, "ours", "https" if how == "tls" else "http", folder)
-            taker = programs.start(OURS, "take", how)
-            run(OURS, "give", how)
+            taker = programs.start(OURS, "take", how, *size)
+            run(OURS, "give", how, *size)
             taker.kill()
             speeds = [int(s) for s in re.findall(r"bytes, (\d+) MB/s", taker.stdout.read())]
-            note("stream", f"100 MiB {name}, MB/s", "ours", statistics.median(speeds))
+            note("stream", f"100 MiB {name}", "ours", statistics.median(speeds))
 
 
 def cell(values):
@@ -145,11 +148,21 @@ def verdict(ours, theirs):
     return "level" if 0.9 < ratio < 1.1 else f"{ratio:.2f}"
 
 
+def better(row):
+    return "higher" if "MB/s" in row or "Gbit/s" in row else "lower"
+
+
 TITLES = {
     "direct": "A key press and its echo, direct",
     "relayed": "The same over an https relay: both ends are ours, only the relay changes",
     "relay": "The relay under load from iroh's own clients",
     "stream": "A stream by itself, ours only: a number, not a comparison",
+}
+NOTES = {
+    "direct": "On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours "
+              "are held to that in the rows beside iroh's. Those marked \"loopback only, larger packets\" are ours without the limit "
+              "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each.",
+    "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 with tempfile.TemporaryDirectory() as folder:
@@ -158,18 +171,21 @@ with tempfile.TemporaryDirectory() as folder:
             with open(os.path.join(PEMS, name)) as pem:
                 chain.write(pem.read())
     for i in range(rounds):
-        one_round(("ours", "iroh") if i % 2 == 0 else ("iroh", "ours"), folder)
+        one_round(i, folder)
         with open(os.path.join(ROOT, "target/measured.json"), "w") as f:
             json.dump(results, f, indent=1)
         print(f"round {i + 1} of {rounds}", file=sys.stderr)
 for table, rows in results.items():
     print(f"\n**{TITLES[table]}** ({rounds} rounds)\n")
+    if table in NOTES:
+        print(NOTES[table] + "\n")
     if table == "stream":
-        print("| | ours |\n|---|--:|")
+        print("| | better | ours |\n|---|---|--:|")
         for row, got in rows.items():
-            print(f"| {row} | {cell(got['ours'])} |")
+            print(f"| {row} | {better(row)} | {cell(got['ours'])} |")
         continue
     theirs = {"direct": "iroh 1.7.0", "relayed": "iroh-relay 1.7.0", "relay": "iroh-relay 1.7.0"}[table]
-    print(f"| | {'ours' if table == 'direct' else 'our relay'} | {theirs} | ours ÷ iroh's |\n|---|--:|--:|--:|")
+    print(f"| | better | {'ours' if table == 'direct' else 'our relay'} | {theirs} | ours ÷ iroh's |\n|---|---|--:|--:|--:|")
     for row, got in rows.items():
-        print(f"| {row} | {cell(got['ours'])} | {cell(got['iroh'])} | {verdict(got['ours'], got['iroh'])} |")
+        beside = f"{cell(got['iroh'])} | {verdict(got['ours'], got['iroh'])}" if "iroh" in got else "– | –"
+        print(f"| {row} | {better(row)} | {cell(got['ours'])} | {beside} |")

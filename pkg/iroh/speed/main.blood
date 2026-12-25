@@ -61,11 +61,11 @@ priv fn other(how: str) -> iroh.EndpointAddr {
     iroh.EndpointAddr { id: two.id(), direct: [std.sys.SocketAddr.localhost(if how == "shaped" { 45_003 } else { 45_002 })] }
 }
 
-priv fn bound(byte: u8, how: str) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+priv fn bound(byte: u8, how: str, max_packet: u64) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([byte; 32])
     defer key.wipe()
     let relayed = goes_by_relay(how)
-    let config = iroh.Config { alpns: ["speed"], listen: if relayed { [] } else { [std.sys.SocketAddr.localhost(45_000 + byte.to_u16())] } }
+    let config = iroh.Config { alpns: ["speed"], max_packet, listen: if relayed { [] } else { [std.sys.SocketAddr.localhost(45_000 + byte.to_u16())] } }
     if relayed { config.relay = .Some(relay_at(how)) }
     let at = iroh.Endpoint.bind(key, config)?
     while relayed && iroh.Endpoint.address(at)?.relay == .None {
@@ -153,8 +153,8 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears) needs { iroh.Endpoint, 
 }
 
 /// `take` or `keys`.
-priv fn listen(what: str, how: str, by_work: bool) needs { iroh.Endpoint, std.sys.Dns, std.sys.Poll, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
-    let at = bound(if what == "take" { 2 } else { 1 }, how)?
+priv fn listen(what: str, how: str, by_work: bool, max_packet: u64) needs { iroh.Endpoint, std.sys.Dns, std.sys.Poll, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
+    let at = bound(if what == "take" { 2 } else { 1 }, how, max_packet)?
     let ears = Ears { poller: [], events: [] }
     if by_work { ears.poller.push(iroh.Endpoint.lend(at)?) }
     if what == "take" { take(at, mut ears)? } else { keys(at, how, mut ears)? }
@@ -163,8 +163,8 @@ priv fn listen(what: str, how: str, by_work: bool) needs { iroh.Endpoint, std.sy
 }
 
 /// Sends `rounds` streams of 100 MiB, one after the other.
-priv fn give(how: str, rounds: u64) needs { iroh.Endpoint } fails { iroh.Error } {
-    let at = bound(1, how)?
+priv fn give(how: str, rounds: u64, max_packet: u64) needs { iroh.Endpoint } fails { iroh.Error } {
+    let at = bound(1, how, max_packet)?
     let conn = iroh.Endpoint.connect(at, other(how), "speed")?
     while !(iroh.Endpoint.next(at, 1_000)? is .Some(.Connected { .. })) {}
     let block = std.bytes.Bytes.zeroed(65_536)
@@ -197,11 +197,11 @@ priv fn relay(how: str) needs { std.sys.Fs, quic.Native, iroh.live.Admission, st
     while true { r.step(1_000)? }
 }
 
-priv fn run(what: str, how: str, by_work: bool) needs { std.tasks.Tasks, quic.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, quic.Error, std.sys.IoError } {
+priv fn run(what: str, how: str, by_work: bool, max_packet: u64) needs { std.tasks.Tasks, quic.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, quic.Error, std.sys.IoError } {
     match what {
         "relay" => relay(how)?,
-        "take" | "keys" => listen(what, how, by_work)?,
-        "give" => give(how, 6)?,
+        "take" | "keys" => listen(what, how, by_work, max_packet)?,
+        "give" => give(how, 6, max_packet)?,
         _ => {
             for size in [16_000u64, 1_200u64] {
                 let ns = tls(size, 200_000)?
@@ -212,7 +212,8 @@ priv fn run(what: str, how: str, by_work: bool) needs { std.tasks.Tasks, quic.Na
 }
 
 /// `tls`, or in three processes `relay`, `take` and `give`, each with `direct`, `shaped`, `relayed` (over http) or `tls` after it. `keys` instead of `give` times key presses.
-/// `take` and `keys` with `work` at the end wait on a poller of their own.
+/// `take` and `keys` with `work` after that wait on a poller of their own. `take`, `keys` and `give` with `1452` after that send and
+/// accept no packet longer than Ethernet carries, as iroh does.
 pub fn main() -> u8 fails { iroh.Error, quic.Error, std.sys.IoError } {
     let ids: Vec<iroh.EndpointId> = []
     for byte in [1u8, 2u8] {
@@ -222,7 +223,7 @@ pub fn main() -> u8 fails { iroh.Error, quic.Error, std.sys.IoError } {
     }
     provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
         let args = std.os.args()
-        run(args.get_cloned(0) ?? "tls", args.get_cloned(1) ?? "direct", args.get_cloned(2) == .Some("work"))?
+        run(args.get_cloned(0) ?? "tls", args.get_cloned(1) ?? "direct", args.contains("work"), if args.contains("1452") { 1_452 } else { 8_940 })?
     }
     0
 }

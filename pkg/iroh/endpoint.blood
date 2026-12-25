@@ -66,6 +66,8 @@ pub struct Config {
     pub relay: Option<Relay> = .None
     /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.
     pub listen: Vec<std.sys.SocketAddr> = []
+    /// The longest UDP payload to try and to accept, 1,200 to 8,940 bytes. How much of that a path carries is found by probing.
+    pub max_packet: u64 = 8_940
 }
 
 /// An endpoint that is bound. The numbers in these handles are the layer's own.

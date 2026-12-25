@@ -632,3 +632,64 @@ test "a packet with none behind it leaves no timer to sleep for, a burst's is sl
         assert burst == 0 && one == 1 && !beside
     }
 }
+
+/// How long the longest packet was.
+priv shareable service Longest {
+    fn sent(len: u64);
+    fn get() -> u64;
+}
+
+priv fn drop_longest(move most: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex<u64>(move most) }
+
+priv layer Longest.Kept: Longest {
+    let most: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer drop_longest(move most)
+    fn sent(len: u64) { std.sync.Shared.with_mutex(most) { mut m => m = std.num.max(m, len) } }
+    fn get() -> u64 { std.sync.Shared.with_mutex(most) { mut m => m } }
+}
+
+priv layer MeasuredNet: std.sys.Net needs { std.sys.Net, Longest } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Longest.sent(bytes.len())
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// The longest packet of 2 MB from one endpoint to another.
+priv fn longest_with(max_packet: u64) -> u64 needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error } {
+    provide { Longest.Kept } { provide { MeasuredNet } { provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_packet }
+        let a = bind_as(0x33, config)?
+        let b = bind_as(0x77, config)?
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let out = iroh.Endpoint.open(conn)?
+        let (block, got) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
+        let (sent, heard) = (0u64, 0u64)
+        for _ in 0..5_000 {
+            if sent < 2_000_000 { sent += iroh.Endpoint.write(out, block)? }
+            for at in [a, b] {
+                if iroh.Endpoint.next(at, 1)? is .Some(.Readable { stream }) {
+                    got.clear()
+                    heard += iroh.Endpoint.read(stream, mut got, 1_250_000)?.len
+                }
+            }
+            if heard >= 2_000_000 { break }
+        }
+        assert heard >= 2_000_000
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+        Longest.get()
+    } } }
+}
+
+test "packets grow to what the config allows and no further" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks } {
+        for most in [1_200u64, 1_452, 8_940] { assert longest_with(most)? == most }
+        provide { Live } {
+            for bad in [1_199u64, 8_941] { assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], max_packet: bad })) is .Err(.Invalid { .. }) }
+        }
+    }
+}
