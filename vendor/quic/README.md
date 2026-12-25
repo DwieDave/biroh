@@ -27,7 +27,7 @@ fa497bf763a7783721cf7eaa87af482eca1f4e0b514e833b94bccf231fbfdc4b  libcrypto.a
 
 A program that ships these contains OpenSSL (Apache-2.0), ngtcp2 (MIT) and what ngtcp2 took from nghttp2 and PCG (MIT), so it has to carry their notices: the `LICENSE.*` files here.
 
-The rest of this file is Blood's; its installation notes do not apply here.
+The rest of this file is Blood's and describes the package without the patch: the limits it names, such as no Retry and no client migration, and its count of C symbols are those of the unpatched package, and its installation notes do not apply here.
 
 # quic
 

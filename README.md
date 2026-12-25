@@ -96,7 +96,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
   - `Endpoint.network_changed` says that the machine's network is another now. Without it, only the probes notice a dead path.
   - For two endpoints behind different NATs to meet, a `Reflector` has to run beside the relay, named in `iroh.Relay.reflectors` or by its port in `reflector_port`.
 - **Relays with TLS.** An `https://` relay is checked against the system's roots, or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
-- **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` sets a lower limit, and it holds for both directions, since the peer is told.
+- **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` lowers that maximum, for both directions, since the peer is told.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
 
 ## What does not
@@ -107,10 +107,12 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
 - **One stream** carries at most 1.25 MB that its reader has not taken, about 100 Mbit/s at a round trip of 100 ms.
 - **BBR instead of CUBIC.** Congestion control is ngtcp2's BBR, which keeps keys quick beside a stream. When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue.
+- **A proxy that refuses and hangs up** before the empty line that ends its answer is reported as having hung up; its status is lost.
+- **`iroh.Endpoint.Test` takes more than the real one:** any `max_packet`, a token in the clear and a proxy's `hello` without its empty line. `iroh.live.Live` refuses those with `Error.Invalid`.
 
 ### Proxies
 
-The packages read no proxy variables: `HTTPS_PROXY` and its like do nothing here, and without a word from you a relay is dialled directly. If a relay has to be reached through an HTTP proxy, say so in `iroh.Relay.proxy`: the proxy's host and port, whether it is spoken to over TLS, and in `hello` the whole CONNECT request it gets first, with a login if it wants one. The package sends that, waits for a 2xx and goes on inside the tunnel; any other answer comes back as `Event.RelayFailed`, with the reason as text and as data. Direct paths are UDP and go past the proxy.
+The packages read no proxy variables: `HTTPS_PROXY` and its like do nothing here, and without a word from you a relay is dialled directly. If a relay has to be reached through an HTTP proxy, say so in `iroh.Relay.proxy`: the proxy's host and port, whether it is spoken to over TLS, and in `hello` the whole CONNECT request it gets first, with a login if it wants one. The package sends that, waits for a 2xx and goes on inside the tunnel; anything else, also a proxy that cannot be reached or says nothing, comes back as `Event.RelayFailed`, with the reason as text and as data. Direct paths are UDP and go past the proxy.
 
 ```blood
 iroh.Relay {
