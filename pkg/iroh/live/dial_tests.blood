@@ -23,7 +23,7 @@ test "a dial finds the peer behind an address where nobody is and one where some
             up = iroh.Endpoint.next(a, 5)?
             if up != .None { break }
         }
-        assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false })
+        assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false, post_quantum: true })
         // What became of the other ways is nobody's business.
         assert both(a, b, 500, { at, e => at == a || e is .Closed { .. } })? == .None
     }
@@ -38,10 +38,23 @@ test "a dial that leads nowhere ends once" {
         assert both(a, other, 5_000, { _, _ => true })? is .Some(.Closed { conn: x, why: .Lost { .. } }) && x == conn
         assert both(a, other, 300, { _, _ => true })? == .None
 
-        // Its own word ends the dial, whatever else is still being tried.
-        let refused = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x19), direct: [quiet_port()?, wrong] }, "another/1")?
+        // The last one's word is what the app hears.
+        let refused = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x19), direct: [wrong] }, "another/1")?
         assert both(a, other, 5_000, { _, _ => true })? == .Some(.Closed { conn: refused, why: .NoProtocol })
         assert both(a, other, 300, { _, _ => true })? == .None
+    }
+}
+
+test "a stranger who refuses our protocol does not end the dial" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+        let stranger = bind_as(0x19, iroh.Config { alpns: ["h3"], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [iroh.Endpoint.address(stranger)?.direct[0], iroh.Endpoint.address(b)?.direct[0]] }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        // The stranger answers first.
+        assert both(a, stranger, 500, { _, _ => true })? == .None
+        let up = both(a, b, 5_000, { at, _ => at == a })?
+        assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false, post_quantum: true })
     }
 }
 

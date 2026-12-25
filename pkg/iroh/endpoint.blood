@@ -168,8 +168,9 @@ pub struct Stream {
 
 @derive(Eq, Show)
 pub enum Event {
-    /// A connection is up and `peer` has proved its id. `incoming` when the peer dialled.
-    Connected { conn: Conn, peer: EndpointId, alpn: str, incoming: bool },
+    /// A connection is up and `peer` has proved its id. `incoming` when the peer dialled. `post_quantum` when its keys come from
+    /// X25519 with ML-KEM-768, not from X25519 alone.
+    Connected { conn: Conn, peer: EndpointId, alpn: str, incoming: bool, post_quantum: bool },
     /// The peer opened a stream. It shows once the peer has written to it, not before.
     Opened { stream: Stream },
     /// There is something to read. Read until a read returns nothing, then it comes again for more.
@@ -180,7 +181,8 @@ pub enum Event {
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
     Moved { conn: Conn, direct: Option<std.sys.SocketAddr> },
-    /// This endpoint's own address changed. The relay is in it while connected.
+    /// This endpoint's own address changed. The relay is in it while connected, and our public address once somebody outside
+    /// has told us.
     Address(EndpointAddr),
     /// The relay refused us or went away. It is tried again. `proxy` is set when it was the proxy's fault, for whoever
     /// wants to say that in words of their own: all that fails before the proxy opened the tunnel, from looking up its name to
@@ -207,7 +209,8 @@ pub fn Event.is_of(e: Event, conn: Conn) -> bool {
 pub enum Close {
     /// The peer closed it, with its code and reason.
     ByPeer { code: u64, reason: str },
-    /// The peer does not speak the protocol we asked for: one of the two needs an update.
+    /// The peer does not speak the protocol we asked for: one of the two needs an update. Whoever says so has not proved its
+    /// id yet, so a dial first tries every other address, and ends with what the last one said.
     NoProtocol,
     /// Not reachable, not who we dialled, or silent for too long.
     Lost { why: str },

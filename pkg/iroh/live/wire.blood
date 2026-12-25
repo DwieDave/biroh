@@ -28,7 +28,7 @@ priv fn tls_broken(who: str, e: quic.Error) -> Broken {
 /// A context that trusts these authorities, in PEM, and nobody else. Reading a long list takes milliseconds, so an endpoint
 /// does that once for what it speaks.
 fn trust_only(pem: str, alpn: str) -> quic.ClientTlsCtx needs { quic.Native } fails { iroh.Error } {
-    quic.ClientTlsCtx.new(quic.ClientConfig { alpn: [alpn.clone()], ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }) catch { _ => fail .Invalid { why: "the roots are no certificates in PEM" } }
+    quic.ClientTlsCtx.new(quic.ClientConfig { alpn: [alpn.clone()], ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }) catch { _ => fail .Invalid { why: "the roots have to be certificates in PEM, each of them" } }
 }
 
 fn distrust(move trusted: Vec<quic.ClientTlsCtx>) needs { quic.Native } { std.Vec.drain_with(move trusted) { move t => t.close() } }

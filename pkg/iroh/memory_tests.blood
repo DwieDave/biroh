@@ -18,8 +18,8 @@ priv fn pair() -> (Binding, Conn, Binding, Conn) needs { Endpoint } fails { Erro
     let b = bound(2, listening())?
     let ours = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
     let up = Endpoint.next(a, 0)?
-    assert up == .Some(Event.Connected { conn: ours, peer: Endpoint.address(b)?.id, alpn: ALPN, incoming: false })
-    let .Some(.Connected { conn: theirs, peer, alpn, incoming }) = Endpoint.next(b, 0)? else { fail .Io { why: "nobody came" } }
+    assert up == .Some(Event.Connected { conn: ours, peer: Endpoint.address(b)?.id, alpn: ALPN, incoming: false, post_quantum: true })
+    let .Some(.Connected { conn: theirs, peer, alpn, incoming, .. }) = Endpoint.next(b, 0)? else { fail .Io { why: "nobody came" } }
     assert peer == Endpoint.address(a)?.id && alpn == ALPN && incoming
     (a, ours, b, theirs)
 }
@@ -145,7 +145,7 @@ test "relayed endpoints meet on a shared relay, and follow a change of it" {
         let .Some(.Address(moved)) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
         assert moved.relay == .Some("https://one.example/") && moved == Endpoint.address(b)?
         let conn = Endpoint.connect(a, moved, ALPN)?
-        assert Endpoint.next(a, 0)? == .Some(Event.Connected { conn, peer: moved.id, alpn: ALPN, incoming: false })
+        assert Endpoint.next(a, 0)? == .Some(Event.Connected { conn, peer: moved.id, alpn: ALPN, incoming: false, post_quantum: true })
     }
 }
 

@@ -236,3 +236,36 @@ test "who finished a handshake has its place before the next packet is looked at
         assert up == .Some(true)
     }
 }
+
+/// Through which relay a peer is answered when its first packet came by the first, then its second broken by another, and
+/// then whole by that one.
+priv fn answered_by(mut e: End) -> Vec<u64> needs { std.sys.Host, quic.Native } fails { quic.Error } {
+    let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let now = std.sys.Clock.now() - 100 * MILLI
+    let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), made_up(9), made_up(0), now)?
+    defer c.destroy()
+    let (first, second) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let _ = c.write_packet(mut first, now)?
+    let last = c.write_packet(mut second, now + MILLI)? - 1
+    let broken = std.bytes.Bytes.new()
+    broken.push_bytes(second.view_of()[0..last])
+    broken.push_byte(second.view_of()[last] ^ 1)
+    let (count, by): (u64, Vec<u64>) = (0, [])
+    for (packet, via) in [(first, 1u64), (broken, 2), (second, 2)] {
+        End.receive(mut e, packet.view_of(), .Some(id_of(5)), via, made_up(0), made_up(0), mut count, now + 2 * MILLI)
+        by.push(e.lines[0].via)
+    }
+    by
+}
+
+test "a relay cannot draw a connection to itself with a packet that is not the peer's" {
+    provide { std.sys.Host, quic.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()] }, 1)?
+        let by: Option<Vec<u64>> = try answered_by(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert by == .Some([1, 1, 2])
+    }
+}

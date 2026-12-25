@@ -49,6 +49,14 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, quic.Native, std
         defer caller.abort()
         let came = wait_for(b, { e => e is .Connected { .. } })?
         assert came is .Connected { incoming, .. } && incoming
+
+        // Without a relay it takes back where it was, and iroh's server takes a record that names nothing.
+        if !by_name {
+            iroh.Endpoint.set_relay(b, .None)?
+            for _ in 0..20 { if iroh.Endpoint.next(b, 50)? is .Some(event) { assert !(event is .LookupFailed { .. }) } }
+            let gone = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x33) }, NET)?
+            assert wait_for(a, { e => e.is_of(gone) })? is .Closed { why: .Lost { .. }, .. }
+        }
     }
     true
 }
@@ -100,6 +108,54 @@ test "a server that takes no records is told once, and asked again later each ti
         end_close(move e, now)
         assert dues == [SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND, 300 * SECOND] && silent && later
         assert events == [iroh.Event.LookupFailed { why: "HTTP 429" }] && same != 0 && changed == 0
+    }
+}
+
+priv enum Change { GivenUp, Away, SeenAt(std.sys.SocketAddr), Network }
+
+/// Whether an endpoint has something to tell its lookup server at once, and what, after its relay was up and `change` happened.
+priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointAddr>) needs { std.sys.Host, quic.Native } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let config = found_by("http://127.0.0.1:1/pkarr")
+    config.lookup = .Some(iroh.Lookup { url: "http://127.0.0.1:1/pkarr", direct })
+    config.relay = .Some(iroh.Relay { url: "http://127.0.0.1:2" })
+    let e = end_bind(key, config, 1)?
+    let now = 1_000 * SECOND
+    e.relay_up = true
+    e.tell_tick(now)
+    let _ = e.take_page(e.told.via, .Ok(reply_of(204, [])), now)
+    let s = State { ends: Vec.new_linear(), count: 1 }
+    s.ends.push_linear(move e)
+    match change {
+        .GivenUp => State.set_relay(mut s, iroh.Binding { raw: 1 }, .None) ?? (),
+        .Away => {
+            s.ends[0].relay_up = false
+            s.ends[0].tell_address()
+        },
+        .SeenAt(at) => s.ends[0].saw(0, at),
+        .Network => s.ends[0].network_changed(),
+    }
+    s.ends[0].tell_tick(now)
+    let (asks, said) = (s.ends[0].told.via != 0, s.ends[0].told.said.clone())
+    close_all(move s)
+    (asks, said)
+}
+
+test "the lookup server hears at once that a relay was given up, or that somebody sees us elsewhere" {
+    provide { std.sys.Host, quic.Native } {
+        let none = iroh.EndpointAddr { id: id_of(0x33) }
+        // Without anything left, too: what it has would name the old relay.
+        assert told_after(false, .GivenUp)? == (true, .Some(none))
+        let (asks, said) = told_after(true, .GivenUp)?
+        assert asks && said is .Some(x) && x.relay == .None && x.direct.len() == 1
+        // One that is only away for now is not taken back.
+        let (again, _) = told_after(false, .Away)?
+        assert !again
+        let outside = std.sys.SocketAddr.parse("192.0.2.1:9")?
+        let (sees, public) = told_after(true, .SeenAt(outside))?
+        assert sees && public is .Some(x) && x.direct[0] == outside && x.direct.len() == 2
+        assert !told_after(true, .Network)?.0
     }
 }
 

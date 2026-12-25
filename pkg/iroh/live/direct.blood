@@ -114,12 +114,16 @@ priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     all
 }
 
-priv fn send_offer(mut e: End, i: u64) needs { quic.Native, std.sys.Net } {
-    // What the reflector saw comes first: a machine with many interfaces fills the offer.
+/// Every address of ours. What the reflector saw comes first: a machine with many interfaces fills an offer.
+fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     let addrs: Vec<std.sys.SocketAddr> = []
     for s in e.socks.view_linear() { if s.seen is .Some(a) { addrs.push(a) } }
     for a in local_addrs(e) { if !addrs.contains(a) { addrs.push(a) } }
-    let message = iroh.Offer { key: e.lines[i].punch.key, addrs }.encode()
+    addrs
+}
+
+priv fn send_offer(mut e: End, i: u64) needs { quic.Native, std.sys.Net } {
+    let message = iroh.Offer { key: e.lines[i].punch.key, addrs: all_addrs(e) }.encode()
     e.lines[i].quic.send_datagram(message.view_of()) ?? ()
 }
 

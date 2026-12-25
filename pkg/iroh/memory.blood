@@ -123,8 +123,8 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str
         return conn
     }
     let peer = n.ends[from].addr.id
-    n.tell(conn, .Connected { conn, peer: to.id, alpn: alpn.clone(), incoming: false })
-    n.tell(conn.other(), .Connected { conn: conn.other(), peer, alpn: alpn.clone(), incoming: true })
+    n.tell(conn, .Connected { conn, peer: to.id, alpn: alpn.clone(), incoming: false, post_quantum: true })
+    n.tell(conn.other(), .Connected { conn: conn.other(), peer, alpn: alpn.clone(), incoming: true, post_quantum: true })
     conn
 }
 

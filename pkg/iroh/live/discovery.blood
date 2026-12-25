@@ -21,7 +21,8 @@ pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> Discover
     DiscoveryServer { quic: move server, addr }
 }
 
-/// Answers what has arrived, after waiting up to `timeout_ms` for something. Call it in a loop.
+/// Answers what has arrived, after waiting up to `timeout_ms` for something. Call it in a loop. It fails only when our own
+/// socket or poller does, never for what a client sent or where it is.
 pub fn DiscoveryServer.step(mut s: DiscoveryServer, timeout_ms: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
     s.quic.drive_once(timeout_ms) catch { e => fail of_quic(e) }
     while s.quic.next_event() is .Some(_) {}
@@ -90,13 +91,20 @@ priv fn End.send_scout(mut e: End, i: u64, now: u64) needs { quic.Native, std.sy
 }
 
 /// Takes in what the host at `from` says to socket `i`.
-fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, now: u64) needs { quic.Native } {
+fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, now: u64) needs { quic.Native, std.sys.Net } {
     let near = e.socks[i].near
     if (try e.socks[i].scout[0].read_packet(packet, near, from, now)) is .Err(_) { return drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
     if e.socks[i].scout[0].seen_at() is .Some(at) {
         let at = unmapped(at)
-        if at.is_v4() == near.is_v4() { e.socks[i].seen = .Some(at) }
+        if at.is_v4() == near.is_v4() { e.saw(i, at) }
     }
+}
+
+/// Somebody outside sees the packets of socket `i` come from `at`.
+fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr) needs { std.sys.Net } {
+    if e.socks[i].seen == .Some(at) { return }
+    e.socks[i].seen = .Some(at)
+    e.tell_address()
 }
 
 /// A host that listens for IPv6 and IPv4 at once sees `::ffff:192.0.2.1`.

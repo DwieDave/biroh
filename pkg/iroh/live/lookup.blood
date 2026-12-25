@@ -62,8 +62,11 @@ priv fn End.says(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
 /// Our address is another now: the app hears of it, and the server if it makes a difference there.
 fn End.tell_address(mut e: End) needs { std.sys.Net } {
     e.events.push(.Address(e.address()))
-    if e.told.due != NEVER && e.told.said != .Some(e.says()) { e.told.due = 0 }
+    e.retell()
 }
+
+/// The server hears of us at once if what it was told last is not so any more.
+fn End.retell(mut e: End) needs { std.sys.Net } { if e.told.due != NEVER && e.told.said != .Some(e.says()) { e.told.due = 0 } }
 
 /// Brings our record to the server when that is due.
 fn End.tell_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Clock } {
@@ -73,7 +76,8 @@ fn End.tell_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys
     e.told.due = now + AGAIN_TOLD_NS
     let addr = e.says()
     e.told.said = .Some(addr.clone())
-    if addr.relay == .None && addr.direct.is_empty() { return }
+    // Nothing to say. But whoever gave up its relay takes back what it said, and one that is only away for now does not.
+    if addr.relay == .None && addr.direct.is_empty() && (e.told.micros == 0 || !e.ours.is_empty()) { return }
     // Never the same twice, also if the clock was set back.
     e.told.micros = std.num.max(std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000, e.told.micros + 1)
     let record = std.bytes.Bytes.new()

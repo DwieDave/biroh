@@ -196,11 +196,3 @@ fn End.drop_ways(mut e: End, raw: u64) needs { quic.Native } {
     e.seeks.retain() { s => s.raw != raw }
     while e.lines.view_linear().find_index({ l => l.raw == raw && !l.up }) is .Some(i) { e.drop_line(i, .None) }
 }
-
-/// Line `i` failed. Other ways of its dial go on, unless this is the peer's own word.
-fn End.lose(mut e: End, i: u64, why: iroh.Close) needs { quic.Native } {
-    let (raw, incoming) = (e.lines[i].raw, e.lines[i].incoming)
-    if incoming || why is .Lost { .. } || e.find(raw) is .Some(_) { return e.drop_line(i, .Some(why.clone())) }
-    e.drop_ways(raw)
-    e.events.push(.Closed { conn: iroh.Conn { raw }, why: why.clone() })
-}

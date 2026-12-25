@@ -157,7 +157,7 @@ priv fn dial(by: By, classic: bool) -> bool needs { std.sys.Host, quic.Native, s
 
         let conn = iroh.Endpoint.connect(at, to, NET)?
         let up = wait_for(at, { e => e.is_of(conn) })?
-        assert up == .Connected { conn, peer: id, alpn: NET.clone(), incoming: false }
+        assert up == .Connected { conn, peer: id, alpn: NET.clone(), incoming: false, post_quantum: !classic }
         assert echo(at, conn, "hello from blood")? == "hello from blood"
         let long = std.text.repeat("0123456789abcdef", 6_000)
         assert echo(at, conn, long)? == long
@@ -176,7 +176,7 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
     let caller = spawn(path, args)?
     defer caller.abort()
     let up = wait_for(at, { e => e is .Connected { .. } })?
-    assert up is .Connected { incoming: true, .. }
+    assert up is .Connected { incoming: true, post_quantum, .. } && post_quantum != how.contains("--classic")
     let opened = wait_for(at, { e => e is .Opened { .. } })?
     if opened is .Opened { stream } {
         let got = std.bytes.Bytes.new()
@@ -209,6 +209,19 @@ priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, quic.
     let config = iroh.Config { alpns: [NET.clone()] }
     if relayed { config.relay = .Some(iroh.Relay { url: url.clone() }) } else { config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?) }
     provide { Live } {
+        if classic {
+            let strict = config.clone()
+            strict.key_exchange = .PostQuantumOnly
+            let at = bind_as(0x33, strict)?
+            let here = iroh.Endpoint.address(at)?
+            let caller = spawn(path, ["connect", std.text.show(here.id), "--addr", here.direct[0].text(), "--classic"])?
+            defer caller.abort()
+            for _ in 0..20 { assert iroh.Endpoint.next(at, 100)? == .None }
+            let seen = std.bytes.Bytes.new()
+            let got: Option<str> = try said(mut caller, mut seen, "connected")
+            assert got == .None
+            iroh.Endpoint.close(at)?
+        }
         let at = bind_as(0x33, config)?
         if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
         let how: Vec<str> = if relayed { ["--relay", url.clone()] } else { ["--addr", iroh.Endpoint.address(at)?.direct[0].text()] }
