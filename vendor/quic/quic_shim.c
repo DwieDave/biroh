@@ -124,6 +124,7 @@ typedef struct {
     uint64_t max_datagram_frame_size;
     uint64_t keep_alive_ns;
     uint64_t handshake_timeout_ns;
+    uint64_t max_stream_window;
     uint32_t cc_algo; /* 0 = Reno, 1 = Cubic, 2 = BBR */
     uint32_t grease_quic_bit;
     uint32_t allow_migration;
@@ -1115,6 +1116,9 @@ typedef struct {
     uint32_t alpn_failed;
     uint64_t max_tx_udp_payload_size;
     uint64_t max_stream_tx_buf;
+    /* What that starts with and how far it may grow. See bq_fit_tx_buf. */
+    uint64_t least_stream_tx_buf;
+    uint64_t most_stream_tx_buf;
     uint64_t next_dgram_id;
 
     /* The longest packet for now, and when to try the next longer one. See bq_fit_len. */
@@ -1663,6 +1667,13 @@ static int bq_acked_stream_data_offset_cb(
     return 0;
 }
 
+/* What a stream may hold to send: twice what may be under way, so that as much again is there when that is acknowledged. */
+static void bq_fit_tx_buf(bq_conn *c, uint64_t cwnd) {
+    if (c->most_stream_tx_buf <= c->least_stream_tx_buf) return;
+    uint64_t room = cwnd < c->most_stream_tx_buf / 2 ? 2 * cwnd : c->most_stream_tx_buf;
+    c->max_stream_tx_buf = room > c->least_stream_tx_buf ? room : c->least_stream_tx_buf;
+}
+
 static int bq_extend_max_stream_data_cb(
     ngtcp2_conn *conn,
     int64_t stream_id,
@@ -1879,9 +1890,9 @@ static int bq_apply_settings_and_params(
     if (cfg->handshake_timeout_ns > 0) {
         settings->handshake_timeout = cfg->handshake_timeout_ns;
     }
-    /* No auto-tuning: what may wait to be read is what the config says. */
+    /* What may wait to be read: a stream's grows as far as the config says, the connection's not at all. */
     settings->max_window = 0;
-    settings->max_stream_window = 0;
+    settings->max_stream_window = cfg->max_stream_window;
 
     ngtcp2_transport_params_default(params);
     params->max_idle_timeout = cfg->max_idle_timeout_ns;
@@ -1950,6 +1961,8 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote, 
     c->max_stream_tx_buf = cfg->initial_max_stream_data_bidi_local;
     if (c->max_stream_tx_buf < 256u * 1024u) c->max_stream_tx_buf = 256u * 1024u;
     if (c->max_stream_tx_buf > BQ_MAX_TX_BUF_PER_STREAM) c->max_stream_tx_buf = BQ_MAX_TX_BUF_PER_STREAM;
+    c->least_stream_tx_buf = c->max_stream_tx_buf;
+    c->most_stream_tx_buf = cfg->max_stream_window;
 
     if (bq_addr_to_sockaddr(local, &c->local_ss, &c->local_len) != 0 ||
         bq_addr_to_sockaddr(remote, &c->remote_ss, &c->remote_len) != 0) {
@@ -2421,6 +2434,7 @@ int32_t blood_quic_conn_read_pkt(
         if (ci_after.pkt_recv == ci_before.pkt_recv) {
             return BQ_ERR_DISCARD;
         }
+        bq_fit_tx_buf(c, ci_after.cwnd);
         if (c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
             bq_wake_blocked_streams(c);
         }
@@ -3725,6 +3739,12 @@ int32_t blood_quic_conn_recv_udp_batch(
             }
             return bq_map_ngtcp2_err(rv);
         }
+    }
+    if (*read_out > 0) {
+        ngtcp2_conn_info ci;
+        memset(&ci, 0, sizeof(ci));
+        ngtcp2_conn_get_conn_info2(c->conn, &ci);
+        bq_fit_tx_buf(c, ci.cwnd);
     }
     if (*read_out > 0 && c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
         bq_wake_blocked_streams(c);

@@ -227,6 +227,9 @@ pub struct TransportConfig {
     pub grease_quic_bit: bool = true,
     /// Server: lets the client move the connection to another path (`Connection.migrate`).
     pub allow_migration: bool = false,
+    /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
+    /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start: never.
+    pub max_stream_window: u64 = 0u64,
 }
 
 /// Client TLS + QUIC configuration.
@@ -374,6 +377,7 @@ priv fn validate_transport_config(cfg: TransportConfig) fails { Error } {
         || cfg.initial_max_stream_data_bidi_local > MAX_VARINT
         || cfg.initial_max_stream_data_bidi_remote > MAX_VARINT
         || cfg.initial_max_stream_data_uni > MAX_VARINT
+        || cfg.max_stream_window > MAX_VARINT
         || cfg.initial_max_streams_bidi > (1u64 << 60u64)
         || cfg.initial_max_streams_uni > (1u64 << 60u64)
     {

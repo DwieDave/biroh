@@ -87,7 +87,7 @@ priv linear struct End {
     raw: u64,
     key: iroh.SecretKey,
     alpns: Vec<str>,
-    max_packet: u64,
+    transport: quic.TransportConfig,
     tls: quic.ServerTlsCtx,
     /// What our Retry packets are made with.
     retry: [u8; 32],
@@ -120,20 +120,21 @@ priv linear struct End {
 
 priv struct State { ends: Vec<End>, count: u64 }
 
-/// How much of one stream may wait to be read, as much as iroh allows: 100 Mbit/s over 100 ms. And how many
+/// How much of one stream may wait to be read at first, as much as iroh allows: 100 Mbit/s over 100 ms. And how many
 /// streams a peer may have open.
 priv const STREAM_ROOM: u64 = 1_250_000
 priv const MAX_STREAMS: u64 = 128
 
-/// BBR (v3), since it sends as fast as the path carries and hardly fills a queue there. CUBIC, iroh's choice, fills it up to a
+/// BBR (v3) unless the config says otherwise, since it sends as fast as the path carries and hardly fills a queue there. CUBIC, iroh's choice, fills it up to a
 /// stream's room: whoever types beside a file waits for all of that, 0.4 s at 20 Mbit/s. Its price: where the round
 /// trip grows while the address stays, as when a VPN comes up or a peer behind the relay changes networks, BBR is slow
 /// for about 10 s: it takes the shortest one of the last 10 s as the path's. From 2 to 40 ms: a thirtieth of the speed.
-priv fn transport(max_packet: u64) -> quic.TransportConfig {
+priv fn transport(config: iroh.Config) -> quic.TransportConfig {
     quic.TransportConfig {
-        congestion_control: .Bbr, max_udp_payload_size: max_packet, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM, initial_max_stream_data_bidi_remote: STREAM_ROOM,
+        congestion_control: match config.congestion { .Bbr => .Bbr, .Cubic => .Cubic }
+        max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' streams at once, so that those nobody reads never stop the others.
-        initial_max_streams_bidi: MAX_STREAMS, initial_max_data: 2 * MAX_STREAMS * STREAM_ROOM,
+        initial_max_streams_bidi: MAX_STREAMS, initial_max_data: 2 * MAX_STREAMS * config.max_stream_window,
     }
 }
 
@@ -195,7 +196,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let e = End {
-        raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), max_packet: config.max_packet, tls: move tls, retry,
+        raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: transport(config), tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
         links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), events: [], burst: [], used: 0, more: false, flood: false,
     }
@@ -353,7 +354,7 @@ priv fn End.start(e: End, peer: iroh.EndpointId, route: Route, alpn: str, raw: u
     defer std.crypto.Wipe.wipe_in_place(mut seed)
     let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()]), peer.to_bytes()) catch { q => fail of_quic(q) }
     defer tls.close()
-    quic.Connection.client_with_tls(tls, "", transport(e.max_packet), near, far, now) catch { q => fail of_quic(q) }
+    quic.Connection.client_with_tls(tls, "", e.transport, near, far, now) catch { q => fail of_quic(q) }
 }
 
 priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now: u64) -> iroh.Conn
@@ -459,12 +460,12 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, near: st
     let known = from != .None
     if !known && head.token_len > 0 {
         if !e.has_room(from, far, true) { return }
-        let back = try quic.Connection.server_after_retry(e.retry, e.tls, packet, transport(e.max_packet), near, far, now)
+        let back = try quic.Connection.server_after_retry(e.retry, e.tls, packet, e.transport, near, far, now)
         if move back is .Ok(c) { return e.accept(move c, head.dcid, from, near, far, true, count, now) }
     }
     if e.has_room(from, far, known) {
         let (a, b) = if known { (made_up(0), made_up(count)) } else { (near, far) }
-        let made = try quic.Connection.server_with_tls(e.tls, packet, transport(e.max_packet), a, b, now)
+        let made = try quic.Connection.server_with_tls(e.tls, packet, e.transport, a, b, now)
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, a, far, known, count, now) }
     } else if !known {
         let retry = std.bytes.Bytes.new()

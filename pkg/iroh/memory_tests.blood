@@ -167,6 +167,7 @@ test "the test layer refuses what a real endpoint refuses" {
             assert (try Endpoint.set_relay(at, .Some(relay.clone()))) == .Err(no)
         }
         for max_packet in [1_199u64, 8_941] { assert (try bound(2, Config { alpns: [ALPN], max_packet })) is .Err(.Invalid { .. }) }
+        for max_stream_window in [1_249_999u64, 1_000_000_001] { assert (try bound(2, Config { alpns: [ALPN], max_stream_window })) is .Err(.Invalid { .. }) }
         Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
     }
 }

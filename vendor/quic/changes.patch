@@ -273,7 +273,7 @@ index 134ce6a..d87efe9 100644
  pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { Native } fails { Error } {
      let rc = Native.conn_key_update(c.ptr, now_ns)
 diff --git a/pkg/quic/ffi.blood b/pkg/quic/ffi.blood
-index 2762a47..18c9562 100644
+index 2762a47..f237b53 100644
 --- a/pkg/quic/ffi.blood
 +++ b/pkg/quic/ffi.blood
 @@ -41,7 +41,7 @@ priv const BQ_EV_CONNECTION_CLOSED: u32 = 9u32
@@ -285,8 +285,11 @@ index 2762a47..18c9562 100644
  @repr(C)
  priv struct RawAddr {
      ip: [u8; 16],
-@@ -66,6 +66,8 @@ priv struct RawTransportCfg {
+@@ -64,8 +64,11 @@ priv struct RawTransportCfg {
+     max_datagram_frame_size: u64,
+     keep_alive_ns: u64,
      handshake_timeout_ns: u64,
++    max_stream_window: u64,
      cc_algo: u32,
      grease_quic_bit: u32,
 +    allow_migration: u32,
@@ -294,7 +297,7 @@ index 2762a47..18c9562 100644
  }
  
  @repr(C)
-@@ -161,8 +163,52 @@ pub shareable extern service Native {
+@@ -161,8 +164,52 @@ pub shareable extern service Native {
          mut err_len: std.ffi.CSize,
      ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_tls_server_new"
  
@@ -347,7 +350,7 @@ index 2762a47..18c9562 100644
      priv fn conn_client_new(
          tls_ctx: std.ffi.MutPtr<u8>,
          server_name: [u8],
-@@ -186,6 +232,27 @@ pub shareable extern service Native {
+@@ -186,6 +233,27 @@ pub shareable extern service Native {
          mut err_len: std.ffi.CSize,
      ) -> Option<std.ffi.MutPtr<u8>> = "blood_quic_conn_server_new"
  
@@ -375,7 +378,7 @@ index 2762a47..18c9562 100644
      priv fn conn_free(conn: std.ffi.MutPtr<u8>) = "blood_quic_conn_free"
  
      priv fn conn_read_pkt(
-@@ -238,6 +305,8 @@ pub shareable extern service Native {
+@@ -238,6 +306,8 @@ pub shareable extern service Native {
  
      priv fn conn_remote_addr(conn: std.ffi.MutPtr<u8>, mut out: RawAddr) -> i32 = "blood_quic_conn_remote_addr"
  
@@ -384,7 +387,7 @@ index 2762a47..18c9562 100644
      priv fn conn_key_update(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "blood_quic_conn_key_update"
  
      priv fn conn_scids(
-@@ -319,6 +388,15 @@ pub shareable extern service Native {
+@@ -319,6 +389,15 @@ pub shareable extern service Native {
          mut written_out: std.ffi.CSize,
      ) -> i32 = "blood_quic_write_version_neg"
  
@@ -400,7 +403,7 @@ index 2762a47..18c9562 100644
      priv fn tune_udp_fd(fd: i32, buf_bytes: u32) -> i32 = "blood_quic_tune_udp_fd"
  
      priv fn udp_send_batch(
-@@ -340,6 +418,25 @@ pub shareable extern service Native {
+@@ -340,6 +419,25 @@ pub shareable extern service Native {
          mut recv_out: std.ffi.CSize,
      ) -> i32 = "blood_quic_udp_recv_batch"
  
@@ -426,8 +429,11 @@ index 2762a47..18c9562 100644
      priv fn conn_recv_udp_batch(
          fd: i32,
          conn: std.ffi.MutPtr<u8>,
-@@ -405,6 +502,8 @@ priv fn raw_transport_cfg(cfg: TransportConfig) -> RawTransportCfg {
+@@ -403,8 +501,11 @@ priv fn raw_transport_cfg(cfg: TransportConfig) -> RawTransportCfg {
+         max_datagram_frame_size: dgram_max,
+         keep_alive_ns: cfg.keep_alive_ms * 1_000_000u64,
          handshake_timeout_ns: cfg.handshake_timeout_ms * 1_000_000u64,
++        max_stream_window: cfg.max_stream_window,
          cc_algo,
          grease_quic_bit: if cfg.grease_quic_bit { 1u32 } else { 0u32 },
 +        allow_migration: if cfg.allow_migration { 1u32 } else { 0u32 },
@@ -604,7 +610,7 @@ index 0000000..d55545a
 +    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
 +}
 diff --git a/pkg/quic/quic_shim.c b/pkg/quic/quic_shim.c
-index fb4aa4f..2690c9d 100644
+index fb4aa4f..0ef96a0 100644
 --- a/pkg/quic/quic_shim.c
 +++ b/pkg/quic/quic_shim.c
 @@ -17,9 +17,14 @@
@@ -639,8 +645,11 @@ index fb4aa4f..2690c9d 100644
  #define BQ_CHUNK_SMALL            4096u
  #define BQ_CHUNK_MED              16384u
  #define BQ_CHUNK_LARGE            65536u
-@@ -118,6 +126,8 @@ typedef struct {
+@@ -116,8 +124,11 @@ typedef struct {
+     uint64_t max_datagram_frame_size;
+     uint64_t keep_alive_ns;
      uint64_t handshake_timeout_ns;
++    uint64_t max_stream_window;
      uint32_t cc_algo; /* 0 = Reno, 1 = Cubic, 2 = BBR */
      uint32_t grease_quic_bit;
 +    uint32_t allow_migration;
@@ -648,7 +657,7 @@ index fb4aa4f..2690c9d 100644
  } bq_transport_cfg;
  
  typedef struct {
-@@ -320,6 +330,9 @@ typedef struct {
+@@ -320,6 +331,9 @@ typedef struct {
      _Atomic uint64_t refs;
      uint32_t is_server;
      uint32_t verify_peer;
@@ -658,7 +667,7 @@ index fb4aa4f..2690c9d 100644
  } bq_tls_ctx;
  
  static bq_tls_ctx *bq_tls_retain(bq_tls_ctx *ctx) {
-@@ -487,6 +500,19 @@ void *blood_quic_tls_client_new(
+@@ -487,6 +501,19 @@ void *blood_quic_tls_client_new(
                  free(ctx);
                  return NULL;
              }
@@ -678,7 +687,7 @@ index fb4aa4f..2690c9d 100644
          }
      } else {
          SSL_CTX_set_verify(ctx->ssl_ctx, SSL_VERIFY_NONE, NULL);
-@@ -621,10 +647,399 @@ fail:
+@@ -621,10 +648,399 @@ fail:
      return NULL;
  }
  
@@ -1078,7 +1087,7 @@ index fb4aa4f..2690c9d 100644
  /* -------------------------------------------------------------------------- */
  /* Fixed-address chunk pool, streams, datagrams, events                       */
  /* -------------------------------------------------------------------------- */
-@@ -653,6 +1068,8 @@ typedef struct bq_stream {
+@@ -653,6 +1069,8 @@ typedef struct bq_stream {
      uint32_t tx_send_pos;
      size_t tx_unacked;
      size_t tx_unsent;
@@ -1087,8 +1096,13 @@ index fb4aa4f..2690c9d 100644
  
      /* RX chunk queue */
      bq_chunk *rx_head;
-@@ -700,6 +1117,16 @@ typedef struct {
+@@ -698,8 +1116,21 @@ typedef struct {
+     uint32_t alpn_failed;
+     uint64_t max_tx_udp_payload_size;
      uint64_t max_stream_tx_buf;
++    /* What that starts with and how far it may grow. See bq_fit_tx_buf. */
++    uint64_t least_stream_tx_buf;
++    uint64_t most_stream_tx_buf;
      uint64_t next_dgram_id;
  
 +    /* The longest packet for now, and when to try the next longer one. See bq_fit_len. */
@@ -1104,7 +1118,7 @@ index fb4aa4f..2690c9d 100644
      /* Path storage */
      struct sockaddr_storage local_ss;
      socklen_t local_len;
-@@ -979,6 +1406,7 @@ static void bq_stream_free_tx(bq_conn *c, bq_stream *s) {
+@@ -979,6 +1410,7 @@ static void bq_stream_free_tx(bq_conn *c, bq_stream *s) {
      s->tx_send_pos = 0;
      s->tx_unacked = 0;
      s->tx_unsent = 0;
@@ -1112,7 +1126,7 @@ index fb4aa4f..2690c9d 100644
  }
  
  static size_t bq_stream_free_rx(bq_conn *c, bq_stream *s) {
-@@ -1208,6 +1636,7 @@ static int bq_acked_stream_data_offset_cb(
+@@ -1208,6 +1640,7 @@ static int bq_acked_stream_data_offset_cb(
      size_t rem = (size_t)datalen;
      if (rem > s->tx_unacked) rem = s->tx_unacked;
      s->tx_unacked -= rem;
@@ -1120,7 +1134,21 @@ index fb4aa4f..2690c9d 100644
  
      while (rem > 0 && s->tx_head) {
          bq_chunk *ch = s->tx_head;
-@@ -1416,6 +1845,9 @@ static int bq_recv_datagram_cb(
+@@ -1234,6 +1667,13 @@ static int bq_acked_stream_data_offset_cb(
+     return 0;
+ }
+ 
++/* What a stream may hold to send: twice what may be under way, so that as much again is there when that is acknowledged. */
++static void bq_fit_tx_buf(bq_conn *c, uint64_t cwnd) {
++    if (c->most_stream_tx_buf <= c->least_stream_tx_buf) return;
++    uint64_t room = cwnd < c->most_stream_tx_buf / 2 ? 2 * cwnd : c->most_stream_tx_buf;
++    c->max_stream_tx_buf = room > c->least_stream_tx_buf ? room : c->least_stream_tx_buf;
++}
++
+ static int bq_extend_max_stream_data_cb(
+     ngtcp2_conn *conn,
+     int64_t stream_id,
+@@ -1416,6 +1856,9 @@ static int bq_recv_datagram_cb(
      return 0;
  }
  
@@ -1130,7 +1158,7 @@ index fb4aa4f..2690c9d 100644
  static int bq_apply_settings_and_params(
      ngtcp2_settings *settings,
      ngtcp2_transport_params *params,
-@@ -1436,16 +1868,20 @@ static int bq_apply_settings_and_params(
+@@ -1436,16 +1879,20 @@ static int bq_apply_settings_and_params(
      if (max_tx < NGTCP2_MAX_UDP_PAYLOAD_SIZE) max_tx = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
      if (max_tx > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE) max_tx = NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE;
      settings->max_tx_udp_payload_size = max_tx;
@@ -1152,13 +1180,13 @@ index fb4aa4f..2690c9d 100644
 -    uint64_t max_swin = cfg->initial_max_stream_data_bidi_local * 2u;
 -    if (max_swin < 16u * 1024u * 1024u) max_swin = 16u * 1024u * 1024u;
 -    settings->max_stream_window = max_swin;
-+    /* No auto-tuning: what may wait to be read is what the config says. */
++    /* What may wait to be read: a stream's grows as far as the config says, the connection's not at all. */
 +    settings->max_window = 0;
-+    settings->max_stream_window = 0;
++    settings->max_stream_window = cfg->max_stream_window;
  
      ngtcp2_transport_params_default(params);
      params->max_idle_timeout = cfg->max_idle_timeout_ns;
-@@ -1462,7 +1898,7 @@ static int bq_apply_settings_and_params(
+@@ -1462,7 +1909,7 @@ static int bq_apply_settings_and_params(
          params->max_datagram_frame_size = cfg->max_datagram_frame_size;
      }
      if (is_server) {
@@ -1167,7 +1195,7 @@ index fb4aa4f..2690c9d 100644
          if (RAND_bytes(params->stateless_reset_token, NGTCP2_STATELESS_RESET_TOKENLEN) != 1) {
              params->stateless_reset_token_present = 0;
              return -1;
-@@ -1510,6 +1946,7 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote,
+@@ -1510,9 +1957,12 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote,
      c->max_tx_udp_payload_size = cfg->max_udp_payload_size >= NGTCP2_MAX_UDP_PAYLOAD_SIZE
          ? cfg->max_udp_payload_size
          : NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -1175,7 +1203,12 @@ index fb4aa4f..2690c9d 100644
      c->max_stream_tx_buf = cfg->initial_max_stream_data_bidi_local;
      if (c->max_stream_tx_buf < 256u * 1024u) c->max_stream_tx_buf = 256u * 1024u;
      if (c->max_stream_tx_buf > BQ_MAX_TX_BUF_PER_STREAM) c->max_stream_tx_buf = BQ_MAX_TX_BUF_PER_STREAM;
-@@ -1578,6 +2015,20 @@ void blood_quic_conn_free(void *ptr) {
++    c->least_stream_tx_buf = c->max_stream_tx_buf;
++    c->most_stream_tx_buf = cfg->max_stream_window;
+ 
+     if (bq_addr_to_sockaddr(local, &c->local_ss, &c->local_len) != 0 ||
+         bq_addr_to_sockaddr(remote, &c->remote_ss, &c->remote_len) != 0) {
+@@ -1578,6 +2028,20 @@ void blood_quic_conn_free(void *ptr) {
      free(c);
  }
  
@@ -1196,7 +1229,7 @@ index fb4aa4f..2690c9d 100644
  void *blood_quic_conn_client_new(
      void *tls_ctx_ptr,
      const uint8_t *server_name,
-@@ -1614,36 +2065,10 @@ void *blood_quic_conn_client_new(
+@@ -1614,36 +2078,10 @@ void *blood_quic_conn_client_new(
      SSL_set_app_data(c->ssl, &c->conn_ref);
      SSL_set_connect_state(c->ssl);
  
@@ -1237,7 +1270,7 @@ index fb4aa4f..2690c9d 100644
      }
  
      if (ngtcp2_crypto_ossl_configure_client_session(c->ssl) != 0) {
-@@ -1714,7 +2139,10 @@ void *blood_quic_conn_client_new(
+@@ -1714,7 +2152,10 @@ void *blood_quic_conn_client_new(
      return c;
  }
  
@@ -1249,7 +1282,7 @@ index fb4aa4f..2690c9d 100644
      void *tls_ctx_ptr,
      const uint8_t *initial_pkt,
      size_t initial_len,
-@@ -1758,6 +2186,14 @@ void *blood_quic_conn_server_new(
+@@ -1758,6 +2199,14 @@ void *blood_quic_conn_server_new(
          bq_set_err(err_buf, err_cap, err_len, "invalid address or out of memory");
          return NULL;
      }
@@ -1264,7 +1297,7 @@ index fb4aa4f..2690c9d 100644
  
      c->ssl = SSL_new(tctx->ssl_ctx);
      if (!c->ssl) {
-@@ -1798,8 +2234,15 @@ void *blood_quic_conn_server_new(
+@@ -1798,8 +2247,15 @@ void *blood_quic_conn_server_new(
          return NULL;
      }
      settings.rand_ctx.native_handle = c;
@@ -1281,7 +1314,7 @@ index fb4aa4f..2690c9d 100644
  
      ngtcp2_path path;
      path.local.addr = (struct sockaddr *)&c->local_ss;
-@@ -1860,6 +2303,72 @@ void *blood_quic_conn_server_new(
+@@ -1860,6 +2316,72 @@ void *blood_quic_conn_server_new(
      return c;
  }
  
@@ -1354,7 +1387,7 @@ index fb4aa4f..2690c9d 100644
  /* -------------------------------------------------------------------------- */
  /* Packet pump (read, write, batch write, expiry, close)                      */
  /* -------------------------------------------------------------------------- */
-@@ -1899,6 +2408,7 @@ int32_t blood_quic_conn_read_pkt(
+@@ -1899,6 +2421,7 @@ int32_t blood_quic_conn_read_pkt(
      memset(&ci_before, 0, sizeof(ci_before));
      ngtcp2_conn_get_conn_info2(c->conn, &ci_before);
  
@@ -1362,7 +1395,15 @@ index fb4aa4f..2690c9d 100644
      int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, pkt_len, now_ns);
      if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
      if (rv == NGTCP2_ERR_DISCARD_PKT) {
-@@ -1927,6 +2437,50 @@ int32_t blood_quic_conn_read_pkt(
+@@ -1911,6 +2434,7 @@ int32_t blood_quic_conn_read_pkt(
+         if (ci_after.pkt_recv == ci_before.pkt_recv) {
+             return BQ_ERR_DISCARD;
+         }
++        bq_fit_tx_buf(c, ci_after.cwnd);
+         if (c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
+             bq_wake_blocked_streams(c);
+         }
+@@ -1927,6 +2451,50 @@ int32_t blood_quic_conn_read_pkt(
      return bq_map_ngtcp2_err(rv);
  }
  
@@ -1413,7 +1454,7 @@ index fb4aa4f..2690c9d 100644
  static int32_t bq_write_one_pkt(
      bq_conn *c,
      uint8_t *out,
-@@ -1945,6 +2499,7 @@ static int32_t bq_write_one_pkt(
+@@ -1945,6 +2513,7 @@ static int32_t bq_write_one_pkt(
      if (pkt_cap > c->max_tx_udp_payload_size) {
          pkt_cap = (size_t)c->max_tx_udp_payload_size;
      }
@@ -1421,7 +1462,7 @@ index fb4aa4f..2690c9d 100644
      if (pkt_cap < NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
          return BQ_ERR_BUF_TOO_SMALL;
      }
-@@ -2082,6 +2637,7 @@ static int32_t bq_write_one_pkt(
+@@ -2082,6 +2651,7 @@ static int32_t bq_write_one_pkt(
          if (wdatalen >= 0 && sends_fin && s->tx_unsent == 0) {
              s->tx_fin_sent = 1;
          }
@@ -1429,7 +1470,7 @@ index fb4aa4f..2690c9d 100644
  
          if (nwrite == NGTCP2_ERR_WRITE_MORE) {
              coalescing = 1;
-@@ -2153,6 +2709,7 @@ int32_t blood_quic_conn_write_pkt(
+@@ -2153,6 +2723,7 @@ int32_t blood_quic_conn_write_pkt(
      if (!c || !c->conn || !out || !written_out) return BQ_ERR_INVALID_ARG;
      *written_out = 0;
      if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
@@ -1437,7 +1478,7 @@ index fb4aa4f..2690c9d 100644
      int32_t rv = bq_write_one_pkt(c, out, out_cap, now_ns, written_out, NULL);
      if (bq_transport_error(c) != BQ_OK) {
          *written_out = 0;
-@@ -2185,6 +2742,7 @@ int32_t blood_quic_conn_write_batch(
+@@ -2185,6 +2756,7 @@ int32_t blood_quic_conn_write_batch(
      *bytes_out = 0;
      if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
      if (max_pkts == 0) return BQ_OK;
@@ -1445,7 +1486,7 @@ index fb4aa4f..2690c9d 100644
  
      size_t used = 0;
      size_t count = 0;
-@@ -2228,6 +2786,13 @@ int32_t blood_quic_conn_write_batch(
+@@ -2228,6 +2800,13 @@ int32_t blood_quic_conn_write_batch(
      return BQ_OK;
  }
  
@@ -1459,7 +1500,7 @@ index fb4aa4f..2690c9d 100644
  uint64_t blood_quic_conn_expiry(void *ptr) {
      bq_conn *c = (bq_conn *)ptr;
      if (!c || !c->conn) return UINT64_MAX;
-@@ -2270,7 +2835,13 @@ int32_t blood_quic_conn_close(
+@@ -2270,7 +2849,13 @@ int32_t blood_quic_conn_close(
      }
      ngtcp2_ccerr ccerr;
      ngtcp2_ccerr_default(&ccerr);
@@ -1474,7 +1515,7 @@ index fb4aa4f..2690c9d 100644
  
      ngtcp2_path_storage ps;
      ngtcp2_path_storage_zero(&ps);
-@@ -2401,6 +2972,24 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
+@@ -2401,6 +2986,24 @@ int32_t blood_quic_conn_remote_addr(void *ptr, bq_addr *out) {
      return out->family != 0 ? BQ_OK : BQ_ERR_INVALID_STATE;
  }
  
@@ -1499,7 +1540,7 @@ index fb4aa4f..2690c9d 100644
  int32_t blood_quic_conn_key_update(void *ptr, uint64_t now_ns) {
      bq_conn *c = (bq_conn *)ptr;
      if (!c || !c->conn) return BQ_ERR_INVALID_ARG;
-@@ -2790,6 +3379,35 @@ int32_t blood_quic_write_version_neg(
+@@ -2790,6 +3393,35 @@ int32_t blood_quic_write_version_neg(
      return BQ_OK;
  }
  
@@ -1535,7 +1576,7 @@ index fb4aa4f..2690c9d 100644
  int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
      if (fd < 0) return BQ_ERR_INVALID_ARG;
      int sz = (buf_bytes > (uint32_t)INT_MAX) ? INT_MAX : (int)buf_bytes;
-@@ -2803,6 +3421,47 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
+@@ -2803,6 +3435,47 @@ int32_t blood_quic_tune_udp_fd(int32_t fd, uint32_t buf_bytes) {
      return BQ_OK;
  }
  
@@ -1583,7 +1624,7 @@ index fb4aa4f..2690c9d 100644
  #define BQ_UDP_BATCH_MAX 64u
  
  #ifdef __APPLE__
-@@ -2816,10 +3475,40 @@ struct bq_msghdr_x {
+@@ -2816,10 +3489,40 @@ struct bq_msghdr_x {
      int msg_flags;
      size_t msg_datalen;
  };
@@ -1626,7 +1667,7 @@ index fb4aa4f..2690c9d 100644
  int32_t blood_quic_udp_send_batch(
      int32_t fd,
      const bq_addr *remote,
-@@ -2842,6 +3531,7 @@ int32_t blood_quic_udp_send_batch(
+@@ -2842,6 +3545,7 @@ int32_t blood_quic_udp_send_batch(
      }
  
  #ifdef __APPLE__
@@ -1634,7 +1675,7 @@ index fb4aa4f..2690c9d 100644
      struct iovec iovs[BQ_UDP_BATCH_MAX];
      struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
      size_t off = 0;
-@@ -2857,10 +3547,12 @@ int32_t blood_quic_udp_send_batch(
+@@ -2857,10 +3561,12 @@ int32_t blood_quic_udp_send_batch(
      }
      ssize_t n = sendmsg_x(fd, hdrs, (unsigned int)count, 0);
      if (n < 0) {
@@ -1648,7 +1689,7 @@ index fb4aa4f..2690c9d 100644
      }
      *sent_out = (size_t)n;
      return BQ_OK;
-@@ -2888,23 +3580,7 @@ int32_t blood_quic_udp_send_batch(
+@@ -2888,23 +3594,7 @@ int32_t blood_quic_udp_send_batch(
      *sent_out = (size_t)n;
      return BQ_OK;
  #else
@@ -1673,7 +1714,7 @@ index fb4aa4f..2690c9d 100644
  #endif
  }
  
-@@ -2928,6 +3604,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2928,6 +3618,7 @@ int32_t blood_quic_udp_recv_batch(
      struct iovec iovs[BQ_UDP_BATCH_MAX];
  
  #ifdef __APPLE__
@@ -1681,7 +1722,7 @@ index fb4aa4f..2690c9d 100644
      struct bq_msghdr_x hdrs[BQ_UDP_BATCH_MAX];
      for (size_t i = 0; i < max_pkts; i++) {
          iovs[i].iov_base = buf + i * slot_stride;
-@@ -2941,6 +3618,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2941,6 +3632,7 @@ int32_t blood_quic_udp_recv_batch(
      ssize_t n = recvmsg_x(fd, hdrs, (unsigned int)max_pkts, MSG_DONTWAIT);
      if (n < 0) {
          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return BQ_OK;
@@ -1689,7 +1730,7 @@ index fb4aa4f..2690c9d 100644
          return BQ_ERR_INTERNAL;
      }
      for (ssize_t i = 0; i < n; i++) {
-@@ -2972,20 +3650,7 @@ int32_t blood_quic_udp_recv_batch(
+@@ -2972,20 +3664,7 @@ int32_t blood_quic_udp_recv_batch(
      *recv_out = (size_t)n;
      return BQ_OK;
  #else
@@ -1711,7 +1752,7 @@ index fb4aa4f..2690c9d 100644
  #endif
  }
  
-@@ -3042,6 +3707,7 @@ int32_t blood_quic_conn_recv_udp_batch(
+@@ -3042,6 +3721,7 @@ int32_t blood_quic_conn_recv_udp_batch(
          path.remote.addr = (struct sockaddr *)&rss;
          path.remote.addrlen = rlen;
          path.user_data = NULL;
@@ -1719,16 +1760,40 @@ index fb4aa4f..2690c9d 100644
          int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
          if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
          if (rv == 0) {
+@@ -3060,6 +3740,12 @@ int32_t blood_quic_conn_recv_udp_batch(
+             return bq_map_ngtcp2_err(rv);
+         }
+     }
++    if (*read_out > 0) {
++        ngtcp2_conn_info ci;
++        memset(&ci, 0, sizeof(ci));
++        ngtcp2_conn_get_conn_info2(c->conn, &ci);
++        bq_fit_tx_buf(c, ci.cwnd);
++    }
+     if (*read_out > 0 && c->blocked_head && ngtcp2_conn_get_max_data_left2(c->conn) > 0) {
+         bq_wake_blocked_streams(c);
+     }
 diff --git a/pkg/quic/types.blood b/pkg/quic/types.blood
-index 5389aa1..2861e13 100644
+index 5389aa1..8107768 100644
 --- a/pkg/quic/types.blood
 +++ b/pkg/quic/types.blood
-@@ -225,6 +225,8 @@ pub struct TransportConfig {
+@@ -225,6 +225,11 @@ pub struct TransportConfig {
      pub handshake_timeout_ms: u64 = 10_000u64,
      pub congestion_control: CongestionControl = .Cubic,
      pub grease_quic_bit: bool = true,
 +    /// Server: lets the client move the connection to another path (`Connection.migrate`).
 +    pub allow_migration: bool = false,
++    /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
++    /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start: never.
++    pub max_stream_window: u64 = 0u64,
  }
  
  /// Client TLS + QUIC configuration.
+@@ -372,6 +377,7 @@ priv fn validate_transport_config(cfg: TransportConfig) fails { Error } {
+         || cfg.initial_max_stream_data_bidi_local > MAX_VARINT
+         || cfg.initial_max_stream_data_bidi_remote > MAX_VARINT
+         || cfg.initial_max_stream_data_uni > MAX_VARINT
++        || cfg.max_stream_window > MAX_VARINT
+         || cfg.initial_max_streams_bidi > (1u64 << 60u64)
+         || cfg.initial_max_streams_uni > (1u64 << 60u64)
+     {

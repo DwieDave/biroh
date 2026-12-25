@@ -97,6 +97,8 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
   - For two endpoints behind different NATs to meet, a `Reflector` has to run beside the relay, named in `iroh.Relay.reflectors` or by its port in `reflector_port`.
 - **Relays with TLS.** An `https://` relay is checked against the system's roots, or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
 - **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` lowers that maximum, for both directions, since the peer is told.
+- **Congestion control to choose.** BBR (v3) unless you say otherwise, which hardly fills a queue, so that keys stay quick beside a stream. `iroh.Config.congestion: .Cubic` is what iroh uses.
+- **Streams as wide as you allow.** What a stream may hold that its reader has not taken decides how fast it is on a long line: it is at most that much per round trip. It is 1.25 MB, as in iroh, so less than 100 Mbit/s at 100 ms. With a larger `iroh.Config.max_stream_window` it grows up to that while the reader keeps up. That costs memory: a stream that grew and is then left unread can hold that much at the reader's end and as much again at the sender's, and a peer may have 128 streams open.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
 
 ## What does not
@@ -105,8 +107,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
-- **One stream** carries at most 1.25 MB that its reader has not taken, about 100 Mbit/s at a round trip of 100 ms.
-- **BBR instead of CUBIC.** Congestion control is ngtcp2's BBR, which keeps keys quick beside a stream. When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue.
+- **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream.
 - **A proxy that refuses and hangs up** before the empty line that ends its answer is reported as having hung up; its status is lost.
 
 ### Proxies

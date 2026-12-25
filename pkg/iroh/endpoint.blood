@@ -64,6 +64,11 @@ pub enum TunnelError {
     Tls { detail: str },
 }
 
+/// Who decides how fast a connection sends. `Bbr` (v3) measures what the path carries and hardly fills a queue there.
+/// `Cubic`, which iroh uses, sends more until something is lost.
+@derive(Copy, Eq, Show)
+pub enum Congestion { Bbr, Cubic }
+
 pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
@@ -73,6 +78,12 @@ pub struct Config {
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940
+    pub congestion: Congestion = .Bbr
+    /// How much of one stream may wait to be read, 1,250,000 to 1,000,000,000 bytes. Every stream starts with 1,250,000,
+    /// iroh's fixed value, which is 100 Mbit/s at a round trip of 100 ms. With more here that grows while the reader
+    /// keeps up, and so does what `write` takes. The price is memory: a stream that grew and is then left unread holds
+    /// this much at each end.
+    pub max_stream_window: u64 = 1_250_000
 }
 
 /// What `bind` and `set_relay` refuse in a relay, on every layer. Answers its URL.
@@ -89,6 +100,7 @@ pub fn Relay.check(r: Relay) -> RelayUrl fails { Error } {
 pub fn Config.check(c: Config) fails { Error } {
     if c.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
     if c.max_packet < 1_200 || c.max_packet > 8_940 { fail .Invalid { why: "max_packet must be 1200 to 8940" } }
+    if c.max_stream_window < 1_250_000 || c.max_stream_window > 1_000_000_000 { fail .Invalid { why: "max_stream_window must be 1250000 to 1000000000" } }
     if c.relay is .Some(r) { let _ = r.check()? }
 }
 
