@@ -56,14 +56,16 @@ priv fn bind_as(seed: u8, config: iroh.Config) -> iroh.Binding needs { iroh.Endp
     iroh.Endpoint.bind(key, config)?
 }
 
-/// Waits for an event `want` takes, for at most ten seconds.
+/// Waits for an event `want` takes, until nothing came in a hundred waits of a tenth of a second. Only those count: how many
+/// pieces something comes in says nothing about how long it takes.
 priv fn wait_for(at: iroh.Binding, want: |iroh.Event| -> bool) -> iroh.Event needs { iroh.Endpoint } fails { iroh.Error, Missing } {
     let instead = ""
-    for _ in 0..100 {
+    let quiet: u64 = 0
+    while quiet < 100 {
         if iroh.Endpoint.next(at, 100)? is .Some(event) {
             if want(event) { return event }
             instead = "$instead $event"
-        }
+        } else { quiet += 1 }
     }
     fail Missing { what: "an event", instead }
 }
@@ -76,10 +78,11 @@ priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.E
     if sent != bytes.len() { fail Missing { what: "room for ${bytes.len()} bytes", instead: "$sent" } }
     iroh.Endpoint.finish(stream)?
     let got = std.bytes.Bytes.new()
-    for _ in 0..100 {
+    let quiet: u64 = 0
+    while quiet < 100 {
         let r = iroh.Endpoint.read(stream, mut got, 65_536)?
         if r.fin { return got.to_str()? }
-        if r.len == 0 { let _ = iroh.Endpoint.next(at, 100)? }
+        if r.len == 0 && iroh.Endpoint.next(at, 100)? == .None { quiet += 1 }
     }
     fail Missing { what: "the end of an echo of ${bytes.len()} bytes", instead: "${got.len()} bytes" }
 }
@@ -164,10 +167,11 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
     let opened = wait_for(at, { e => e is .Opened { .. } })?
     if opened is .Opened { stream } {
         let got = std.bytes.Bytes.new()
-        for _ in 0..100 {
+        let quiet: u64 = 0
+        while quiet < 100 {
             let r = iroh.Endpoint.read(stream, mut got, 65_536)?
             if r.fin { break }
-            if r.len == 0 { let _ = iroh.Endpoint.next(at, 100)? }
+            if r.len == 0 && iroh.Endpoint.next(at, 100)? == .None { quiet += 1 }
         }
         assert got.to_str()? == "hello from rust"
         assert iroh.Endpoint.write(stream, got.view_of())? == got.len()
