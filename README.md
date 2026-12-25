@@ -96,6 +96,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
   - `Endpoint.network_changed` says that the machine's network is another now. Without it, only the probes notice a dead path.
   - For two endpoints behind different NATs to meet, a `Reflector` has to run beside the relay, named in `iroh.Relay.reflectors` or by its port in `reflector_port`.
 - **Relays with TLS.** An `https://` relay is checked against the system's roots, or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
+- **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` sets a lower limit, and it holds for both directions, since the peer is told.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
 
 ## What does not
@@ -129,7 +130,76 @@ iroh.Relay {
 
 ## Benchmarks
 
-Measured before v0.1.0; the tables are not here yet. `pkg/iroh/speed/measure.py` makes them.
+Everything here is one Mac talking to itself on 127.0.0.1: no delay, no loss, no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `3432f8e`, with other work on the machine stopped.
+
+A cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as level. iroh runs with its defaults: `pkg/iroh/interop` for the endpoints and `iroh-relay` 1.7.0, without its metrics, for the relay, both built with fat LTO and one codegen unit. Every single value is in [`measured.json`](pkg/iroh/speed/measured.json).
+
+Over a relay it hardly matters which of the two relays it is: four of the five rows are level, and in the fifth, the p99 of a key beside a stream, the ranges overlap.
+
+**A key press and its echo, direct** (6 rounds)
+
+On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours are held to that in the rows beside iroh's. Those marked "loopback only, larger packets" are ours without the limit and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each.
+
+| | better | ours | iroh 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|
+| a key alone, p50, us | lower | 87 (76 to 89) | 148 (144 to 153) | 0.59 |
+| a key alone, p99, us | lower | 146 (131 to 154) | 271 (265 to 298) | 0.54 |
+| a key beside a stream, p50, us | lower | 365 (357 to 384) | 3,418 (3,202 to 3,661) | 0.11 |
+| a key beside a stream, p99, us | lower | 545 (503 to 571) | 12,630 (11,746 to 14,425) | 0.04 |
+| the stream beside it, MB/s | higher | 1,088 (1,083 to 1,095) | 322 (319 to 323) | 3.38 |
+| a key alone, p50, us, loopback only, larger packets | lower | 86 (78 to 88) | – | – |
+| a key alone, p99, us, loopback only, larger packets | lower | 144 (138 to 159) | – | – |
+| a key beside a stream, p50, us, loopback only, larger packets | lower | 372 (370 to 377) | – | – |
+| a key beside a stream, p99, us, loopback only, larger packets | lower | 426 (417 to 473) | – | – |
+| the stream beside it, MB/s, loopback only, larger packets | higher | 2,933 (2,906 to 2,945) | – | – |
+
+**The same over an https relay: both ends are ours, only the relay changes** (6 rounds)
+
+Packets between the two ends have up to 8,940 bytes here. They travel inside TCP, so Ethernet does not cut them.
+
+| | better | our relay | iroh-relay 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|
+| a key alone, p50, us | lower | 179 (133 to 185) | 178 (133 to 184) | level |
+| a key alone, p99, us | lower | 295 (270 to 326) | 296 (241 to 325) | level |
+| a key beside a stream, p50, us | lower | 360 (339 to 375) | 392 (358 to 399) | level |
+| a key beside a stream, p99, us | lower | 534 (516 to 626) | 626 (573 to 733) | 0.85 |
+| the stream beside it, MB/s | higher | 1,834 (1,826 to 1,853) | 1,866 (1,820 to 1,900) | level |
+
+**The relay under load from iroh's own clients** (6 rounds)
+
+| | better | our relay | iroh-relay 1.7.0 | ours ÷ iroh's |
+|---|---|--:|--:|--:|
+| http, 16,000-byte packets, Gbit/s | higher | 41 (40 to 41) | 23 (23 to 23) | 1.76 |
+| http, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 24 (24 to 25) | 174 (173 to 175) | 0.14 |
+| http, 1,200-byte packets, Gbit/s | higher | 5.93 (5.89 to 5.95) | 1.82 (1.78 to 1.83) | 3.26 |
+| http, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 168 (168 to 169) | 2,111 (2,080 to 2,145) | 0.08 |
+| http, memory with 500 idle clients, MB | lower | 3.71 (3.67 to 3.72) | 27 (27 to 27) | 0.14 |
+| https, 16,000-byte packets, Gbit/s | higher | 24 (24 to 25) | 19.57 (19.50 to 19.60) | 1.25 |
+| https, 16,000-byte packets, CPU of the relay, ms per Gbit | lower | 98 (98 to 100) | 287 (285 to 288) | 0.34 |
+| https, 1,200-byte packets, Gbit/s | higher | 4.93 (4.83 to 4.94) | 1.73 (1.72 to 1.74) | 2.85 |
+| https, 1,200-byte packets, CPU of the relay, ms per Gbit | lower | 221 (219 to 225) | 2,449 (2,441 to 2,464) | 0.09 |
+| https, memory with 500 idle clients, MB | lower | 22 (22 to 22) | 32 (32 to 32) | 0.69 |
+
+**A stream by itself, ours only: a number, not a comparison** (6 rounds)
+
+The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. "Loopback only" is as above.
+
+| | better | ours |
+|---|---|--:|
+| 100 MiB direct, MB/s | higher | 1,101 (1,100 to 1,108) |
+| 100 MiB direct, MB/s, loopback only, larger packets | higher | 2,967 (2,940 to 2,986) |
+| 100 MiB over an http relay, MB/s | higher | 2,637 (2,501 to 2,690) |
+| 100 MiB over an https relay, MB/s | higher | 1,852 (1,836 to 1,864) |
+
+To repeat it, with a quarter of an hour in which nothing else runs:
+
+```sh
+blood build iroh_speed.main -o target/iroh_speed
+(cd pkg/iroh/interop && cargo build --release --locked)
+CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=true \
+    cargo install iroh-relay --version =1.7.0 --features server --locked --root target
+pkg/iroh/speed/measure.py 6
+```
 
 ## Tests
 
@@ -144,7 +214,7 @@ The tests against iroh itself need a small Rust program on iroh 1.7.0 in `pkg/ir
 IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
-`pkg/iroh/live/testdata/key.pem` and the private keys inside `vendor/quic/*_tests.blood` are test keys: they are used on 127.0.0.1 only and protect nothing. Secret scanners report them.
+`pkg/iroh/live/testdata/key.pem` and the private keys inside `vendor/quic/*_tests.blood` and `vendor/quic/fuzz/pipe_fuzz.c` are test keys: they are used on 127.0.0.1 only and protect nothing. Secret scanners report them.
 
 ## License
 

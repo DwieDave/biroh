@@ -162,6 +162,7 @@ NOTES = {
     "direct": "On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours "
               "are held to that in the rows beside iroh's. Those marked \"loopback only, larger packets\" are ours without the limit "
               "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each.",
+    "relayed": "Packets between the two ends have up to 8,940 bytes here. They travel inside TCP, so Ethernet does not cut them.",
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
