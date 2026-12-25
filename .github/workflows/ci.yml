@@ -61,19 +61,23 @@ jobs:
           sh install.sh --version "$BLOOD" --archive "$archive" --checksums sums
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      # The libraries come from their sources in every run and never from a cache: that is what these two steps are for.
       - name: Build the C libraries twice and compare
         if: runner.os == 'Linux'
         run: |
-          for n in 1 2; do
-            mkdir "$RUNNER_TEMP/$n"
-            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
-            docker run --rm -v "$RUNNER_TEMP/$n:/src" "$BUILD_IMAGE" sh -euc '
+          build() {
+            mkdir "$RUNNER_TEMP/$1"
+            cp vendor/quic/native.sh "$RUNNER_TEMP/$1"
+            docker run --rm -v "$RUNNER_TEMP/$1:/src" "$BUILD_IMAGE" sh -euc '
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
               apt-get install -qqy gcc make perl curl ca-certificates xz-utils > /dev/null
               /src/native.sh
               dpkg-query -W gcc gcc-11 binutils libc6-dev make perl curl xz-utils > /src/built-with.txt'
-          done
+          }
+          build 1 & first=$!
+          build 2
+          wait "$first"
           cd "$RUNNER_TEMP"
           (cd 1/native/linux/lib && sha256sum *.a) | tee 1/SHA256SUMS
           (cd 2/native/linux/lib && sha256sum *.a) | tee 2/SHA256SUMS
@@ -90,10 +94,15 @@ jobs:
           DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
         run: |
           grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c)
+          build() {
+            mkdir "$RUNNER_TEMP/$1"
+            cp vendor/quic/native.sh "$RUNNER_TEMP/$1"
+            "$RUNNER_TEMP/$1/native.sh"
+          }
+          build 1 & first=$!
+          build 2
+          wait "$first"
           for n in 1 2; do
-            mkdir "$RUNNER_TEMP/$n"
-            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
-            "$RUNNER_TEMP/$n/native.sh"
             (cd "$RUNNER_TEMP/$n/native/macos/lib" && shasum -a 256 *.a) | tee "$RUNNER_TEMP/$n/SHA256SUMS"
             (xcodebuild -version && clang --version && echo "SDK $(xcrun --show-sdk-version)") | tee "$RUNNER_TEMP/$n/built-with.txt"
           done
@@ -112,7 +121,16 @@ jobs:
             ${{ runner.temp }}/1/commit.txt
           if-no-files-found: error
 
+      # The finished test program, as long as nothing it is made from changes. A pull request can read this cache of main's
+      # but not write it: what it saves is only for itself.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: peer
+        with:
+          path: pkg/iroh/interop/target/release/iroh-interop
+          key: peer-${{ matrix.system }}-${{ matrix.runner }}-${{ env.RUST }}-${{ hashFiles('pkg/iroh/interop/**') }}
+
       - name: Build the peer that runs iroh
+        if: steps.peer.outputs.cache-hit != 'true'
         working-directory: pkg/iroh/interop
         run: |
           rustup toolchain install "$RUST" --profile minimal
