@@ -7,8 +7,8 @@
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic]   send one line, print the echo
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
-//!   iroh-interop take                             what `iroh_speed take shaped` does, on 127.0.0.1:45002
-//!   iroh-interop keys [--port N]                  what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
+//!   iroh-interop take [--shaped] [--pauses]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
+//!   iroh-interop keys [--port N] [--long]         what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
 //!
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
@@ -30,7 +30,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -126,7 +126,7 @@ fn relay_tls() -> Res<(CertificateDer<'static>, rustls::ServerConfig)> {
     Ok((ca, config))
 }
 
-async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, port: u16, both: bool) -> Res<Endpoint> {
+async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, at: SocketAddr, both: bool) -> Res<Endpoint> {
     let mut provider = aws_lc_rs::default_provider();
     if !classic {
         provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
@@ -154,13 +154,13 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
         Some(url) => {
             let map = RelayMap::from_iter([iroh::RelayConfig::from(url)]);
             if both {
-                builder = builder.bind_addr((Ipv4Addr::LOCALHOST, port))?;
+                builder = builder.bind_addr(at)?;
             }
             let ep = builder.relay_mode(RelayMode::Custom(map)).bind().await?;
             ep.online().await;
             ep
         }
-        None => builder.relay_mode(RelayMode::Disabled).bind_addr((Ipv4Addr::LOCALHOST, port))?.bind().await?,
+        None => builder.relay_mode(RelayMode::Disabled).bind_addr(at)?.bind().await?,
     })
 }
 
@@ -196,7 +196,7 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
     } else {
         (None, None)
     };
-    let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, 0, both).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), both).await?;
     println!("id {}", ep.id());
     if let Some(url) = &url {
         println!("relay {url}");
@@ -233,7 +233,7 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
 }
 
 async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, 0, false).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), false).await?;
     println!("id {}", ep.id());
     let mut to = EndpointAddr::new(id);
     if let Some(addr) = addr {
@@ -298,31 +298,52 @@ async fn lookup() -> Res<()> {
 }
 
 /// Reads all that comes until the other side goes, and sends key presses back.
-async fn take() -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), None, None, false, 45_002, false).await?;
+async fn take(shaped: bool, pauses: bool) -> Res<()> {
+    // Behind line.c on IPv6 only: iroh would find the way past it otherwise.
+    let at = if shaped { (Ipv6Addr::LOCALHOST, 45_002).into() } else { (Ipv4Addr::LOCALHOST, 45_002).into() };
+    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), None, None, false, at, false).await?;
     let conn = ep.accept().await.ok_or("closed")?.await?;
     while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
         tokio::spawn(async move {
             let mut buf = vec![0; 65_536];
+            // As `iroh_speed` counts: a stream's first 2 seconds apart.
+            let (mut heard, mut start, mut since, mut paused) = (0, None, None, false);
             while let Ok(Some(n)) = rx.read(&mut buf).await {
-                if n == 1 && tx.write_all(&buf[..1]).await.is_err() {
-                    break;
+                if n == 1 {
+                    if tx.write_all(&buf[..1]).await.is_err() {
+                        break;
+                    }
+                    continue;
                 }
+                let age = start.get_or_insert_with(Instant::now).elapsed();
+                heard += n;
+                if since.is_none() && age >= Duration::from_secs(2) {
+                    since = Some((heard, Instant::now()));
+                }
+                if pauses && !paused && age >= Duration::from_secs(4) {
+                    paused = true;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+            if let Some((early, at)) = since {
+                println!("{heard} bytes, {} kB/s after the first 2 s", (heard - early) as u128 / at.elapsed().as_millis());
             }
         });
     }
+    // For the last words of the streams.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
 }
 
-/// How long one byte takes there and back every 5 ms, for 2 seconds alone and for 5 beside a stream that never ends.
-async fn keys(port: u16) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), None, None, false, 45_001, false).await?;
+/// How long one byte takes there and back every 5 ms, for 2 seconds alone and for `beside` beside a stream that never ends.
+async fn keys(port: u16, beside: u64) -> Res<()> {
+    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), None, None, false, (Ipv4Addr::LOCALHOST, 45_001).into(), false).await?;
     let to = EndpointAddr::new(SecretKey::from_bytes(&[2; 32]).public()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
     let conn = ep.connect(to, SPEED).await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
     let sent = Arc::new(AtomicU64::new(0));
-    for (what, seconds) in [("alone", 2), ("beside a stream", 5)] {
-        if seconds == 5 {
+    for (what, seconds) in [("alone", 2), ("beside a stream", beside)] {
+        if seconds == beside {
             let (mut bulk, back) = conn.open_bi().await?;
             let sent = sent.clone();
             tokio::spawn(async move {
@@ -344,7 +365,7 @@ async fn keys(port: u16) -> Res<()> {
         }
         took.sort();
         let speed = sent.load(Ordering::Relaxed) as u128 / start.elapsed().as_micros();
-        println!("{} key presses {what} ({speed} MB/s): half within {} us, 99 % within {} us", took.len(), took[took.len() / 2], took[took.len() * 99 / 100]);
+        println!("{} key presses {what} ({speed} MB/s): half within {} us, 99 % within {} us, the slowest {} us", took.len(), took[took.len() / 2], took[took.len() * 99 / 100], took[took.len() - 1]);
     }
     conn.close(0u32.into(), b"done");
     ep.close().await;
@@ -476,8 +497,8 @@ async fn main() -> Res<()> {
             seen(relay, ca.ok_or("--ca is missing")?, value("--port").ok_or("--port is missing")?.parse()?).await?
         }
         Some("lookup") => lookup().await?,
-        Some("take") => take().await?,
-        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?).await?,
+        Some("take") => take(flag("--shaped"), flag("--pauses")).await?,
+        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--long") { 12 } else { 5 }).await?,
         Some(what @ ("load" | "idle")) => {
             let number = |name: &str| -> Res<usize> { Ok(value(name).ok_or(format!("{name} is missing"))?.parse()?) };
             let url = value("--relay").ok_or("--relay is missing")?.parse()?;

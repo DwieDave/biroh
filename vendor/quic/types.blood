@@ -230,6 +230,9 @@ pub struct TransportConfig {
     /// Address discovery (draft-seemann-quic-address-discovery). A client asks the server for the address it is seen at
     /// (`Connection.seen_at`), a server tells clients that ask (`Connection.report`; `Server` does it by itself).
     pub address_discovery: bool = false,
+    /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
+    /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start: never.
+    pub max_stream_window: u64 = 0u64,
 }
 
 /// Client TLS + QUIC configuration.
@@ -377,6 +380,7 @@ priv fn validate_transport_config(cfg: TransportConfig) fails { Error } {
         || cfg.initial_max_stream_data_bidi_local > MAX_VARINT
         || cfg.initial_max_stream_data_bidi_remote > MAX_VARINT
         || cfg.initial_max_stream_data_uni > MAX_VARINT
+        || cfg.max_stream_window > MAX_VARINT
         || cfg.initial_max_streams_bidi > (1u64 << 60u64)
         || cfg.initial_max_streams_uni > (1u64 << 60u64)
     {

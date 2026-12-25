@@ -18,7 +18,7 @@ test "the preset names the servers that iroh's has, and is taken" {
 }
 
 /// Two endpoints with keys made for this meet through number zero's servers, by id.
-priv fn meets_at_n0() -> str needs { std.sys.Host, quic.Native } fails { iroh.Error, std.os.Errno, std.NotFound } {
+priv fn meets_at_n0() -> str needs { std.sys.Host, quic.Native } fails { iroh.Error, std.os.Errno, Missing } {
     provide { Live } {
         let (near, far) = (iroh.SecretKey.generate()?, iroh.SecretKey.generate()?)
         defer near.wipe()

@@ -69,6 +69,7 @@ priv fn talk_through(url: str, by: Option<iroh.Proxy>, trusts_proxy: bool, yes: 
             at = end
         }
     }
+    if !w.is_open() { fail w.hung_up("") }
     said.to_str()?
 }
 
@@ -92,6 +93,10 @@ test "a wire carries data with TLS or none, straight, through a proxy, and throu
 test "a proxy that nobody vouches for, or that refuses, is told apart from the relay" {
     provide { quic.Native, std.sys.SystemFs } {
         assert why_over(true, "")? == "the proxy 127.0.0.1:2 failed at TLS: self-signed certificate in certificate chain"
+        // Cut short, as it is, and inside the proxy's TLS.
+        assert why_over(false, "HTTP/1.1 403 No\r\nX: y")? == "the proxy 127.0.0.1:2 refused: HTTP/1.1 403 No"
+        let cut = talk_through(TESTDATA_URL, by_proxy(true), true, "HTTP/1.1 403 No\r\nX: y", 7) catch { Broken { why } => why.clone(), _ => ? }
+        assert cut == "the proxy 127.0.0.1:2 refused: HTTP/1.1 403 No"
         assert why_over(false, "HTTP/1.1 403 No\r\n\r\n")? == "the proxy 127.0.0.1:2 refused: HTTP/1.1 403 No"
     }
 }
@@ -113,8 +118,10 @@ priv fn pass(from: std.os.Fd, to: std.os.Fd) -> bool needs { std.sys.Net } {
     true
 }
 
-/// A proxy for one client. It leads to the relay in `relays` whatever it is asked for, and says what that was.
-priv fn be_proxy(relays: std.sync.Channel<Up>, up: std.sync.Channel<std.sys.SocketAddr>, asked: std.sync.Channel<str>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+/// A proxy for one client. It leads to the relay in `relays` whatever it is asked for, and says what that was. Once `hold` is
+/// the client's UDP port it sends the client something, says "held", and does not read for a while. Then it says whether that
+/// port is free, and how the client's side ended.
+priv fn be_proxy(relays: std.sync.Channel<Up>, up: std.sync.Channel<std.sys.SocketAddr>, asked: std.sync.Channel<str>, hold: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     defer std.sync.Channel.close(up)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -130,7 +137,26 @@ priv fn be_proxy(relays: std.sync.Channel<Up>, up: std.sync.Channel<std.sys.Sock
     std.sys.Net.send(client, b"HTTP/1.1 200 OK\r\n\r\n")?
     std.sys.Net.set_nonblocking(client, true)?
     std.sys.Net.set_nonblocking(far, true)?
-    while !stop.load(.Acquire) && pass(client, far) && pass(far, client) { std.tasks.sleep(std.time.millis(1)) ?? () }
+    while !stop.load(.Acquire) && hold.load(.Acquire) == 0 && pass(client, far) && pass(far, client) { std.tasks.sleep(std.time.millis(1)) ?? () }
+    let port = hold.load(.Acquire)
+    if port == 0 { return }
+    std.sys.Net.send(client, b"not read before it leaves")?
+    let _ = asked.try_send("held")
+    std.tasks.sleep(std.time.millis(200)) ?? ()
+    let probe = std.sys.Net.socket(.V4, .Datagram)?
+    let free = (try std.sys.Net.bind(probe, std.sys.SocketAddr.localhost(port.to_u16()))).is_ok()
+    std.sys.Net.close_quiet(move probe)
+    let _ = asked.try_send(if free { "the port is free" } else { "the port is taken" })
+    std.sys.Net.set_nonblocking(client, false)?
+    let how = "an orderly end"
+    loop {
+        let n = std.sys.Net.recv_upto(client, mut head, 65_536) catch { std.sys.IoError { kind, .. } => {
+            how = "$kind"
+            0
+        } }
+        if n == 0 { break }
+    }
+    let _ = asked.try_send(how)
 }
 
 priv fn serve_as(url: str, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } {
@@ -142,30 +168,37 @@ priv fn serve_as(url: str, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>
     while !stop.load(.Acquire) { if (try relay.step(5)) is .Err(_) { return } }
 }
 
-test "an endpoint reaches its relay through the proxy, which alone looks up the relay's name" {
+test "an endpoint reaches its relay through the proxy, which alone looks up the relay's name, and leaves it in order" {
     provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let proxy_up = std.sync.Channel.new<std.sys.SocketAddr>(1)
         defer std.sync.Channel.release(move proxy_up)
-        let asked = std.sync.Channel.new<str>(1)
+        let asked = std.sync.Channel.new<str>(2)
         defer std.sync.Channel.release(move asked)
-        let stop = std.sync.Atomic.new(false)
+        let (hold, stop) = (std.sync.Atomic.new<u64>(0), std.sync.Atomic.new(false))
         scope {
             let serving = fork { serve_as("http://relay.example", up, stop) }
             defer serving.cancel()
             defer stop.store(true, .Release)
-            let passing = fork { be_proxy(up, proxy_up, asked, stop)? }
+            let passing = fork { be_proxy(up, proxy_up, asked, hold, stop)? }
             defer passing.cancel()
             let proxy = iroh.Proxy { host: "127.0.0.1", port: proxy_up.recv()?.port(), hello: "CONNECT relay.example:80 HTTP/1.1\r\nHost: relay.example:80\r\n\r\n" }
             provide { OnlyHere } {
                 provide { Live } {
-                    let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://relay.example", proxy: .Some(proxy.clone()) }) })?
+                    let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], relay: .Some(iroh.Relay { url: "http://relay.example", proxy: .Some(proxy.clone()) }) })?
                     defer iroh.Endpoint.close(at) ?? ()
                     let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+                    assert asked.recv()? == proxy.hello
+                    // A relay that reads late still gets all of what was sent before the end, and meanwhile the port is free.
+                    hold.store(iroh.Endpoint.address(at)?.direct[0].port().to_u64(), .Release)
+                    assert asked.recv()? == "held"
+                    std.tasks.sleep(std.time.millis(50)) ?? ()
+                    iroh.Endpoint.close(at)?
+                    assert asked.recv()? == "the port is free"
+                    assert asked.recv()? == "an orderly end"
                 }
             }
-            assert asked.recv()? == proxy.hello
         }
     }
 }

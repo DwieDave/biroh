@@ -62,7 +62,7 @@ priv fn End.dial(mut e: End, tls: quic.ClientTlsCtx, peer: iroh.EndpointId, way:
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?
-    let c = quic.Connection.client_with_tls(tls, "", transport(e.max_packet), near, far, now) catch { q => fail of_quic(q) }
+    let c = quic.Connection.client_with_tls(tls, "", e.transport, near, far, now) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch,

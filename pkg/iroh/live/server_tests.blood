@@ -520,7 +520,7 @@ priv fn https() -> RelayServerConfig needs { std.sys.Fs } {
 }
 
 /// Our endpoint and iroh's talk through the relay at `url`, whose CA is in the file `ca`.
-priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { Missing, std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
     let relay = iroh.Relay { url: url.clone(), ca_sha256: .Some(pin) }
@@ -594,7 +594,7 @@ priv fn serve_named(port: u16, up: std.sync.Channel<Up>, stop: std.sync.Atomic<b
 }
 
 /// How long it takes to get in at a relay on 127.0.0.1 whose name has these addresses.
-priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, quic.Native, std.tasks.Tasks, Admission } fails { iroh.Error, std.NotFound, std.sync.ChannelClosed } {
+priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, quic.Native, std.tasks.Tasks, Admission } fails { Missing, iroh.Error, std.sync.ChannelClosed } {
     let probe = RelayServer.bind(plain())?
     let port = probe.addr.port()
     probe.close()

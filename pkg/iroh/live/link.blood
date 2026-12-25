@@ -80,14 +80,7 @@ priv linear struct Link {
 
 /// Fails for a relay this link cannot speak to.
 priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
-    let url = iroh.RelayUrl.parse(relay.url)?
-    if !url.tls && relay.ca_sha256 is .Some(_) { fail iroh.Error.Invalid { why: "a pinned CA needs an https relay" } }
-    // A bearer token may only go out in the clear to this machine, and a proxy would read it on the way.
-    if !url.tls && relay.token is .Some(_) && (!url.is_local() || relay.proxy is .Some(_)) {
-        fail iroh.Error.Invalid { why: "a relay token needs https" }
-    }
-    if relay.discovery_port is .Some(_) && (relay.reflector_port is .Some(_) || !relay.reflectors.is_empty()) { fail iroh.Error.Invalid { why: "either reflectors or a discovery port" } }
-    if relay.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail iroh.Error.Invalid { why: "a proxy's hello has to end in an empty line" } }
+    let url = relay.check()?
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
@@ -177,6 +170,56 @@ priv fn Link.end_wire(mut l: Link) needs { quic.Native } {
     if move old is .Ok(w) { w.close() }
     l.sealed.clear()
     l.sealed_at = 0
+}
+
+/// Ends our side of every relay connection and waits until the relays have hung up too, for a second at most, however many
+/// there are. Hanging up at once would lose what they have not read yet: when packets for us are still unread, or come
+/// later, the system sends a reset, and the relay throws away what came before that, such as the goodbye of a connection.
+fn links_leave(mut links: Vec<Link>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { return } }
+    links_gone(mut links, mut poller) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn links_gone(mut links: Vec<Link>, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let left: Vec<u64> = []
+    for i in 0..links.len_linear() { if links[i].stage == .Ready && !links[i].is_page && (links[i].end_side(mut poller, i) ?? false) { left.push(i) } }
+    let end = std.sys.Clock.now() + SECOND
+    let ready: Vec<std.sys.PollEvent> = []
+    while !left.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(end - now))?
+        for r in ready {
+            let i = r.token.raw
+            if !left.contains(i) || (links[i].is_leaving(mut poller, r.token) ?? false) { continue }
+            if links[i].fd is .Some(fd) { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
+            left.retain() { x => x != i }
+        }
+    }
+}
+
+/// Sends what is left and then our end. Whether there is something to wait for.
+priv fn Link.end_side(mut l: Link, mut poller: std.sys.Poller, i: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
+    let more = link_push(mut l)?
+    let .Some(fd) = l.fd else { return false }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
+    if !more { std.sys.Net.shutdown_write(fd)? }
+    true
+}
+
+/// After the poller named it: whether the relay is still there.
+priv fn Link.is_leaving(mut l: Link, mut poller: std.sys.Poller, token: std.sys.Token) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
+    let sent = l.has_unsent() && !link_push(mut l)?
+    let .Some(fd) = l.fd else { return false }
+    if sent {
+        std.sys.Net.shutdown_write(fd)?
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    }
+    let waste = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut waste, 65_536) catch { std.sys.IoError { kind: .WouldBlock, .. } => { return true }, _ => ? }
+    n > 0
 }
 
 priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
@@ -339,7 +382,8 @@ fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Bro
     while l.has_unsent() {
         let n = std.sys.Net.send_vectored2(fd, l.sealed.view_of()[l.sealed_at..l.sealed.len()], b"") catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { break },
-            e => fail l.blame(.Ended, io_broken(e)),
+            // A proxy may have said no before it hung up on our hello: `receive` reads that and tells.
+            e => if l.wire[0].is_open() { fail io_broken(e) } else { break },
         }
         l.sealed_at += n
     }
@@ -367,7 +411,7 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
         bytes.clear()
         let n = std.sys.Net.recv_upto(fd, mut raw, 65_536) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { return },
-            e => fail l.blame(.Ended, io_broken(e)),
+            e => fail l.wire[0].hung_up(io_broken(e).why),
         }
         l.heard = now
         let over = n == 0 || l.wire[0].feed(raw.view_of(), mut bytes)?

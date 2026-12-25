@@ -47,7 +47,7 @@ test "a dial that leads nowhere ends once" {
 
 /// UDP is cut until the relay has the connection. The direct way of the same dial then takes it over, and nobody had to
 /// trust anybody: whoever dials knew the address.
-priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
     provide { Plug } { provide { CutNet } { provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
         let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
@@ -71,7 +71,7 @@ priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.
 }
 
 /// True as for `dial` with the Rust peer.
-priv fn iroh_moves() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error, iroh.KeyError } {
+priv fn iroh_moves() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let .Some(path) = peer_path() else { return true }
     provide { Plug } { provide { CutNet } { provide { Live } {
         let child = spawn(path, ["serve", "--relay", "--udp"])?
@@ -163,7 +163,7 @@ test "endpoints on two relays reach each other, each on the other's" {
 }
 
 /// True as for `dial` with the Rust peer.
-priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error, iroh.KeyError } {
+priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let .Some(path) = peer_path() else { return true }
     let near = spawn(path, ["serve", "--relay"])?
     defer near.abort()

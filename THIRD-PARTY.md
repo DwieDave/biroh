@@ -11,14 +11,14 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 | `pkg/iroh/roots.blood`: the certificates of the authorities that Mozilla trusts | [webpki-root-certs](https://github.com/rustls/webpki-roots) 1.0.12, from the [Common CA Database](https://www.ccadb.org/) | CDLA-Permissive-2.0 | [`pkg/iroh/LICENSE.roots`](pkg/iroh/LICENSE.roots) |
 | `vendor/quic`: Blood's package `quic`, with changes of ours | [Blood](https://github.com/anomalyco/blood) 0.0.23, `pkg/quic`, Copyright (c) 2026 Anomaly | MIT | [`vendor/quic/LICENSE`](vendor/quic/LICENSE) |
 
-## In the built libraries, `vendor/quic/native/macos`
+## In the built libraries, `vendor/quic/native`
 
-Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. No source was changed.
+Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's source is unchanged. ngtcp2's is changed in two places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch), which [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains.
 
 | What | Version | License | Text |
 |---|---|---|---|
 | `libssl.a`, `libcrypto.a`, `include/openssl`: [OpenSSL](https://www.openssl.org), Copyright The OpenSSL Project Authors | 3.5.10 | Apache-2.0 | [`vendor/quic/LICENSE.openssl`](vendor/quic/LICENSE.openssl) |
-| `libngtcp2.a`, `libngtcp2_crypto_ossl.a`, `include/ngtcp2`: [ngtcp2](https://github.com/ngtcp2/ngtcp2), Copyright (c) 2016 to 2026 ngtcp2 contributors | 1.27.0 | MIT | [`vendor/quic/LICENSE.ngtcp2`](vendor/quic/LICENSE.ngtcp2) |
+| `libngtcp2.a`, `libngtcp2_crypto_ossl.a`, `include/ngtcp2`: [ngtcp2](https://github.com/ngtcp2/ngtcp2), Copyright (c) 2016 to 2026 ngtcp2 contributors | 1.27.0, patched | MIT | [`vendor/quic/LICENSE.ngtcp2`](vendor/quic/LICENSE.ngtcp2) |
 | inside `libngtcp2.a`: files from [nghttp2](https://github.com/nghttp2/nghttp2) | as in ngtcp2 1.27.0 | MIT | [`vendor/quic/LICENSE.nghttp2`](vendor/quic/LICENSE.nghttp2) |
 | inside `libngtcp2.a`: random numbers from [PCG](https://github.com/imneme/pcg-c) | as in ngtcp2 1.27.0 | Apache-2.0 or MIT, used under MIT | [`vendor/quic/LICENSE.pcg`](vendor/quic/LICENSE.pcg) |
 

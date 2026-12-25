@@ -1,0 +1,51 @@
+diff --git a/lib/ngtcp2_bbr.c b/lib/ngtcp2_bbr.c
+--- a/lib/ngtcp2_bbr.c
++++ b/lib/ngtcp2_bbr.c
+@@ -322,6 +322,7 @@ static void bbr_on_init(ngtcp2_cc_bbr *bbr, ngtcp2_conn_stat *cstat,
+   bbr_init_round_counting(bbr);
+   bbr_reset_full_bw(bbr);
+   bbr_init_pacing_rate(bbr, cstat);
++  bbr->paced_by_rtt = cstat->first_rtt_sample_ts != UINT64_MAX;
+   bbr_enter_startup(bbr);
+ 
+   cstat->send_quantum = cstat->max_tx_udp_payload_size * 10;
+@@ -553,6 +554,15 @@ static void bbr_update_model_and_state(ngtcp2_cc_bbr *bbr,
+                                        ngtcp2_conn_stat *cstat,
+                                        const ngtcp2_cc_ack *ack,
+                                        ngtcp2_tstamp ts) {
++  /* The initial rate assumed a round trip of 1 ms, and until Startup is over it only rises.  When the window was full for
++     the first time, compute it anew.  Before that there is nothing to pace, and a rate this low would start a timer after
++     every small packet. */
++  if (!bbr->paced_by_rtt && bbr->rst->is_cwnd_limited &&
++      cstat->first_rtt_sample_ts != UINT64_MAX) {
++    bbr->paced_by_rtt = 1;
++    bbr_init_pacing_rate(bbr, cstat);
++  }
++
+   bbr_update_latest_delivery_signals(bbr, cstat);
+   bbr_update_congestion_signals(bbr, cstat, ack);
+   bbr_update_ack_aggregation(bbr, cstat, ack, ts);
+diff --git a/lib/ngtcp2_bbr.h b/lib/ngtcp2_bbr.h
+--- a/lib/ngtcp2_bbr.h
++++ b/lib/ngtcp2_bbr.h
+@@ -103,6 +103,8 @@ typedef struct ngtcp2_cc_bbr {
+ 
+   /* Pacing rate */
+   uint64_t pacing_gain_h;
++  /* paced_by_rtt is nonzero once the initial rate comes from a round trip that was measured. */
++  int paced_by_rtt;
+ 
+   ngtcp2_bbr_state state;
+   uint64_t cwnd_gain_h;
+diff --git a/lib/ngtcp2_conn.c b/lib/ngtcp2_conn.c
+--- a/lib/ngtcp2_conn.c
++++ b/lib/ngtcp2_conn.c
+@@ -3360,7 +3360,7 @@ static int conn_should_send_max_stream_data(const ngtcp2_conn *conn,
+   uint64_t inc = strm->rx.unsent_max_offset - strm->rx.max_offset;
+   (void)conn;
+ 
+-  return strm->rx.window < 4 * inc;
++  return strm->rx.window < 8 * inc;
+ }
+ 
+ /*

@@ -87,6 +87,11 @@ pub struct Lookup {
     pub direct: bool = false
 }
 
+/// Who decides how fast a connection sends. `Bbr` (v3) measures what the path carries and hardly fills a queue there.
+/// `Cubic`, which iroh uses, sends more until something is lost.
+@derive(Copy, Eq, Show)
+pub enum Congestion { Bbr, Cubic }
+
 pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
@@ -105,6 +110,35 @@ pub struct Config {
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940
+    pub congestion: Congestion = .Bbr
+    /// How much of one stream may wait to be read, 1,250,000 to 1,000,000,000 bytes. Every stream starts with 1,250,000,
+    /// iroh's fixed value, which is 100 Mbit/s at a round trip of 100 ms. With more here that grows while the reader
+    /// keeps up, and so does what `write` takes. The price is memory: a stream that grew and is then left unread holds
+    /// this much at each end.
+    pub max_stream_window: u64 = 1_250_000
+}
+
+/// What `bind` and `set_relay` refuse in a relay, on every layer. Answers its URL.
+pub fn Relay.check(r: Relay) -> RelayUrl fails { Error } {
+    let url = RelayUrl.parse(r.url)?
+    if !url.tls && r.ca_sha256 is .Some(_) { fail .Invalid { why: "a pinned CA needs an https relay" } }
+    // A bearer token may only go out in the clear to this machine, and a proxy would read it on the way.
+    if !url.tls && r.token is .Some(_) && (!url.is_local() || r.proxy is .Some(_)) { fail .Invalid { why: "a relay token needs https" } }
+    if r.discovery_port is .Some(_) && (r.reflector_port is .Some(_) || !r.reflectors.is_empty()) { fail .Invalid { why: "either reflectors or a discovery port" } }
+    if r.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail .Invalid { why: "a proxy's hello has to end in an empty line" } }
+    url
+}
+
+/// What `bind` refuses, on every layer.
+pub fn Config.check(c: Config) fails { Error } {
+    if c.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    if c.max_packet < 1_200 || c.max_packet > 8_940 { fail .Invalid { why: "max_packet must be 1200 to 8940" } }
+    if c.max_stream_window < 1_250_000 || c.max_stream_window > 1_000_000_000 { fail .Invalid { why: "max_stream_window must be 1250000 to 1000000000" } }
+    if c.relay is .Some(r) {
+        if !c.relays.is_empty() { fail .Invalid { why: "either one relay or several to choose from" } }
+        let _ = r.check()?
+    }
+    for r in c.relays { let _ = r.check()? }
 }
 
 /// An endpoint that is bound. The numbers in these handles are the layer's own.
@@ -240,6 +274,7 @@ pub shareable service Endpoint {
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.
     fn stop(stream: Stream, code: u64) fails { Error };
-    /// Closes every connection and the binding. A `next` under way fails with `NotOpen`.
+    /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
+    /// read what was sent last, for a second at most.
     fn close(at: Binding) fails { Error };
 }

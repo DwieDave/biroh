@@ -20,7 +20,7 @@ priv fn flood(b: iroh.Binding, count: u64) -> u64
     let got = std.bytes.Bytes.new()
     let waiting: Vec<Stranger> = []
     for i in 0..count {
-        let c = quic.Connection.client_with_tls(tls, "", transport(quic.JUMBO), near, far, std.sys.Clock.now())?
+        let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), near, far, std.sys.Clock.now())?
         let packet = std.bytes.Bytes.new()
         let wrote = try c.write_packet(mut packet, std.sys.Clock.now())
         let ids = c.local_scids()
@@ -94,7 +94,7 @@ test "of many first packets at once every one is answered, and the first time it
         defer tls.close()
         let waiting: Vec<quic.ConnectionId> = []
         for _ in 0..64 {
-            let c = quic.Connection.client_with_tls(tls, "", transport(quic.JUMBO), std.sys.SocketAddr.localhost(6000), to.direct[0], std.sys.Clock.now())?
+            let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6000), to.direct[0], std.sys.Clock.now())?
             defer c.destroy()
             let packet = std.bytes.Bytes.new()
             let _ = c.write_packet(mut packet, std.sys.Clock.now())?
@@ -163,13 +163,13 @@ priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, quic.Native } fails {
             let far = std.sys.SocketAddr.parse("[2001:db8:0:$h::1]:${5000 + k}")?
             if !End.has_room(e, .None, far, true) { continue }
             let now = std.sys.Clock.now()
-            let c = quic.Connection.client_with_tls(tls, "", transport(quic.JUMBO), far, near, now)?
+            let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
             let packet = std.bytes.Bytes.new()
             let wrote = try c.write_packet(mut packet, now)
             c.destroy()
             let _ = wrote?
             let head = quic.parse_packet_header(packet, CID_LEN)?
-            let s = quic.Connection.server_with_tls(e.tls, packet, transport(quic.JUMBO), near, far, now)?
+            let s = quic.Connection.server_with_tls(e.tls, packet, transport(iroh.Config { alpns: [] }), near, far, now)?
             raw += 1
             End.accept(mut e, move s, head.dcid, .None, 0, near, far, true, raw, now)
         }
@@ -210,7 +210,7 @@ priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, quic.Native } fa
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     let (near, far) = (std.sys.SocketAddr.localhost(4000), std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?))
-    let c = quic.Connection.client_with_tls(tls, "", transport(quic.JUMBO), far, near, std.sys.Clock.now())?
+    let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, std.sys.Clock.now())?
     defer c.destroy()
     let (count, until) = (0u64, std.sys.Clock.now() + 5_000_000_000)
     let packet = std.bytes.Bytes.new()

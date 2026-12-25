@@ -52,12 +52,20 @@ pub fn Tunnel.incoming(mut t: Tunnel, raw: [u8], mut got: std.bytes.Bytes) -> bo
     let plain = std.bytes.Bytes.new()
     let over = try { t.tls[0].open(raw, mut plain)? } catch { e => fail tls_error(e) }
     t.take(plain, mut got)?
-    if over && !t.open { fail .Ended }
+    if over { t.ended()? }
     over
 }
 
 pub fn Tunnel.ended(t: Tunnel) fails { iroh.TunnelError } {
-    if !t.open { fail .Ended }
+    if t.open { return }
+    // A proxy that says no and hangs up before its empty line has still said no.
+    let line_end = std.bytes.find(t.head, 0, t.head.len(), "\r\n")
+    if line_end < t.head.len() {
+        let line = t.head.view_range(0, line_end)
+        let status = status_of(line)?
+        if status / 100 != 2 { fail .Refused { status, line: std.text.from_utf8_lossy(line) } }
+    }
+    fail .Ended
 }
 
 /// Plain bytes from the proxy: its head until the tunnel is open, the tunnel's data from then on.
