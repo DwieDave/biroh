@@ -86,6 +86,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     if !url.tls && relay.token is .Some(_) && (!url.is_local() || relay.proxy is .Some(_)) {
         fail iroh.Error.Invalid { why: "a relay token needs https" }
     }
+    if relay.discovery_port is .Some(_) && (relay.reflector_port is .Some(_) || !relay.reflectors.is_empty()) { fail iroh.Error.Invalid { why: "either reflectors or a discovery port" } }
     if relay.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail iroh.Error.Invalid { why: "a proxy's hello has to end in an empty line" } }
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),

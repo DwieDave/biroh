@@ -13,7 +13,7 @@ This is not iroh and not from its authors: number zero (N0, INC.) has nothing to
 | Package | Folder | What it is |
 |---|---|---|
 | `iroh` | `pkg/iroh` | keys and ids, the `iroh.Endpoint` service, the relay's frames. No C, and `iroh.Endpoint.Test` connects endpoints in memory for your tests |
-| `iroh.live` | `pkg/iroh/live` | `iroh.live.Live`, the service over UDP and relays; `RelayServer`; `Reflector` |
+| `iroh.live` | `pkg/iroh/live` | `iroh.live.Live`, the service over UDP and relays; `RelayServer`; `DiscoveryServer`; `Reflector` |
 | `quic` | `vendor/quic` | Blood's own `quic` with a patch, ngtcp2 and OpenSSL. Takes the place of Blood's: a program can hold only one of the two |
 | `iroh_speed` | `pkg/iroh/speed` | the tool behind the tables below. Its relay lets in whoever brings the fixed token `speed`: it is for measuring on 127.0.0.1, nothing else |
 
@@ -98,7 +98,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **From the relay to a direct path and back.** A connection made through the relay looks for a direct path and moves there, and back within about 6 seconds when that path dies. Streams carry on, `Event.Moved` tells. This part is a protocol of our own (`punch.blood`; its messages begin with `ff-offer` and `ff-probe`, and changing those bytes cuts off older versions), so finding an address nobody named works between two of our endpoints only. With iroh a connection stays where it began.
   - An endpoint that was dialled gives its addresses away only after `Endpoint.trust`.
   - `Endpoint.network_changed` says that the machine's network is another now. Without it, only the probes notice a dead path.
-  - For two endpoints behind different NATs to meet, a `Reflector` has to run beside the relay, named in `iroh.Relay.reflectors` or by its port in `reflector_port`.
+  - For two endpoints behind different NATs to meet, somebody outside has to tell each its public address. The relay's host does: iroh's by QUIC address discovery, at the port in `iroh.Relay.discovery_port` (7842 unless it was changed), ours with a `DiscoveryServer`, which iroh asks too, or with a `Reflector`, a small STUN server for our endpoints only, named in `reflectors` or `reflector_port`.
 - **Relays with TLS.** An `https://` relay is checked against the system's roots, against those in `iroh.Config.roots` instead (`iroh.MOZILLA_ROOTS` is the list iroh has built in), or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. The same goes for a lookup server. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
 - **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` lowers that maximum, for both directions, since the peer is told.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
@@ -106,8 +106,8 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 ## What does not
 
 - **No server unless you name one.** A plain `iroh.Config` has no relay and looks nothing up; `iroh.Config.n0` names number zero's, see below. There is no search in the local network and none in the BitTorrent DHT.
-- **Our public address stays unknown with number zero's relays.** They tell it in a way that these packages do not speak yet, so between two NATs a connection through them stays on the relay. A `Reflector` of your own tells it.
-- **Our own IPv6 addresses** are offered only if `listen` names them one by one.
+- **Our own IPv6 addresses** are offered only if `listen` names them one by one, or once the relay's host has told the one that `[::]` has to the outside.
+- **Between iroh and us the address goes unused.** Each learns its own, but they do not exchange them: iroh 1.7 does that inside its multipath extension, which ngtcp2 does not have.
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **The system's roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
@@ -118,7 +118,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 
 ## Number zero's servers
 
-`iroh.Config.n0(alpns)` is what iroh's own preset sets: the nearest of four public relays, a lookup server at `dns.iroh.link`, Mozilla's roots. With it an id is all that `connect` needs:
+`iroh.Config.n0(alpns)` is what iroh's own preset sets: the nearest of four public relays, which also tell us our public address, a lookup server at `dns.iroh.link`, Mozilla's roots. With it an id is all that `connect` needs:
 
 ```blood
 let near = iroh.Endpoint.bind(key, iroh.Config.n0([ALPN.clone()]))?
@@ -127,12 +127,12 @@ let conn = iroh.Endpoint.connect(near, iroh.EndpointAddr { id }, ALPN)?
 
 **Those servers are not ours.** They belong to number zero (N0, INC.), who neither know nor endorse this repository. Their [public relays](https://docs.iroh.computer/iroh-services/relays/public) are for development and hobby use only, with rate limits, for the latest iroh only and without any guarantee that they are up or stay. They see your IP address, your id and whom you talk to or look up, never what you say. Anyone who knows your id can look up which relay you are on.
 
-For anything that others rely on, run your own: a `RelayServer` from here or iroh's `iroh-relay`, and iroh's `iroh-dns-server`. Name them the same way:
+For anything that others rely on, run your own: a `RelayServer` with a `DiscoveryServer` from here or iroh's `iroh-relay`, and iroh's `iroh-dns-server`. Name them the same way:
 
 ```blood
 iroh.Config {
     alpns: [ALPN.clone()]
-    relays: [iroh.Relay { url: "https://relay-1.example" }, iroh.Relay { url: "https://relay-2.example" }]
+    relays: [iroh.Relay { url: "https://relay-1.example", discovery_port: .Some(7842) }, iroh.Relay { url: "https://relay-2.example", discovery_port: .Some(7842) }]
     lookup: .Some(iroh.Lookup { url: "https://dns.example/pkarr", dns: .Some("dns.example") })
     listen: [std.sys.SocketAddr.unspecified(0)]
 }
@@ -159,6 +159,18 @@ iroh.Relay {
 - **Without a certificate** it speaks http and listens on this machine only.
 - **Limits:** 10 seconds to log in, 16 kB of request head, 64 kB a packet, 1,024 clients, 4 connections per id (one more ends the oldest), 256 kB waiting per client. What comes on top of that is dropped, and QUIC sends it again. Those who have not logged in have 256 places of their own, 32 per host.
 - **It speaks version 3 of the relay protocol only,** which iroh has from 1.6 on. One thread decides everything; under load up to three more read, decrypt, encrypt and write. A renewed certificate needs a restart.
+
+Beside it, in a task of its own and with the same certificate, `iroh.live.DiscoveryServer` tells endpoints their public address over UDP. Without it two endpoints behind different NATs stay on the relay.
+
+## Changes since 0.1
+
+New, and nothing to do for whoever does not use it: `Config.relays`, `Config.lookup`, `Config.roots` with `MOZILLA_ROOTS`, `Config.n0`, `Relay.discovery_port`, `DiscoveryServer`; dialling every address at once and reaching a peer on its own relay.
+
+What a program written for 0.1 may have to change:
+
+- `iroh.live.Live` also needs `std.sys.Fs`, which `std.sys.Host` has: without name servers in the config it reads `/etc/resolv.conf`.
+- `iroh.Event` has one more case, `LookupFailed { why }`. It comes only with `Config.lookup`, but a `match` without `_` has to name it.
+- `iroh.live.Wire.new` takes one more argument, the contexts to trust: `[]` for the system's roots, as before.
 
 ## Benchmarks
 

@@ -79,6 +79,9 @@ priv struct Sock {
     seen: Option<std.sys.SocketAddr>,
     asked: [u8; 12],
     ask_at: u64,
+    /// The connection to whoever tells it by QUIC, or none, and how many there were.
+    scout: Vec<quic.Connection>,
+    scouted: u64,
 }
 
 linear struct End {
@@ -99,7 +102,7 @@ linear struct End {
     /// What our relay is, or can be, and which of several it is.
     ours: Vec<iroh.Relay>,
     survey: Survey,
-    /// From `trust_only`, or none: then the system's roots count.
+    /// From `trust_only`, for https and for discovery, or none: then the system's roots count.
     trusted: Vec<quic.ClientTlsCtx>,
     lookup: Option<iroh.Lookup>,
     told: Told,
@@ -116,6 +119,8 @@ linear struct End {
     reflectors: Vec<std.sys.SocketAddr>,
     /// The name and port of the relay's host, if that reflects: whoever is found under it is in `reflectors`.
     mirror: Option<(str, u16)>,
+    /// Our relay, if its host tells it by QUIC.
+    teller: Option<iroh.Relay>,
     lines: Vec<Line>,
     /// Dials that wait for something before they can start a way.
     dials: Vec<Dial>,
@@ -186,7 +191,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     if config.max_packet < quic.MIN_INITIAL_UDP_PAYLOAD || config.max_packet > quic.JUMBO { fail iroh.Error.Invalid { why: "max_packet must be 1200 to 8940" } }
     let trusted: Vec<quic.ClientTlsCtx> = Vec.new_linear()
     errdefer distrust(move trusted)
-    if config.roots is .Some(pem) { trusted.push_linear(trust_only(pem)?) }
+    if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY] { trusted.push_linear(trust_only(pem, alpn)?) } }
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
@@ -210,35 +215,38 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let socks: Vec<Sock> = Vec.new_linear()
     errdefer drop_socks(move socks)
     for at in config.listen {
-        let fd = std.sys.bind_udp(at) catch { e => fail io(e) }
+        let fd = std.sys.bind_udp(at) catch { e => {
+            if !socks.is_empty_linear() && at.ip() == std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED) { continue }
+            fail io(e)
+        } }
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
         if std.sys.Net.native_fd(fd) is .Some(_) { quic.tune(fd) }
         let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
-        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: [0u8; 12], ask_at: 0 })
+        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: [0u8; 12], ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
     }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), max_packet: config.max_packet, tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
 }
 
 /// Asks the reflectors of `relay` from now on.
-fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) {
+fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { quic.Native } {
     e.reflectors = []
     e.mirror = .None
-    for i in 0..e.socks.len_linear() {
-        e.socks[i].seen = .None
-        e.socks[i].ask_at = 0
-    }
+    e.teller = .None
+    e.ask_anew()
+    for i in 0..e.socks.len_linear() { e.socks[i].seen = .None }
     let .Some(r) = relay else { return }
     e.reflectors = r.reflectors.clone()
-    let .Some(port) = r.reflector_port else { return }
+    if r.discovery_port is .Some(_) { e.teller = .Some(r.clone()) }
+    let .Some(port) = (if r.discovery_port is .Some(_) { r.discovery_port } else { r.reflector_port }) else { return }
     let .Ok(url) = try iroh.RelayUrl.parse(r.url) else { return }
     if (try std.sys.SocketAddr.parse_ip(url.name(), port)) is .Ok(at) {
         e.reflectors.push(at)
@@ -291,9 +299,10 @@ priv fn drop_unopened(move links: Vec<Link>) needs { quic.Native } {
     }
 }
 
-priv fn drop_socks(move socks: Vec<Sock>) needs { std.sys.Net } {
+priv fn drop_socks(move socks: Vec<Sock>) needs { quic.Native, std.sys.Net } {
     std.Vec.drain_with(move socks) { move s =>
-        let Sock { fd, .. } = move s
+        let Sock { fd, scout, .. } = move s
+        drop_scouts(move scout)
         std.sys.Net.close_quiet(move fd)
     }
 }
@@ -560,6 +569,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native, s
 priv fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
     if take_probe(mut e, packet, from, now) { return }
     if e.reflectors.contains(from) {
+        if !e.socks[s].scout.is_empty_linear() { return e.hear_scout(s, packet, from, now) }
         if iroh.read_address_answer(packet, e.socks[s].asked) is .Some(seen) {
             e.socks[s].seen = .Some(seen)
             e.socks[s].ask_at = now + 25 * SECOND
@@ -582,7 +592,7 @@ priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs {
 }
 
 /// Takes in what the sockets have.
-priv fn End.take_in(mut e: End, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.take_in(mut e: End, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
     for s in 0..e.socks.len_linear() {
         // Nothing there, or an old packet's bad news, which its line's timers handle, ends both.
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
@@ -638,7 +648,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
     e.drop_links(now)
     if !e.gone.is_empty_linear() { hang_up_all(move std.mem.replace(mut e.gone, Vec.new_linear()), mut poller) }
     e.step_links(mut poller, mut count, now)
-    ask_reflector(mut e, now)
+    if e.teller is .None { ask_reflector(mut e, now) } else { e.scout_tick(now) }
     e.end_ways(now)
     let i: u64 = 0
     while i < e.lines.len_linear() {
@@ -752,7 +762,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { quic.Native } {
         if l.quic.next_expiry_ns() is .Some(at) { next = std.num.min(next, at) }
         next = std.num.min(next, if l.up { l.punch.at } else { l.until })
     }
-    if !e.reflectors.is_empty() { for s in e.socks.view_linear() { next = std.num.min(next, s.ask_at) } }
+    if !e.reflectors.is_empty() { for s in e.socks.view_linear() { next = std.num.min(next, scout_due(s)) } }
     for l in e.links.view_linear() {
         next = std.num.min(next, if l.stage == .Ready { l.heard + QUIET_NS } else { l.due })
         if l.raw != e.home { next = std.num.min(next, l.needed + KEEP_NS) }
@@ -981,13 +991,14 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
 }
 
 /// The system chose the way and our address when it made the sockets for one address. `plug` makes others.
-fn End.network_changed(mut e: End) {
+fn End.network_changed(mut e: End) needs { quic.Native } {
+    e.ask_anew()
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
     e.look_around()
     e.wake()
 }
 
-priv fn State.network_changed(mut s: State, at: iroh.Binding) { if (try s.end(at.raw)) is .Ok(i) { s.ends[i].network_changed() } }
+priv fn State.network_changed(mut s: State, at: iroh.Binding) needs { quic.Native } { if (try s.end(at.raw)) is .Ok(i) { s.ends[i].network_changed() } }
 
 priv fn State.trust(mut s: State, conn: iroh.Conn) fails { iroh.Error } {
     let (e, i) = s.line(conn)?

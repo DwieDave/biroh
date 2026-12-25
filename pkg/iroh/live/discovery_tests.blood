@@ -1,0 +1,144 @@
+namespace iroh.live
+
+/// Our server's certificate is for localhost and this machine's addresses.
+priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.sys.Host, quic.Native } fails { iroh.Error, std.NotFound } {
+    let .Some(cert) = https().cert else { fail std.NotFound {} }
+    let v4 = DiscoveryServer.bind(std.sys.SocketAddr.localhost(0), cert)?
+    errdefer v4.close()
+    (move v4, DiscoveryServer.bind(std.sys.SocketAddr.localhost_v6(v4.addr.port()), cert)?)
+}
+
+/// An endpoint with a socket each for IPv4 and IPv6 whose relay is on this machine.
+priv fn asker(relay: iroh.Relay, roots: Option<str>) -> End needs { std.sys.Host, quic.Native } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(relay.clone()), roots: roots.clone(), listen: [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, 1)?
+    end_found(mut e, "localhost", ["127.0.0.1", "::1"])
+    e
+}
+
+/// Lets `e` and the servers talk, at `now` for `e`, until its first `n` sockets were told something else than `was`.
+priv fn talk(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, n: u64, was: Option<std.sys.SocketAddr>, now: u64) needs { std.sys.Host, quic.Native } fails { iroh.Error } {
+    let count: u64 = 1
+    for k in 0..100 {
+        e.scout_tick(now + k * MILLI)
+        a.step(2)?
+        b.step(2)?
+        e.take_in(mut count, now + k * MILLI)
+        let told: u64 = 0
+        for i in 0..n { if e.socks[i].seen is .Some(_) && e.socks[i].seen != was { told += 1 } }
+        if told == n { return }
+    }
+}
+
+priv fn test_pin() -> [u8; 32] fails { std.Malformed } {
+    let pin: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
+    pin
+}
+
+test "each socket learns its address by QUIC, by a pinned CA or by roots of our own" {
+    provide { std.sys.Host, quic.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        for pinned in [true, false] {
+            let relay = iroh.Relay { url: "https://localhost:1", ca_sha256: if pinned { .Some(test_pin()?) } else { .None }, discovery_port: .Some(a.addr.port()) }
+            let e = asker(relay, if pinned { .None } else { .Some(std.sys.Fs.read_text("$TESTDATA/ca.pem")?) })?
+            let r = try talk(mut e, mut a, mut b, 2, .None, std.sys.Clock.now())
+            let (near, seen) = ((e.socks[0].near, e.socks[1].near), (e.socks[0].seen, e.socks[1].seen))
+            end_close(move e, std.sys.Clock.now() + SECOND)
+            r?
+            assert seen == (.Some(near.0), .Some(near.1))
+        }
+    }
+}
+
+test "nobody without the right certificate tells us an address" {
+    provide { std.sys.Host, quic.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        for (url, pin) in [("https://localhost:1", [7u8; 32]), ("https://relay.example:1", test_pin()?)] {
+            let e = asker(iroh.Relay { url: url.clone(), ca_sha256: .Some(pin), discovery_port: .Some(a.addr.port()) }, .None)?
+            end_found(mut e, "relay.example", ["127.0.0.1", "::1"])
+            let r = try talk(mut e, mut a, mut b, 2, .None, std.sys.Clock.now())
+            let (seen, tried) = (e.socks[0].seen, e.socks[0].scouted)
+            end_close(move e, std.sys.Clock.now() + SECOND)
+            r?
+            assert seen == .None && tried == 1
+        }
+    }
+}
+
+/// What `e` was told while only `mute` was asked, after that, and once its packets came from another port, which is the last one.
+priv fn three_looks(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, mute: std.os.Fd, now: u64) -> [Option<std.sys.SocketAddr>; 4] needs { std.sys.Host, quic.Native } fails { iroh.Error, std.sys.IoError } {
+    e.reflectors = [std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?), a.addr]
+    talk(mut e, mut a, mut b, 1, .None, now)?
+    let at_first = e.socks[0].seen
+    // It is given up, and the next one is asked.
+    for k in 0..40 { e.scout_tick(now + SECOND + k * 100 * MILLI) }
+    talk(mut e, mut a, mut b, 1, .None, now + 6 * SECOND)?
+    let then = e.socks[0].seen
+    // As if a NAT gave us another port: the next packet, which only keeps the connection, comes from there.
+    let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let old = std.mem.replace(mut e.socks[0].fd, move other)
+    std.sys.Net.close_quiet(move old)
+    std.sys.Net.set_nonblocking(e.socks[0].fd, true)?
+    talk(mut e, mut a, mut b, 1, then, now + 32 * SECOND)?
+    [at_first, then, e.socks[0].seen, .Some(std.sys.SocketAddr.localhost(std.sys.Net.local_port(e.socks[0].fd)?))]
+}
+
+test "a dead address is left for the next one, and a new address of ours is noticed" {
+    provide { std.sys.Host, quic.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        // Takes packets and says nothing.
+        let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move mute)
+        let e = asker(iroh.Relay { url: "https://localhost:1", ca_sha256: .Some(test_pin()?), discovery_port: .Some(a.addr.port()) }, .None)?
+        let now = std.sys.Clock.now()
+        let near = e.socks[0].near
+        let looks: Option<[Option<std.sys.SocketAddr>; 4]> = try three_looks(mut e, mut a, mut b, mute, now)
+        end_close(move e, now + 60 * SECOND)
+        let .Some(l) = looks else { fail std.NotFound {} }
+        assert l[0] == .None && l[1] == .Some(near) && l[2] == l[3] && l[2] != l[1]
+    }
+}
+
+/// Asks iroh's relay, then has iroh ask ours. True when both heard the truth, or when there is no iroh to try it with.
+priv fn both_ways() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, iroh.Error } {
+    let .Some(path) = peer_path() else { return true }
+    let host = spawn(path, ["serve", "--relay", "--tls"])?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let sha256: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(said(mut host, mut heard, "pin")?, mut sha256)?
+    let port = std.num.parse_u64(said(mut host, mut heard, "quic")?)?.to_u16()
+    let e = asker(iroh.Relay { url: said(mut host, mut heard, "relay")?, ca_sha256: .Some(sha256), discovery_port: .Some(port) }, .None)?
+    let count: u64 = 1
+    for _ in 0..200 { if e.socks[0].seen is .None { alone(mut e, 10, mut count) ?? () } }
+    let (near, seen) = (e.socks[0].near, e.socks[0].seen)
+    end_close(move e, std.sys.Clock.now())
+    assert seen == .Some(near)
+
+    let (a, b) = tellers()?
+    defer a.close()
+    defer b.close()
+    // The relay in its list does not answer, which its report does not wait for.
+    let caller = spawn(path, ["seen", "--relay", "https://127.0.0.1:1", "--ca", "$TESTDATA/ca.pem", "--port", "${a.addr.port()}"])?
+    defer caller.abort()
+    let printed = std.bytes.Bytes.new()
+    let bound = said(mut caller, mut printed, "addr")?
+    for _ in 0..1_000 {
+        if printed.to_str()?.contains("seen ") { break }
+        a.step(5)?
+        let _ = caller.read_stdout_within(mut printed, MILLI) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, x => fail x }
+    }
+    said(mut caller, mut printed, "seen")? == bound
+}
+
+test "iroh's relay tells us our address, and our server tells iroh" {
+    provide { std.sys.Host, quic.Native } { assert both_ways()? }
+}

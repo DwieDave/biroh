@@ -5,6 +5,7 @@
 //!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic]   send one line, print the echo
+//!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take                             what `iroh_speed take shaped` does, on 127.0.0.1:45002
 //!   iroh-interop keys [--port N]                  what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
@@ -18,10 +19,12 @@ use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrRe
 use iroh::endpoint::presets;
 use iroh::dns::DnsResolver;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
-use iroh_relay::server::{CertConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig};
+use iroh_relay::server::{CertConfig, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig};
 use iroh_relay::client::{Client, ClientBuilder};
 use iroh_relay::protos::relay::{ClientToRelayMsg, RelayToClientMsg};
 use iroh_relay::tls::CaTlsConfig;
+use iroh_relay::RelayQuicConfig;
+use iroh::Watcher;
 use futures_util::{SinkExt, StreamExt};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
@@ -182,7 +185,14 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
         relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
-        (Some(Server::spawn(config).await?), Some(url))
+        if tls {
+            config.quic = Some(QuicConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        }
+        let server = Server::spawn(config).await?;
+        if let Some(addr) = server.quic_addr() {
+            println!("quic {}", addr.port());
+        }
+        (Some(server), Some(url))
     } else {
         (None, None)
     };
@@ -239,6 +249,29 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     tx.finish()?;
     println!("echo {}", String::from_utf8_lossy(&rx.read_to_end(1 << 20).await?));
     conn.close(0u32.into(), b"done");
+    ep.close().await;
+    Ok(())
+}
+
+async fn seen(relay: RelayUrl, ca: CertificateDer<'static>, port: u16) -> Res<()> {
+    let map = RelayMap::from_iter([iroh::RelayConfig::new(relay, Some(RelayQuicConfig::new(port)))]);
+    let ep = Endpoint::builder(presets::Minimal)
+        .clear_address_lookup()
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .ca_tls_config(CaTlsConfig::custom_roots([ca]))
+        .relay_mode(RelayMode::Custom(map))
+        .bind()
+        .await?;
+    println!("addr {}", ep.bound_sockets()[0]);
+    let mut reports = ep.net_report();
+    loop {
+        if let Some(at) = reports.initialized().await.global_v4 {
+            println!("seen {at}");
+            break;
+        }
+        reports.updated().await?;
+    }
     ep.close().await;
     Ok(())
 }
@@ -438,6 +471,10 @@ async fn main() -> Res<()> {
             let relay = value("--relay").map(|r| r.parse()).transpose()?;
             connect(id, addr, relay, ca, flag("--classic")).await?
         }
+        Some("seen") => {
+            let relay = value("--relay").ok_or("--relay is missing")?.parse()?;
+            seen(relay, ca.ok_or("--ca is missing")?, value("--port").ok_or("--port is missing")?.parse()?).await?
+        }
         Some("lookup") => lookup().await?,
         Some("take") => take().await?,
         Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?).await?,
@@ -451,7 +488,7 @@ async fn main() -> Res<()> {
                 idle(to, number("--clients")?, seconds).await?
             }
         }
-        _ => return Err("usage: iroh-interop identity | serve | connect | lookup | take | keys | load | idle".into()),
+        _ => return Err("usage: iroh-interop identity | serve | connect | seen | lookup | take | keys | load | idle".into()),
     }
     Ok(())
 }

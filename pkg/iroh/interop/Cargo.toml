@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 data-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs", "unstable-net-report"] }
 iroh-dns-server = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs"] }

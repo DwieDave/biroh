@@ -1,0 +1,110 @@
+/// QUIC address discovery, as iroh does it: whoever has a connection to a relay's host hears from it which address its packets
+/// come from.
+namespace iroh.live
+
+/// What is spoken there.
+priv const DISCOVERY: str = "/iroh-qad/0"
+
+/// Tells endpoints which address their packets come from, as iroh's relays do: iroh asks it, and whoever sets
+/// `iroh.Relay.discovery_port`. It runs beside a relay with the same certificate, in a task of its own.
+// ponytail: no Retry, so a flood of made-up addresses can take all places for ten seconds. The relay itself does not depend on it.
+pub linear struct DiscoveryServer {
+    priv quic: quic.Server,
+    pub addr: std.sys.SocketAddr,
+}
+
+pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> DiscoveryServer needs { quic.Native, std.sys.Net, std.sys.Poll } fails { iroh.Error } {
+    // As iroh's: no streams, and whoever says nothing for 35 seconds is forgotten.
+    let transport = quic.TransportConfig { address_discovery: true, max_idle_timeout_ms: 35_000, initial_max_streams_bidi: 0, initial_max_streams_uni: 0 }
+    let server = quic.Server.bind(at, quic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: [DISCOVERY], transport, max_connections: 4_096 }) catch { e => fail of_quic(e) }
+    let addr = server.local_addr()
+    DiscoveryServer { quic: move server, addr }
+}
+
+/// Answers what has arrived, after waiting up to `timeout_ms` for something. Call it in a loop.
+pub fn DiscoveryServer.step(mut s: DiscoveryServer, timeout_ms: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+    s.quic.drive_once(timeout_ms) catch { e => fail of_quic(e) }
+    while s.quic.next_event() is .Some(_) {}
+}
+
+pub fn DiscoveryServer.close(move s: DiscoveryServer) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let DiscoveryServer { quic, .. } = move s
+    quic.close()
+}
+
+priv fn drop_scouts(move scouts: Vec<quic.Connection>) needs { quic.Native } { std.Vec.drain_with(move scouts) { move c => c.destroy() } }
+
+/// Has every socket ask for its address again, by a new connection if it is by QUIC.
+fn End.ask_anew(mut e: End) needs { quic.Native } {
+    for i in 0..e.socks.len_linear() {
+        drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear()))
+        e.socks[i].ask_at = 0
+        e.socks[i].scouted = 0
+    }
+}
+
+/// A connection from socket `i` to `to`, where the host of `r` tells our address.
+priv fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> quic.Connection needs { quic.Native } fails { quic.Error, iroh.Error } {
+    let host = iroh.RelayUrl.parse(r.url)?.name()
+    // As iroh's client. Its packets also keep the NAT's mapping.
+    let transport = quic.TransportConfig { address_discovery: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: quic.MIN_INITIAL_UDP_PAYLOAD }
+    let near = e.socks.view_linear()[i].near
+    if r.ca_sha256 is .None && !e.trusted.is_empty_linear() { return quic.Connection.client_with_tls(e.trusted.view_linear()[1], host, transport, near, to, now)? }
+    let ctx = quic.ClientTlsCtx.new(quic.ClientConfig { alpn: [DISCOVERY] })?
+    defer ctx.close()
+    if r.ca_sha256 is .Some(sha256) { ctx.pin_ca(sha256)? }
+    quic.Connection.client_with_tls(ctx, host, transport, near, to, now)?
+}
+
+/// Gives every socket its connection, one address of the host after the other until one answers, and sends what those have to.
+fn End.scout_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
+    let .Some(r) = e.teller else { return }
+    for i in 0..e.socks.len_linear() {
+        if e.socks[i].scout.is_empty_linear() {
+            if now < e.socks[i].ask_at { continue }
+            let v4 = e.socks[i].near.is_v4()
+            let all = e.reflectors.filter({ a => a.is_v4() == v4 })
+            if all.is_empty() {
+                e.socks[i].ask_at = NEVER
+                continue
+            }
+            let to = all[e.socks[i].scouted % all.len()]
+            e.socks[i].scouted += 1
+            // When it fails. After the last one there is a pause.
+            e.socks[i].ask_at = now + (if e.socks[i].scouted % all.len() == 0 { 60 * SECOND } else { SECOND })
+            let made: Option<quic.Connection> = try e.scout_to(i, r, to, now)
+            if move made is .Some(c) { e.socks[i].scout.push_linear(move c) } else { continue }
+        }
+        if (try e.send_scout(i, now)) is .Err(_) { drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
+    }
+}
+
+priv fn End.send_scout(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net } fails { quic.Error } {
+    if e.socks[i].scout[0].next_expiry_ns() is .Some(at) && at <= now { e.socks[i].scout[0].handle_expiry(now)? }
+    let packet = std.bytes.Bytes.new()
+    loop {
+        packet.clear()
+        if e.socks[i].scout[0].write_packet(mut packet, now)? == 0 { return }
+        if e.socks[i].scout[0].remote_addr() is .Some(to) { let _ = std.sys.Net.send_to(e.socks[i].fd, to, packet.view_of()) ?? 0 }
+    }
+}
+
+/// Takes in what the host at `from` says to socket `i`.
+fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, now: u64) needs { quic.Native } {
+    let near = e.socks[i].near
+    if (try e.socks[i].scout[0].read_packet(packet, near, from, now)) is .Err(_) { return drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
+    if e.socks[i].scout[0].seen_at() is .Some(at) {
+        let at = unmapped(at)
+        if at.is_v4() == near.is_v4() { e.socks[i].seen = .Some(at) }
+    }
+}
+
+/// A host that listens for IPv6 and IPv4 at once sees `::ffff:192.0.2.1`.
+priv fn unmapped(at: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .V6(ip) = at.ip() else { return at }
+    let b = ip.octets()
+    if b[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]), at.port()) } else { at }
+}
+
+/// When socket `s` has to do something about its address.
+fn scout_due(s: Sock) -> u64 needs { quic.Native } { if s.scout.is_empty_linear() { s.ask_at } else { s.scout.view_linear()[0].next_expiry_ns() ?? NEVER } }

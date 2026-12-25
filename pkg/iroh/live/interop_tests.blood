@@ -220,6 +220,8 @@ test "a token leaves this machine only over https, and only https has a CA to pi
         assert !takes(iroh.Relay { url: "http://relay.example/", token: move token })
         assert takes(iroh.Relay { url: "http://relay.example/" })
         assert !takes(iroh.Relay { url: "http://relay.example/", ca_sha256: .Some([7u8; 32]) })
+        assert takes(iroh.Relay { url: "https://relay.example/", discovery_port: .Some(7842) })
+        assert !takes(iroh.Relay { url: "https://relay.example/", discovery_port: .Some(7842), reflector_port: .Some(3478) })
     }
 }
 

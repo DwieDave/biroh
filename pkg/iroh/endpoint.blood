@@ -28,9 +28,15 @@ pub struct Relay {
     /// Instead of `reflectors`: the port at which the host in `url` does that, at every address its name has. They
     /// are looked up together with the relay's, each time that is.
     pub reflector_port: Option<u16> = .None
+    /// Instead of both: the port at which that host does it as iroh's relays do, by QUIC address discovery. Theirs is
+    /// `DISCOVERY_PORT`. Its certificate is checked like the relay's.
+    pub discovery_port: Option<u16> = .None
     /// The HTTP proxy that leads there. Without it the relay is dialled directly, whatever the environment says.
     pub proxy: Option<Proxy> = .None
 }
+
+/// Where iroh's relays tell endpoints their address, unless told otherwise.
+pub const DISCOVERY_PORT: u16 = 7842
 
 /// An HTTP proxy. Nothing here reads `HTTPS_PROXY` and its like: whoever wants a proxy names it.
 // Without Show, since `hello` may hold a login. No error quotes it.
@@ -93,7 +99,8 @@ pub struct Config {
     pub roots: Option<str> = .None
     /// With it, `connect` needs no more than an id, and asks for newer addresses even when it was given some.
     pub lookup: Option<Lookup> = .None
-    /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.
+    /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only. `[::]` beside another one is
+    /// left out on a machine without IPv6.
     pub listen: Vec<std.sys.SocketAddr> = []
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
     /// a path carries is found by probing.
