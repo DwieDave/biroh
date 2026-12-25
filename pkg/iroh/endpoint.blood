@@ -92,6 +92,16 @@ pub struct Lookup {
 @derive(Copy, Eq, Show)
 pub enum Congestion { Bbr, Cubic }
 
+/// How two endpoints agree on their first secret. Who they are is proved with Ed25519 either way.
+@derive(Copy, Eq, Show)
+pub enum KeyExchange {
+    /// X25519 with ML-KEM-768, and X25519 alone with a peer that has nothing else. iroh does the same.
+    PreferPostQuantum
+    /// Never X25519 alone: whoever records the connection today cannot read it with a quantum computer later. A peer
+    /// without ML-KEM does not get through, such as iroh built with `tls-ring` only.
+    PostQuantumOnly
+}
+
 pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
@@ -111,6 +121,8 @@ pub struct Config {
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940
     pub congestion: Congestion = .Bbr
+    /// For connections with peers. Relays and lookup servers with https are free to choose.
+    pub key_exchange: KeyExchange = .PreferPostQuantum
     /// How much of one stream may wait to be read, 1,250,000 to 1,000,000,000 bytes. Every stream starts with 1,250,000,
     /// iroh's fixed value, which is 100 Mbit/s at a round trip of 100 ms. With more here that grows while the reader
     /// keeps up, and so does what `write` takes. The price is memory: a stream that grew and is then left unread holds

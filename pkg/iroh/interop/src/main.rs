@@ -14,7 +14,7 @@
 //!
 //! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
 //!
-//! Key exchange is X25519MLKEM768 only, as our endpoints ask for; --classic allows the rest.
+//! Key exchange is X25519MLKEM768 only, which our endpoints prefer; with --classic it is X25519 only, as in an iroh without it.
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::presets;
 use iroh::dns::DnsResolver;
@@ -128,9 +128,7 @@ fn relay_tls() -> Res<(CertificateDer<'static>, rustls::ServerConfig)> {
 
 async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, at: SocketAddr, both: bool) -> Res<Endpoint> {
     let mut provider = aws_lc_rs::default_provider();
-    if !classic {
-        provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
-    }
+    provider.kx_groups = vec![if classic { aws_lc_rs::kx_group::X25519 } else { aws_lc_rs::kx_group::X25519MLKEM768 }];
     let mut builder = Endpoint::builder(presets::Minimal)
         .crypto_provider(Arc::new(provider))
         .secret_key(key)

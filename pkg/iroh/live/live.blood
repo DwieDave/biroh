@@ -4,8 +4,6 @@
 /// for a direct path and moves there, and moves back when that dies (`direct.blood`).
 namespace iroh.live
 
-/// The only key exchange offered, so recorded traffic stays safe from quantum computers.
-priv const GROUPS: str = "X25519MLKEM768"
 /// How long a handshake may take, as long as QUIC itself waits.
 priv const TRY_NS: u64 = 10 * SECOND
 /// Connections others may have open to us at once.
@@ -89,6 +87,7 @@ linear struct End {
     key: iroh.SecretKey,
     alpns: Vec<str>,
     transport: quic.TransportConfig,
+    exchange: iroh.KeyExchange,
     tls: quic.ServerTlsCtx,
     /// What our Retry packets are made with.
     retry: [u8; 32],
@@ -182,8 +181,11 @@ priv fn broken_by(r: Result<(), quic.Error>) -> Option<str> {
     }
 }
 
-/// The key as the TLS library takes it. The copy is wiped by the caller.
-priv fn raw_config(seed: [u8; 32], alpns: Vec<str>) -> quic.RawKeyConfig { quic.RawKeyConfig { seed, alpn: alpns.clone(), groups: GROUPS } }
+/// The key as the TLS library takes it. The copy is wiped by the caller. Of the groups, a client sends a share for each with
+/// `*`, so that neither costs a round trip. Whatever stands before `/` is taken if both ends have it.
+priv fn raw_config(seed: [u8; 32], alpns: Vec<str>, exchange: iroh.KeyExchange = .PreferPostQuantum) -> quic.RawKeyConfig {
+    quic.RawKeyConfig { seed, alpn: alpns.clone(), groups: match exchange { .PreferPostQuantum => "*X25519MLKEM768/*X25519", .PostQuantumOnly => "X25519MLKEM768" } }
+}
 
 priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
@@ -203,7 +205,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     errdefer drop_unopened(move links)
     let seed = key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ServerTlsCtx.with_raw_key(raw_config(seed, config.alpns)) catch { e => fail of_quic(e) }
+    let tls = quic.ServerTlsCtx.with_raw_key(raw_config(seed, config.alpns, config.key_exchange)) catch { e => fail of_quic(e) }
     errdefer tls.close()
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
@@ -223,7 +225,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let e = End {
-        raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: transport(config), tls: move tls, retry,
+        raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: transport(config), exchange: config.key_exchange, tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
         ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
     }

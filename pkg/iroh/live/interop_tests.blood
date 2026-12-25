@@ -56,12 +56,15 @@ priv fn bind_as(seed: u8, config: iroh.Config) -> iroh.Binding needs { iroh.Endp
     iroh.Endpoint.bind(key, config)?
 }
 
+/// When a test gives up, however much there still is to do.
+priv fn a_minute_from_now() -> u64 { std.perf.now_ns() + 60 * SECOND }
+
 /// Waits for an event `want` takes, until nothing came in a hundred waits of a tenth of a second. Only those count: how many
-/// pieces something comes in says nothing about how long it takes.
+/// pieces something comes in says nothing about how long it takes. A minute is the most.
 priv fn wait_for(at: iroh.Binding, want: |iroh.Event| -> bool) -> iroh.Event needs { iroh.Endpoint } fails { iroh.Error, Missing } {
     let instead = ""
-    let quiet: u64 = 0
-    while quiet < 100 {
+    let (quiet, end) = (0u64, a_minute_from_now())
+    while quiet < 100 && std.perf.now_ns() < end {
         if iroh.Endpoint.next(at, 100)? is .Some(event) {
             if want(event) { return event }
             instead = "$instead $event"
@@ -78,8 +81,8 @@ priv fn echo(at: iroh.Binding, conn: iroh.Conn, text: str) -> str needs { iroh.E
     if sent != bytes.len() { fail Missing { what: "room for ${bytes.len()} bytes", instead: "$sent" } }
     iroh.Endpoint.finish(stream)?
     let got = std.bytes.Bytes.new()
-    let quiet: u64 = 0
-    while quiet < 100 {
+    let (quiet, end) = (0u64, a_minute_from_now())
+    while quiet < 100 && std.perf.now_ns() < end {
         let r = iroh.Endpoint.read(stream, mut got, 65_536)?
         if r.fin { return got.to_str()? }
         if r.len == 0 && iroh.Endpoint.next(at, 100)? == .None { quiet += 1 }
@@ -99,13 +102,15 @@ priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpo
     if said is .RelayFailed { why, .. } { why.clone() } else { "it let us in" }
 }
 
-/// Dials the Rust peer and talks to it. True when it went through, or when there is no peer to try it with.
-priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+/// Dials the Rust peer and talks to it. True when it went through, or when there is no peer to try it with. A `classic` one
+/// has no post-quantum key exchange.
+priv fn dial(by: By, classic: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let .Some(path) = peer_path() else { return true }
     let relayed = by != .Udp
     let args: Vec<str> = ["serve"]
     if relayed { args.push("--relay") }
     if by == .TlsRelay { args.push("--tls") }
+    if classic { args.push("--classic") }
     let child = spawn(path, args)?
     defer child.abort()
     let seen = std.bytes.Bytes.new()
@@ -131,6 +136,14 @@ priv fn dial(by: By) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts
         config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?)
     }
     provide { Live } {
+        if classic {
+            let strict = config.clone()
+            strict.key_exchange = .PostQuantumOnly
+            let at = bind_as(0x33, strict)?
+            let bad = iroh.Endpoint.connect(at, to, NET)?
+            assert wait_for(at, { e => e.is_of(bad) })? is .Closed { why: .Lost { .. }, .. }
+            iroh.Endpoint.close(at)?
+        }
         let at = bind_as(0x33, config)?
         if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
 
@@ -186,7 +199,7 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
 }
 
 /// Lets the Rust peer dial us, and echoes what it says. True as for `dial`.
-priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let .Some(path) = peer_path() else { return true }
     // The relay runs inside a serving peer.
     let host = spawn(path, ["serve", "--relay"])?
@@ -198,7 +211,9 @@ priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.tes
     provide { Live } {
         let at = bind_as(0x33, config)?
         if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
-        assert take_call(at, path, if relayed { ["--relay", url.clone()] } else { ["--addr", iroh.Endpoint.address(at)?.direct[0].text()] })?
+        let how: Vec<str> = if relayed { ["--relay", url.clone()] } else { ["--addr", iroh.Endpoint.address(at)?.direct[0].text()] }
+        if classic { how.push("--classic") }
+        assert take_call(at, path, how)?
         iroh.Endpoint.close(at)?
     }
     true
@@ -206,8 +221,8 @@ priv fn answer(relayed: bool) -> bool needs { std.sys.Host, quic.Native, std.tes
 
 /// "" when we got through to iroh, or it to us, or else what was waited for in vain. Of an error that ends a test only the
 /// name is printed.
-priv fn missed(by: By, dials_us: bool) -> str needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
-    let went = try { if dials_us { answer(by == .Relay)? } else { dial(by)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
+priv fn missed(by: By, dials_us: bool, classic: bool = false) -> str needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
+    let went = try { if dials_us { answer(by == .Relay, classic)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
     if went { "" } else { "it ended otherwise" }
 }
 
@@ -254,4 +269,11 @@ test "iroh dials us through a relay" {
 
 test "iroh dials us directly" {
     provide { std.sys.Host, quic.Native } { assert missed(.Udp, true)? == "" }
+}
+
+test "an iroh without post-quantum key exchange and we get through to each other, unless we are told not to" {
+    provide { std.sys.Host, quic.Native } {
+        assert missed(.Udp, false, true)? == ""
+        assert missed(.Udp, true, true)? == ""
+    }
 }

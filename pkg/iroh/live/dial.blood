@@ -48,7 +48,7 @@ fn End.start(mut e: End, peer: iroh.EndpointId, ways: Vec<Route>, via: u64, alpn
 {
     let seed = e.key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()]), peer.to_bytes()) catch { q => fail of_quic(q) }
+    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()], e.exchange), peer.to_bytes()) catch { q => fail of_quic(q) }
     defer tls.close()
     for way in ways { e.dial(tls, peer, way, via, alpn, raw, now)? }
 }
