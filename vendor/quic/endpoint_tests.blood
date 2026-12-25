@@ -741,3 +741,32 @@ test "live Server enforces max_connections cap and accepts a new client after on
         }
     }
 }
+
+test "a client that no packet can reach does not stop the server" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let s = Server.bind(std.sys.SocketAddr.localhost(0), test_server_cfg(TransportConfig {}, ["h3"]))?
+        defer s.close()
+        // So many protocols that its hello takes more than one packet, and only the first is not answered by `flush_all`.
+        let tls = ClientTlsCtx.new(test_client_cfg(TransportConfig {}, ["h3", std.text.repeat("a", 250), std.text.repeat("b", 250), std.text.repeat("c", 250), std.text.repeat("d", 250)]))?
+        defer tls.close()
+        // An address for examples (RFC 5737), and a socket on 127.0.0.1 cannot send there: nothing leaves this machine.
+        let nowhere = std.sys.SocketAddr.parse("192.0.2.1:9")?
+        assert (try std.sys.Net.send_to(s.sock, nowhere, b"x")) is .Err(_)
+        // In the past, since the server has the real clock.
+        let now = std.sys.Clock.now() - 100_000_000
+        let c = Connection.client_with_tls(tls, "localhost", TransportConfig {}, nowhere, s.local_addr(), now)?
+        defer c.destroy()
+        let (packet, id, slot, known) = (std.bytes.Bytes.new(), ConnectionId.empty(), 0u64, false)
+        let count: u64 = 0
+        while c.write_packet(mut packet, now)? > 0 {
+            count += 1
+            // Or the second would have to wait its turn.
+            now += 1_000_000
+            server_ingest_packet(mut s, packet.view_of(), nowhere, now, mut id, mut slot, mut known)
+            packet.clear()
+        }
+        assert count > 1 && s.peers.len() == 1 && s.peers[0].tx_dirty
+        s.drive_once(1)?
+        assert s.peers.len() == 1
+    }
+}

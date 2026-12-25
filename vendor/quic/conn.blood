@@ -593,6 +593,14 @@ pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { Native }
     .None
 }
 
+/// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
+pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let n = Native.conn_group(c.ptr, mut buf.slice_mut(0, 64))
+    if n <= 0i32 { return .None }
+    (try std.bytes.to_str(buf.view_of()[0..n.to_u64()])).ok()
+}
+
 /// Returns details of the local or peer `CONNECTION_CLOSE` error if the connection has closed.
 pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> needs { Native } {
     let st = raw_status_zero()

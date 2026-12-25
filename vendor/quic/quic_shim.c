@@ -461,19 +461,23 @@ void *blood_quic_tls_client_new(
                 return NULL;
             }
             X509_STORE *store = SSL_CTX_get_cert_store(ctx->ssl_ctx);
-            int loaded = 0;
-            for (;;) {
+            int loaded = 0, broken = 0;
+            ERR_clear_error();
+            while (!broken) {
                 X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-                if (!cert) break;
-                if (X509_STORE_add_cert(store, cert) == 1) {
-                    loaded++;
+                if (!cert) {
+                    /* No further one begins: the end of the list. Anything else is one that cannot be read. */
+                    broken = ERR_GET_REASON(ERR_peek_last_error()) != PEM_R_NO_START_LINE;
+                    break;
                 }
+                broken = X509_STORE_add_cert(store, cert) != 1;
+                loaded++;
                 X509_free(cert);
             }
             BIO_free(bio);
             ERR_clear_error();
-            if (loaded == 0) {
-                bq_set_err(err_buf, err_cap, err_len, "no valid certificates in CA PEM");
+            if (loaded == 0 || broken) {
+                bq_set_err(err_buf, err_cap, err_len, loaded == 0 ? "no valid certificates in CA PEM" : "a broken certificate in CA PEM");
                 SSL_CTX_free(ctx->ssl_ctx);
                 free(ctx);
                 return NULL;
@@ -3106,6 +3110,17 @@ int32_t blood_quic_conn_alpn(void *ptr, uint8_t *out, size_t out_cap) {
     if (alpn_len > out_cap) return BQ_ERR_BUF_TOO_SMALL;
     if (out) memcpy(out, alpn, alpn_len);
     return (int32_t)alpn_len;
+}
+
+/* The TLS name of the key exchange both agreed on. */
+int32_t blood_quic_conn_group(void *ptr, uint8_t *out, size_t out_cap) {
+    bq_conn *c = (bq_conn *)ptr;
+    const char *name = c && c->ssl ? SSL_get0_group_name(c->ssl) : NULL;
+    if (!name || !out) return 0;
+    size_t n = strlen(name);
+    if (n > out_cap) return BQ_ERR_BUF_TOO_SMALL;
+    memcpy(out, name, n);
+    return (int32_t)n;
 }
 
 size_t blood_quic_conn_close_reason(void *ptr, uint8_t *out, size_t out_cap) {

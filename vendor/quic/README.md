@@ -4,7 +4,8 @@ This is Blood's `pkg/quic` from v0.0.23, unchanged there since v0.0.22 (MIT, see
 
 - `ClientTlsCtx.with_raw_key(config, peer)`: a client that completes a handshake only with the holder of the Ed25519 key `peer`.
 - `ServerTlsCtx.with_raw_key(config)`: a server that takes any client proving an Ed25519 key.
-- `Connection.peer_raw_key()`: the key the peer proved.
+- `Connection.peer_raw_key()`: the key the peer proved. `Connection.negotiated_group()`: the key exchange both agreed on.
+- A list of CAs with one that cannot be read is refused, where Blood's takes those before it. And a `Server` takes a packet that cannot be sent for a lost one, where Blood's `drive_once` fails: a client names its own address, so it could stop the server for everybody.
 - `Connection.migrate(local, remote, now)`: moves a client's connection to another path once the peer has answered on it. The server has to set `TransportConfig.allow_migration`.
 - `TlsPipe`: one end of a TLS 1.3 connection without a socket, on the same contexts. A client sends nothing before the server's certificate and name are verified. A peer that asks for new keys more than four times in a megabyte is given up.
 - `ClientTlsCtx.pin_ca(sha256)`: the last certificate the server sends has to have this SHA-256, and is then the only root.
@@ -33,7 +34,7 @@ a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  native/linux/l
 
 **`ngtcp2.patch`** changes ngtcp2 in two places. The numbers are from a line of 100 ms there and back on one Mac, two runs each or more, iroh 1.7.0 beside it:
 
-- `ngtcp2_bbr.c` and its header: BBR computes its speed anew, from the round trip it has measured, when the window was full for the first time. ngtcp2 begins with a guess of 1 ms, and until BBR's start is over the speed can only rise. So on a long line a stream filled the whole window at once, again and again, and a key pressed just after waited a round trip more: the slowest of about 113 took 195 ms, now 138, with iroh 113 to 129. Not before the window was full, because a true speed that early starts a timer after every single key. The window grows a little slower in the first second for it.
+- `ngtcp2_bbr.c` and its header: BBR computes its speed anew, from the round trip it has measured, when the window was full for the first time. ngtcp2 begins with a guess of 1 ms, and until BBR's start is over the speed can only rise. So on a long line a stream filled the whole window at once, again and again, and a key pressed just after waited a round trip more: the slowest of about 113 took 195 ms, 138 with this change, and about 103 since `write_burst` also sends less at once there, with iroh 112 to 129. Not before the window was full, because a true speed that early starts a timer after every single key. The window grows a little slower in the first second for it.
 - `ngtcp2_conn.c`: the peer hears of new room for a stream after an eighth of its window was read, as with iroh, not after a quarter. A stream that is held by its window carries 11.2 MB/s for it instead of 9.6, as much as iroh's.
 
 `window_tests.blood` of `iroh.live` fails without either.

@@ -843,7 +843,8 @@ priv fn Server.flush_slot(mut s: Server, slot: u64, now: u64) needs { Native, st
                 target,
                 buf_v[run_off..run_off + run_bytes],
                 lens_v[run_start..run_end],
-            )?
+            // Lost, as any packet can be. The client named that address, so it must not stop the server for the others.
+            ) catch { Error.IoError { .. } => true, e => fail e }
             if !full {
                 hit_backpressure = true
                 break
@@ -911,10 +912,7 @@ pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Cloc
         s.drain_peer_events(i)
         match r {
             .Ok(()) => i += 1,
-            .Err(e) => {
-                if e is .IoError { .. } { fail e }
-                s.remove_slot(i, true)
-            }
+            .Err(_) => s.remove_slot(i, true)
         }
     }
 }
