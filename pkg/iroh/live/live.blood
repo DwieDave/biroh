@@ -1,15 +1,13 @@
 /// `Endpoint.Live`: QUIC over UDP and through a relay.
 ///
-/// A dial tries the peer's direct addresses first and then the relay. A connection that comes up on the
-/// relay looks for a direct path and moves there, and moves back when that dies (`direct.blood`).
+/// A dial tries all of the peer's addresses at once (`dial.blood`). A connection that comes up on the relay looks
+/// for a direct path and moves there, and moves back when that dies (`direct.blood`).
 namespace iroh.live
 
 /// The only key exchange offered, so recorded traffic stays safe from quantum computers.
 priv const GROUPS: str = "X25519MLKEM768"
-/// How long one address gets before the next is tried.
-priv const TRY_NS: u64 = 3 * SECOND
-/// The last address gets as long as QUIC itself waits.
-priv const LAST_TRY_NS: u64 = 10 * SECOND
+/// How long a handshake may take, as long as QUIC itself waits.
+priv const TRY_NS: u64 = 10 * SECOND
 /// Connections others may have open to us at once.
 priv const MAX_LINES: u64 = 1024
 /// Those whose handshake is not done yet have their own places, so that they never take a connection's: so many
@@ -35,8 +33,9 @@ priv const OWN: u64 = 2
 @derive(Copy, Eq)
 priv enum Route { Direct(std.sys.SocketAddr), Relayed }
 
-/// One connection, or a dial on its way to becoming one.
+/// One connection, or one way of a dial that is to become one.
 priv linear struct Line {
+    /// The connection's number. The ways of one dial share it, and one of them at most is `up`.
     raw: u64,
     quic: quic.Connection,
     /// Who we dialled, or who the relay says is calling. The handshake has to prove it.
@@ -51,8 +50,7 @@ priv linear struct Line {
     proven: bool,
     up: bool,
     alpn: str,
-    /// Routes left to try when this one does not answer by `until`.
-    left: Vec<Route>,
+    /// When it is given up, unless it is `up`.
     until: u64,
     /// What its packets are addressed to, as far as `line_for` has asked.
     cids: Vec<quic.ConnectionId>,
@@ -83,7 +81,7 @@ priv struct Sock {
     ask_at: u64,
 }
 
-priv linear struct End {
+linear struct End {
     raw: u64,
     key: iroh.SecretKey,
     alpns: Vec<str>,
@@ -278,10 +276,11 @@ priv fn End.address(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
     iroh.EndpointAddr { id: e.key.id(), relay, direct: local_addrs(e) }
 }
 
-priv fn End.find(e: End, raw: u64) -> Option<u64> { e.lines.view_linear().find_index({ l => l.raw == raw }) }
+/// The line of a connection that is up.
+fn End.find(e: End, raw: u64) -> Option<u64> { e.lines.view_linear().find_index({ l => l.up && l.raw == raw }) }
 
 /// Puts one QUIC packet on its way. A packet that cannot go now is lost, and QUIC sends it again.
-priv fn End.send(mut e: End, route: Route, peer: Option<iroh.EndpointId>, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
+fn End.send(mut e: End, route: Route, peer: Option<iroh.EndpointId>, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
     match route {
         .Direct(to) => send_udp(e, to, packet),
         .Relayed => if !e.links.is_empty_linear() && peer is .Some(id) {
@@ -293,7 +292,7 @@ priv fn End.send(mut e: End, route: Route, peer: Option<iroh.EndpointId>, packet
 }
 
 /// Sends what line `i` has to send, each packet on the path QUIC wants it on.
-priv fn End.flush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.flush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
     e.lines[i].sent = true
     let b = e.burst.pop() ?? quic.Burst.new()
     // Not for ever, so that what comes in has its turn. Then there is no waiting before the rest.
@@ -342,81 +341,16 @@ priv fn End.send_alike(mut e: End, b: quic.Burst, at: u64, n: u64, i: u64) needs
     for k in at..at + n { send_udp(e, to, b.packet(k)) }
 }
 
-/// Starts QUIC to `peer` over `route`, for line `raw`.
-priv fn End.start(e: End, peer: iroh.EndpointId, route: Route, alpn: str, raw: u64, now: u64) -> quic.Connection
-    needs { quic.Native } fails { iroh.Error }
-{
-    let (near, far) = match route {
-        .Direct(to) => (if sock_for(e, to) is .Some(i) { e.socks.view_linear()[i].near } else { to }, to),
-        .Relayed => (made_up(0), made_up(raw)),
-    }
-    let seed = e.key.to_bytes()
-    defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()]), peer.to_bytes()) catch { q => fail of_quic(q) }
-    defer tls.close()
-    quic.Connection.client_with_tls(tls, "", transport(e.max_packet), near, far, now) catch { q => fail of_quic(q) }
-}
-
-priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now: u64) -> iroh.Conn
-    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
-{
-    if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() { fail iroh.Error.Invalid { why: "no address to connect to" } }
-    let left: Vec<Route> = []
-    for a in to.direct { if sock_for(e, a) is .Some(_) { left.push(.Direct(a)) } }
-    // note: only our own relay; a second link when two networks' relays have to meet.
-    if !e.links.is_empty_linear() && to.relay is .Some(theirs) {
-        if iroh.RelayUrl.parse(theirs)?.canonical() == e.links.view_linear()[0].text { left.push(.Relayed) }
-    }
-    let conn = iroh.Conn { raw }
-    if left.is_empty() {
-        e.events.push(.Closed { conn, why: .Lost { why: "no way to reach it from here" } })
-        return conn
-    }
-    let punch = punch_new(false)?
-    let relayable = left.contains(.Relayed)
-    let route = left[0]
-    left = left.slice(1, left.len())
-    let c = e.start(to.id, route, alpn, raw, now)?
-    e.lines.push_linear(Line {
-        raw, quic: move c, peer: .Some(to.id), route, relayable, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
-        until: now + (if left.is_empty() { LAST_TRY_NS } else { TRY_NS }), left: move left, cids: [], heard: false, read: 0, first: .None, punch,
-    })
-    let i = e.lines.len_linear() - 1
-    e.flush(i, now)
-    e.lines[i].cids = e.lines[i].quic.local_scids()
-    conn
-}
-
-/// Tries the next route of a dial that got no answer, or gives up on it.
-priv fn End.next_route(mut e: End, i: u64, why: str, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
-    if !e.lines[i].left.is_empty() && e.lines[i].peer is .Some(peer) {
-        let route = e.lines[i].left[0]
-        let alpn = e.lines[i].alpn.clone()
-        let started = try e.start(peer, route, alpn, e.lines[i].raw, now)
-        if move started is .Ok(c) {
-            let old = std.mem.replace(mut e.lines[i].quic, move c)
-            old.destroy()
-            e.lines[i].left = e.lines[i].left.slice(1, e.lines[i].left.len())
-            e.lines[i].route = route
-            e.lines[i].until = now + (if e.lines[i].left.is_empty() { LAST_TRY_NS } else { TRY_NS })
-            e.flush(i, now)
-            e.lines[i].cids = e.lines[i].quic.local_scids()
-            return
-        }
-    }
-    e.drop_line(i, .Some(iroh.Close.Lost { why: why.clone() }))
-}
-
-/// Forgets line `i`. The app hears of it if it knew the connection.
-priv fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { quic.Native } {
+/// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
+fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { quic.Native } {
     let last = e.lines.len_linear() - 1
     let popped = try e.lines.pop_linear()
     let .Ok(tail) = move popped else { return }
     let gone = if i == last { tail } else { std.mem.replace(mut e.lines[i], move tail) }
     let Line { raw, quic, up, incoming, .. } = move gone
     quic.destroy()
-    if why is .Some(w) && (up || !incoming) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: w.clone() }) }
+    if up && !incoming { e.drop_ways(raw) }
+    if why is .Some(w) && (up || !incoming && !e.lines.view_linear().any({ l => l.raw == raw })) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: w.clone() }) }
 }
 
 /// Whose packets are addressed to `id`. The peer hears of a new id only by what we send, so whoever has sent nothing since
@@ -521,7 +455,7 @@ fn End.accept(mut e: End, move c: quic.Connection, first: quic.ConnectionId, fro
     e.make_room(from.is_some())
     e.lines.push_linear(Line {
         raw, quic: move c, peer: from, route: if from == .None { .Direct(far) } else { .Relayed }, relayable: true, near, incoming: true, proven, up: false, alpn: "",
-        left: [], until: now + LAST_TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch,
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch,
     })
     e.after(e.lines.len_linear() - 1, .None, now)
 }
@@ -530,7 +464,7 @@ fn End.accept(mut e: End, move c: quic.Connection, first: quic.ConnectionId, fro
 /// `broken` is why QUIC gave up on it, if it did.
 priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
     if !e.pass_on(i, now) {
-        // It proved to be someone else than the relay said.
+        // It proved to be someone else than the relay said. When it only came second, nobody hears of this.
         e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" }))
         return
     }
@@ -548,11 +482,12 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { qui
         let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
         if n > 0 { e.send(e.lines[i].route, e.lines[i].peer, packet.view_of()) }
     }
-    if !e.lines[i].up && why is .Lost { why: text } { e.next_route(i, text, now) } else { e.drop_line(i, .Some(why)) }
+    e.lose(i, why)
 }
 
-/// Turns QUIC's events into ours. False when the peer's proven key is not the expected one.
-priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native } {
+/// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
+/// another way of the same dial was faster.
+priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Random } {
     let conn = iroh.Conn { raw: e.lines[i].raw }
     loop {
         let .Some(event) = e.lines[i].quic.next_event() else { return true }
@@ -562,6 +497,10 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native } 
                 let proven = try iroh.EndpointId.from_bytes(key)
                 let .Ok(peer) = proven else { return false }
                 if (e.lines[i].peer ?? peer) != peer { return false }
+                if e.find(e.lines[i].raw) is .Some(first) {
+                    e.came_second(i, first, now)
+                    return false
+                }
                 e.lines[i].peer = .Some(peer)
                 e.lines[i].up = true
                 if !e.lines[i].incoming { e.lines[i].punch.at = now }
@@ -661,6 +600,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
     if !e.gone.is_empty_linear() { hang_up_all(move std.mem.replace(mut e.gone, Vec.new_linear()), mut poller) }
     e.step_link(mut poller, mut count, now)
     ask_reflector(mut e, now)
+    e.end_ways(now)
     let i: u64 = 0
     while i < e.lines.len_linear() {
         let raw = e.lines[i].raw
@@ -669,7 +609,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
             let r = try e.lines[i].quic.handle_expiry(now)
             e.after(i, broken_by(r), now)
         } else if !e.lines[i].up && now >= e.lines[i].until {
-            e.next_route(i, "timed out", now)
+            e.drop_line(i, .Some(iroh.Close.Lost { why: "timed out" }))
         } else if e.lines[i].heard {
             e.lines[i].heard = false
             e.after(i, .None, now)

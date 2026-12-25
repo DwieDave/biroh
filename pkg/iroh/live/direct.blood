@@ -17,6 +17,8 @@ priv const CHECK_NS: u64 = 2 * SECOND
 priv const RECHECK_NS: u64 = 500 * MILLI
 /// A path in use that has not answered for this long is dead.
 priv const DEAD_NS: u64 = 6 * SECOND
+/// How long QUIC may test a path before the move counts as failed.
+priv const MOVE_NS: u64 = 3 * SECOND
 /// Between attempts.
 priv const AGAIN_NS: u64 = 30 * SECOND
 /// Their offer's addresses, and those their probes came from.
@@ -179,15 +181,20 @@ priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64)
     if p.number <= e.lines[i].punch.answered || p.number > e.lines[i].punch.number { return true }
     e.lines[i].punch.answered = p.number
     e.lines[i].punch.heard = now
-    if !e.lines[i].incoming && e.lines[i].route == .Relayed && !e.lines[i].punch.moving && sock_for(e, from) is .Some(s) {
-        let near = e.socks.view_linear()[s].near
-        if (try e.lines[i].quic.migrate(near, from, now)).is_ok() {
-            e.lines[i].punch.moving = true
-            e.lines[i].punch.rounds = 0
-            e.lines[i].punch.at = now + TRY_NS
-        }
-    }
+    go_direct(mut e, i, from, now)
     true
+}
+
+/// Has line `i` move from the relay to `to`, if it is ours to move. QUIC tests that path first.
+priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { quic.Native } {
+    if e.lines[i].incoming || e.lines[i].route != .Relayed || e.lines[i].punch.moving { return }
+    let .Some(s) = sock_for(e, to) else { return }
+    let near = e.socks.view_linear()[s].near
+    if (try e.lines[i].quic.migrate(near, to, now)).is_ok() {
+        e.lines[i].punch.moving = true
+        e.lines[i].punch.rounds = 0
+        e.lines[i].punch.at = now + MOVE_NS
+    }
 }
 
 /// Does what is due for line `i`, which is up.

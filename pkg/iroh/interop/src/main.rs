@@ -1,14 +1,14 @@
 //! Interop peer for pkg/iroh, on 127.0.0.1 only.
 //!
 //!   iroh-interop identity                         fixed-key values, one "name value" per line
-//!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--classic]   accept and echo until stdin closes
+//!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--udp] [--classic]   accept and echo until stdin closes
 //!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic]   send one line, print the echo
 //!   iroh-interop take                             what `iroh_speed take shaped` does, on 127.0.0.1:45002
 //!   iroh-interop keys [--port N]                  what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
 //!
-//! --relay runs iroh's own relay inside; --at uses one that is there. --ca names the only root to trust.
+//! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
 //! Key exchange is X25519MLKEM768 only, as our endpoints ask for; --classic allows the rest.
 use iroh::endpoint::presets;
@@ -111,7 +111,7 @@ fn relay_tls() -> Res<(CertificateDer<'static>, rustls::ServerConfig)> {
     Ok((ca, config))
 }
 
-async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, port: u16) -> Res<Endpoint> {
+async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, port: u16, both: bool) -> Res<Endpoint> {
     let mut provider = aws_lc_rs::default_provider();
     if !classic {
         provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
@@ -126,9 +126,12 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
         builder = builder.ca_tls_config(CaTlsConfig::custom_roots([ca]));
     }
     Ok(match relay {
-        // Relay only: no IP transport, so nothing can quietly go direct.
+        // Relay only unless told: no IP transport, so nothing can quietly go direct.
         Some(url) => {
             let map = RelayMap::from_iter([iroh::RelayConfig::from(url)]);
+            if both {
+                builder = builder.bind_addr((Ipv4Addr::LOCALHOST, port))?;
+            }
             let ep = builder.relay_mode(RelayMode::Custom(map)).bind().await?;
             ep.online().await;
             ep
@@ -137,7 +140,7 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
     })
 }
 
-async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, with_relay: bool, tls: bool, classic: bool) -> Res<()> {
+async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, with_relay: bool, tls: bool, classic: bool, both: bool) -> Res<()> {
     let (_server, url) = if at.is_some() {
         (None, at)
     } else if with_relay {
@@ -162,11 +165,13 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
     } else {
         (None, None)
     };
-    let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, 0).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, 0, both).await?;
     println!("id {}", ep.id());
-    match &url {
-        Some(url) => println!("relay {url}"),
-        None => println!("addr {}", ep.bound_sockets()[0]),
+    if let Some(url) = &url {
+        println!("relay {url}");
+    }
+    if both || url.is_none() {
+        println!("addr {}", ep.bound_sockets()[0]);
     }
     println!("ready");
     let accepting = ep.clone();
@@ -197,7 +202,7 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
 }
 
 async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, 0).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, 0, false).await?;
     println!("id {}", ep.id());
     let mut to = EndpointAddr::new(id);
     if let Some(addr) = addr {
@@ -219,7 +224,7 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
 
 /// Reads all that comes until the other side goes, and sends key presses back.
 async fn take() -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), None, None, false, 45_002).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), None, None, false, 45_002, false).await?;
     let conn = ep.accept().await.ok_or("closed")?.await?;
     while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
         tokio::spawn(async move {
@@ -236,7 +241,7 @@ async fn take() -> Res<()> {
 
 /// How long one byte takes there and back every 5 ms, for 2 seconds alone and for 5 beside a stream that never ends.
 async fn keys(port: u16) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), None, None, false, 45_001).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), None, None, false, 45_001, false).await?;
     let to = EndpointAddr::new(SecretKey::from_bytes(&[2; 32]).public()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
     let conn = ep.connect(to, SPEED).await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
@@ -385,7 +390,7 @@ async fn main() -> Res<()> {
     let ca = value("--ca").map(CertificateDer::from_pem_file).transpose()?;
     match args.first().map(String::as_str) {
         Some("identity") => identity(),
-        Some("serve") => serve(value("--at").map(|u| u.parse()).transpose()?, ca, flag("--relay"), flag("--tls"), flag("--classic")).await?,
+        Some("serve") => serve(value("--at").map(|u| u.parse()).transpose()?, ca, flag("--relay"), flag("--tls"), flag("--classic"), flag("--udp")).await?,
         Some("connect") => {
             let id = args.get(1).ok_or("connect needs an id")?.parse()?;
             let addr = value("--addr").map(|a| a.parse()).transpose()?;

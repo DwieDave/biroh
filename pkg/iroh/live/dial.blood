@@ -1,0 +1,90 @@
+/// A dial: QUIC to every address of the peer at once, and the first handshake that is through is the connection.
+///
+/// Each way has a QUIC connection of its own, so one that leads to somebody else spoils no other. The peer hears of one
+/// only: the last packet of a handshake is ours, and only the first way that gets there sends it. If that was the relay,
+/// the direct ways go on, and the connection moves to the first of them that gets there too.
+namespace iroh.live
+
+/// More direct addresses of one peer than this are not tried. A peer takes as many handshakes from one host.
+priv const MAX_WAYS: u64 = 16
+
+priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now: u64) -> iroh.Conn
+    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+{
+    if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
+    if to.relay == .None && to.direct.is_empty() { fail iroh.Error.Invalid { why: "no address to connect to" } }
+    let ways: Vec<Route> = []
+    for a in to.direct { if ways.len() < MAX_WAYS && sock_for(e, a) is .Some(_) && !ways.contains(.Direct(a)) { ways.push(.Direct(a)) } }
+    // note: only our own relay; a second link when two networks' relays have to meet.
+    if !e.links.is_empty_linear() && to.relay is .Some(theirs) {
+        if iroh.RelayUrl.parse(theirs)?.canonical() == e.links.view_linear()[0].text { ways.push(.Relayed) }
+    }
+    let conn = iroh.Conn { raw }
+    if ways.is_empty() {
+        e.events.push(.Closed { conn, why: .Lost { why: "no way to reach it from here" } })
+        return conn
+    }
+    let seed = e.key.to_bytes()
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()]), to.id.to_bytes()) catch { q => fail of_quic(q) }
+    defer tls.close()
+    errdefer e.drop_ways(raw)
+    for way in ways { e.dial(tls, to.id, way, ways.contains(.Relayed), alpn, raw, now)? }
+    conn
+}
+
+/// Starts QUIC to `peer` over `way`, for the dial `raw`.
+priv fn End.dial(mut e: End, tls: quic.ClientTlsCtx, peer: iroh.EndpointId, way: Route, relayable: bool, alpn: str, raw: u64, now: u64)
+    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+{
+    let (near, far) = match way {
+        .Direct(to) => (if sock_for(e, to) is .Some(i) { e.socks.view_linear()[i].near } else { to }, to),
+        .Relayed => (made_up(0), made_up(raw)),
+    }
+    let punch = punch_new(false)?
+    let c = quic.Connection.client_with_tls(tls, "", transport(e.max_packet), near, far, now) catch { q => fail of_quic(q) }
+    e.lines.push_linear(Line {
+        raw, quic: move c, peer: .Some(peer), route: way, relayable, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch,
+    })
+    let i = e.lines.len_linear() - 1
+    e.flush(i, now)
+    e.lines[i].cids = e.lines[i].quic.local_scids()
+}
+
+/// Way `i` got there after `first` did. The peer has proved its id there too, so a connection on the relay moves over.
+fn End.came_second(mut e: End, i: u64, first: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+    if e.lines[i].route is .Direct(to) { go_direct(mut e, first, to, now) }
+    e.hush(i, now)
+}
+
+/// Tells the peer that nothing comes of way `i`, so that it does not wait for the rest of the handshake.
+fn End.hush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+    let packet = std.bytes.Bytes.new()
+    let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
+    if n > 0 { e.send(e.lines[i].route, e.lines[i].peer, packet.view_of()) }
+}
+
+/// Ends the ways of dials that have their connection. While that is on the relay the direct ones go on.
+fn End.end_ways(mut e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+    let i: u64 = 0
+    while i < e.lines.len_linear() {
+        if !e.lines[i].up && !e.lines[i].incoming && e.find(e.lines[i].raw) is .Some(first) && (e.lines[first].route != .Relayed || e.lines[i].route == .Relayed) {
+            e.hush(i, now)
+            e.drop_line(i, .None)
+        } else { i += 1 }
+    }
+}
+
+/// Forgets the ways of the dial `raw` that are no connection.
+fn End.drop_ways(mut e: End, raw: u64) needs { quic.Native } {
+    while e.lines.view_linear().find_index({ l => l.raw == raw && !l.up }) is .Some(i) { e.drop_line(i, .None) }
+}
+
+/// Line `i` failed. Other ways of its dial go on, unless this is the peer's own word.
+fn End.lose(mut e: End, i: u64, why: iroh.Close) needs { quic.Native } {
+    let (raw, incoming) = (e.lines[i].raw, e.lines[i].incoming)
+    if incoming || why is .Lost { .. } || e.find(raw) is .Some(_) { return e.drop_line(i, .Some(why.clone())) }
+    e.drop_ways(raw)
+    e.events.push(.Closed { conn: iroh.Conn { raw }, why: why.clone() })
+}

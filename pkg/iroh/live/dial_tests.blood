@@ -1,0 +1,114 @@
+namespace iroh.live
+
+priv fn quiet_port() -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let port = try std.sys.Net.local_port(fd)
+    std.sys.Net.close_quiet(move fd)
+    std.sys.SocketAddr.localhost(port?)
+}
+
+priv fn on_udp(seed: u8) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+    bind_as(seed, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+}
+
+test "a dial finds the peer behind an address where nobody is and one where somebody else is" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let (a, b, other) = (on_udp(0x33)?, on_udp(0x77)?, on_udp(0x19)?)
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?, iroh.Endpoint.address(other)?.direct[0], iroh.Endpoint.address(b)?.direct[0]] }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        let up: Option<iroh.Event> = .None
+        for _ in 0..200 {
+            assert iroh.Endpoint.next(other, 2)? == .None
+            let _ = iroh.Endpoint.next(b, 2)?
+            up = iroh.Endpoint.next(a, 5)?
+            if up != .None { break }
+        }
+        assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false })
+        // What became of the other ways is nobody's business.
+        assert both(a, b, 500, { at, e => at == a || e is .Closed { .. } })? == .None
+    }
+}
+
+test "a dial that leads nowhere ends once" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let (a, other) = (on_udp(0x33)?, on_udp(0x19)?)
+        let wrong = iroh.Endpoint.address(other)?.direct[0]
+        let there = iroh.EndpointAddr { id: id_of(0x77), direct: [wrong, wrong] }
+        let conn = iroh.Endpoint.connect(a, there, NET)?
+        assert both(a, other, 5_000, { _, _ => true })? is .Some(.Closed { conn: x, why: .Lost { .. } }) && x == conn
+        assert both(a, other, 300, { _, _ => true })? == .None
+
+        // Its own word ends the dial, whatever else is still being tried.
+        let refused = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x19), direct: [quiet_port()?, wrong] }, "another/1")?
+        assert both(a, other, 5_000, { _, _ => true })? == .Some(.Closed { conn: refused, why: .NoProtocol })
+        assert both(a, other, 300, { _, _ => true })? == .None
+    }
+}
+
+/// UDP is cut until the relay has the connection. The direct way of the same dial then takes it over, and nobody had to
+/// trust anybody: whoever dials knew the address.
+priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    provide { Plug } { provide { CutNet } { provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        for at in [a, b] { let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })? }
+        Cable.cut(true)
+        let to = iroh.Endpoint.address(b)?
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let stream = iroh.Endpoint.open(conn)?
+        say(stream, "one")?
+        let .Some(.Opened { stream: theirs }) = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })? else { fail std.NotFound {} }
+        assert hear(a, b, theirs, 3, 5_000)? == "one"
+        Cable.cut(false)
+        let (to_b, to_a) = both_move(Pair { a, b, ours: stream, theirs }, 5_000)?
+        assert to_b == .Some(to.direct[0]) && to_a == .Some(iroh.Endpoint.address(a)?.direct[0])
+        say(stream, "two")?
+        assert hear(a, b, theirs, 3, 5_000)? == "two"
+        // One connection, not one for each way.
+        assert both(a, b, 500, { _, e => e is .Connected { .. } || e is .Closed { .. } })? == .None
+    } } }
+}
+
+/// True as for `dial` with the Rust peer.
+priv fn iroh_moves() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error, iroh.KeyError } {
+    let .Some(path) = peer_path() else { return true }
+    provide { Plug } { provide { CutNet } { provide { Live } {
+        let child = spawn(path, ["serve", "--relay", "--udp"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?)?
+        let url = said(mut child, mut seen, "relay")?
+        let direct = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] })?
+        let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
+        Cable.cut(true)
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, relay: .Some(url), direct: [direct] }, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
+        assert echo(a, conn, "hello over the relay")? == "hello over the relay"
+        Cable.cut(false)
+        assert wait_for(a, { e => e is .Moved { .. } })? == .Moved { conn, direct: .Some(direct) }
+        assert echo(a, conn, "hello from blood")? == "hello from blood"
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+        said(mut child, mut seen, "closed")?.contains("bye")
+    } } }
+}
+
+test "a connection to iroh that began on the relay moves to the address it was dialled at" {
+    provide { std.sys.Host, quic.Native } { assert iroh_moves()? }
+}
+
+test "a connection that began on the relay moves to the address it was dialled at" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            relay_then_direct("http://${at.relay.text()}")?
+        }
+    }
+}
