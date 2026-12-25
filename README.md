@@ -108,7 +108,6 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **One stream** carries at most 1.25 MB that its reader has not taken, about 100 Mbit/s at a round trip of 100 ms.
 - **BBR instead of CUBIC.** Congestion control is ngtcp2's BBR, which keeps keys quick beside a stream. When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue.
 - **A proxy that refuses and hangs up** before the empty line that ends its answer is reported as having hung up; its status is lost.
-- **`iroh.Endpoint.Test` takes more than the real one:** any `max_packet`, a token in the clear and a proxy's `hello` without its empty line. `iroh.live.Live` refuses those with `Error.Invalid`.
 
 ### Proxies
 

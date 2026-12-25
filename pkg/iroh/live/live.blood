@@ -170,8 +170,7 @@ priv fn raw_config(seed: [u8; 32], alpns: Vec<str>) -> quic.RawKeyConfig { quic.
 priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
 {
-    if config.alpns.is_empty() { fail iroh.Error.Invalid { why: "no protocols to accept" } }
-    if config.max_packet < quic.MIN_INITIAL_UDP_PAYLOAD || config.max_packet > quic.JUMBO { fail iroh.Error.Invalid { why: "max_packet must be 1200 to 8940" } }
+    config.check()?
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }

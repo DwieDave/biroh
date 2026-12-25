@@ -56,7 +56,7 @@ priv fn url_of(relay: Option<Relay>) -> Option<str> {
 }
 
 priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding fails { Error } {
-    if config.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    config.check()?
     let direct: Vec<std.sys.SocketAddr> = []
     for a in config.listen {
         if a.port() == 0 {
@@ -71,6 +71,7 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
 
 priv fn Network.set_relay(mut n: Network, at: Binding, relay: Option<Relay>) fails { Error } {
     let i = n.end(at)?
+    if relay is .Some(r) { let _ = r.check()? }
     n.ends[i].addr.relay = url_of(relay)
     let addr = n.ends[i].addr.clone()
     n.ends[i].events.push(.Address(move addr))

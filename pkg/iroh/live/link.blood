@@ -68,13 +68,7 @@ priv linear struct Link {
 
 /// Fails for a relay this link cannot speak to.
 priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
-    let url = iroh.RelayUrl.parse(relay.url)?
-    if !url.tls && relay.ca_sha256 is .Some(_) { fail iroh.Error.Invalid { why: "a pinned CA needs an https relay" } }
-    // A bearer token may only go out in the clear to this machine, and a proxy would read it on the way.
-    if !url.tls && relay.token is .Some(_) && (!url.is_local() || relay.proxy is .Some(_)) {
-        fail iroh.Error.Invalid { why: "a relay token needs https" }
-    }
-    if relay.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail iroh.Error.Invalid { why: "a proxy's hello has to end in an empty line" } }
+    let url = relay.check()?
     Link {
         text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,

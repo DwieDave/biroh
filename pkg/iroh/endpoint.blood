@@ -75,6 +75,23 @@ pub struct Config {
     pub max_packet: u64 = 8_940
 }
 
+/// What `bind` and `set_relay` refuse in a relay, on every layer. Answers its URL.
+pub fn Relay.check(r: Relay) -> RelayUrl fails { Error } {
+    let url = RelayUrl.parse(r.url)?
+    if !url.tls && r.ca_sha256 is .Some(_) { fail .Invalid { why: "a pinned CA needs an https relay" } }
+    // A bearer token may only go out in the clear to this machine, and a proxy would read it on the way.
+    if !url.tls && r.token is .Some(_) && (!url.is_local() || r.proxy is .Some(_)) { fail .Invalid { why: "a relay token needs https" } }
+    if r.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail .Invalid { why: "a proxy's hello has to end in an empty line" } }
+    url
+}
+
+/// What `bind` refuses, on every layer.
+pub fn Config.check(c: Config) fails { Error } {
+    if c.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    if c.max_packet < 1_200 || c.max_packet > 8_940 { fail .Invalid { why: "max_packet must be 1200 to 8940" } }
+    if c.relay is .Some(r) { let _ = r.check()? }
+}
+
 /// An endpoint that is bound. The numbers in these handles are the layer's own.
 @derive(Copy, Eq, Hash, Show)
 pub struct Binding { pub raw: u64 }

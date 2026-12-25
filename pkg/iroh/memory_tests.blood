@@ -148,3 +148,25 @@ test "relayed endpoints meet on a shared relay, and follow a change of it" {
         assert Endpoint.next(a, 0)? == .Some(Event.Connected { conn, peer: moved.id, alpn: ALPN, incoming: false })
     }
 }
+
+test "the test layer refuses what a real endpoint refuses" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let at = bound(1, listening())?
+        let way = Proxy { host: "p.example", port: 1, hello: "CONNECT relay.example:80 HTTP/1.1\r\n\r\n" }
+        let cut = way.clone()
+        cut.hello = "CONNECT relay.example:80 HTTP/1.1\r\n"
+        let cases: Vec<(Relay, str)> = [
+            (Relay { url: "http://127.0.0.1:1", token: .Some("t"), proxy: .Some(way.clone()) }, "a relay token needs https"),
+            (Relay { url: "http://relay.example", token: .Some("t") }, "a relay token needs https"),
+            (Relay { url: "http://relay.example", ca_sha256: .Some([0u8; 32]) }, "a pinned CA needs an https relay"),
+            (Relay { url: "http://relay.example", proxy: .Some(cut) }, "a proxy's hello has to end in an empty line"),
+        ]
+        for (relay, why) in cases {
+            let no: Error = .Invalid { why: why.clone() }
+            assert (try bound(2, Config { alpns: [ALPN], relay: .Some(relay.clone()) })) == .Err(no.clone())
+            assert (try Endpoint.set_relay(at, .Some(relay.clone()))) == .Err(no)
+        }
+        for max_packet in [1_199u64, 8_941] { assert (try bound(2, Config { alpns: [ALPN], max_packet })) is .Err(.Invalid { .. }) }
+        Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
+    }
+}
