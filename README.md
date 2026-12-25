@@ -119,7 +119,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 
 ## Number zero's servers
 
-`iroh.Config.n0(alpns)` is what iroh's own preset sets: the nearest of four public relays, which also tell us our public address, a lookup server at `dns.iroh.link`, Mozilla's roots. With it an id is all that `connect` needs:
+`iroh.Config.n0(alpns)` is what iroh's own preset sets: the nearest of four public relays, which are also asked for our public address, a lookup server at `dns.iroh.link`, Mozilla's roots. With it an id is all that `connect` needs:
 
 ```blood
 let near = iroh.Endpoint.bind(key, iroh.Config.n0([ALPN.clone()]))?
@@ -127,6 +127,8 @@ let conn = iroh.Endpoint.connect(near, iroh.EndpointAddr { id }, ALPN)?
 ```
 
 **Those servers are not ours.** They belong to number zero (N0, INC.), who neither know nor endorse this repository. Their [public relays](https://docs.iroh.computer/iroh-services/relays/public) are for development and hobby use only, with rate limits, for the latest iroh only and without any guarantee that they are up or stay. They see your IP address, your id and whom you talk to or look up, never what you say. Anyone who knows your id can look up which relay you are on.
+
+Meeting by id through them works. A public address from them we have not seen yet: from the one network we tried, in December 2026, the relay in Europe answered neither iroh 1.7.0 nor us at UDP port 7842. Without that address two endpoints behind different NATs stay on the relay.
 
 For anything that others rely on, run your own: a `RelayServer` with a `DiscoveryServer` from here or iroh's `iroh-relay`, and iroh's `iroh-dns-server`. Name them the same way:
 
