@@ -4,7 +4,8 @@ build what it needs.
 
     pkg/iroh/speed/measure.py [ROUNDS]
 
-Every single value goes to target/measured.json.
+Every single value goes to target/measured.json, after each round. With 0 rounds it only prints the tables of that file, such as
+after a run that stopped.
 
 Everything runs on this machine's loopback, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
 every value comes from newly started processes. A cell is the median of the rounds, with the lowest and the highest.
@@ -107,7 +108,7 @@ def lost_in_kernel():
     return int(re.search(r"(\d+) dropped due to full socket buffers", said).group(1))
 
 
-def by_line(table, side, more, pauses=False):
+def by_line(table, side, more, pauses=False, tries=3):
     """A key beside a stream for 12 seconds, through line.c. With `pauses` only what memory that takes counts."""
     if side == "iroh":
         take, press = [IROH, "take", "--shaped"] + ["--pauses"] * pauses, [IROH, "keys", "--long", "--port", "45003"]
@@ -133,7 +134,12 @@ def by_line(table, side, more, pauses=False):
             sys.exit(f"{table}, {side}: {said}{passed}")
     lost = lost_in_kernel() - lost
     if table == "long" and lost:
-        sys.exit(f"{table}, {side}: the line is to lose nothing, and macOS dropped {lost} packets")
+        # It counts for the whole Mac, so it may have been another program's.
+        said = f"{table}, {side}: the line is to lose nothing, and macOS dropped {lost} packets"
+        if tries == 1:
+            sys.exit(said + ", for the third time")
+        print(said + "; once more", file=sys.stderr)
+        return by_line(table, side, more, pauses, tries - 1)
     if pauses:
         note(table, "memory of the reader when it stops for 3 s, most, MB", side, most[reader])
         note(table, "memory of its sender, most, MB", side, most[sender])
@@ -239,7 +245,7 @@ NOTES = {
               "are held to that in the rows beside iroh's. Those marked \"loopback only, larger packets\" are ours without the limit "
               "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each. "
               "The column with CUBIC shows what of the difference is that.",
-    "long": "Through [`line.c`](pkg/iroh/speed/line.c), which holds every packet for 50 ms each way and loses none; nor did macOS, or the run would have stopped. A stream carries at most its "
+    "long": "Through [`line.c`](pkg/iroh/speed/line.c), which holds every packet for 50 ms each way and loses none. Nor did macOS: a run in which it dropped a packet was done again. A stream carries at most its "
             "window per round trip: 12.5 MB/s with the 1.25 MB that ours and iroh start with, 100 MB/s with 10 MB, which is a setting.",
     "narrow": "Through the same program. Where a line is the narrow place, congestion control decides how long the queue before it gets, and a "
               "key waits behind it. The queue here is as large as a stream's window, so it never overflows and nothing tells CUBIC to slow "
@@ -249,6 +255,10 @@ NOTES = {
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+MEASURED = os.path.join(ROOT, "target/measured.json")
+if rounds == 0:
+    with open(MEASURED) as f:
+        results = json.load(f)
 with tempfile.TemporaryDirectory() as folder:
     with open(os.path.join(folder, "chain.pem"), "w") as chain:
         for name in ("cert.pem", "ca.pem"):
@@ -256,11 +266,11 @@ with tempfile.TemporaryDirectory() as folder:
                 chain.write(pem.read())
     for i in range(rounds):
         one_round(i, folder)
-        with open(os.path.join(ROOT, "target/measured.json"), "w") as f:
+        with open(MEASURED, "w") as f:
             json.dump(results, f, indent=1)
         print(f"round {i + 1} of {rounds}", file=sys.stderr)
 for table, rows in results.items():
-    print(f"\n**{TITLES[table]}** ({rounds} rounds)\n")
+    print(f"\n**{TITLES[table]}** ({max(len(v) for got in rows.values() for v in got.values())} rounds)\n")
     if table in NOTES:
         print(NOTES[table] + "\n")
     if table == "stream":
