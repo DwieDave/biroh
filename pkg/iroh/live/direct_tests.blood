@@ -468,7 +468,7 @@ test "a reflector under the relay's name is asked once the name is looked up, ho
         let r = Reflector.bind(std.sys.SocketAddr.localhost(0))?
         defer r.close()
         for by_proxy in [false, true] {
-            let relay = iroh.Relay { url: "http://relay.example:1", reflector_port: .Some(r.addr.port()), proxy: if by_proxy { .Some(iroh.Proxy { host: "127.0.0.1", port: 2, hello: "" }) } else { .None } }
+            let relay = iroh.Relay { url: "http://relay.example:1", reflector_port: .Some(r.addr.port()), proxy: if by_proxy { .Some(iroh.Proxy { host: "127.0.0.1", port: 2, hello: "\r\n\r\n" }) } else { .None } }
             let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(relay), listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
             let near = e.socks[0].near
             // Behind the proxy the relay itself needs no name of ours, so the reflector's is asked for by itself.

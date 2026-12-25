@@ -74,6 +74,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     if !url.tls && relay.token is .Some(_) && (!url.is_local() || relay.proxy is .Some(_)) {
         fail iroh.Error.Invalid { why: "a relay token needs https" }
     }
+    if relay.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail iroh.Error.Invalid { why: "a proxy's hello has to end in an empty line" } }
     Link {
         text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
@@ -109,6 +110,13 @@ priv fn Link.put(mut l: Link, message: [u8]) needs { std.sys.Random } fails { Br
 }
 
 priv fn io_broken(e: std.sys.IoError) -> Broken { Broken { why: "network error (${e.kind})" } }
+
+/// `broken`, or `fault` of the proxy as long as that has not let us through.
+priv fn Link.blame(l: Link, fault: iroh.TunnelError, move broken: Broken) -> Broken {
+    let .Some(p) = l.proxy else { return broken }
+    if !l.wire.is_empty_linear() && l.wire.view_linear()[0].is_open() { return broken }
+    proxy_broken("${p.host}:${p.port}", fault)
+}
 
 /// Closes the socket; the next step may dial again.
 priv fn Link.hang_up(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
@@ -173,17 +181,19 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
         l.dial(mut poller, now)?
     }
     if l.stage == .Naming {
-        if now >= l.due { fail Broken { why: "looking up ${l.who()} takes too long" } }
+        if now >= l.due { fail l.blame(.Unreachable { detail: "looking up its name takes too long" }, Broken { why: "looking up the relay ${l.url.host} takes too long" }) }
         return
     }
-    if l.stage != .Ready && now >= l.due { fail Broken { why: "the relay does not answer" } }
+    if l.stage != .Ready && now >= l.due {
+        fail l.blame(if l.stage == .Dialling { .Unreachable { detail: "timed out" } } else { .Silent }, Broken { why: "the relay does not answer" })
+    }
     if l.stage == .Ready && now >= l.heard + QUIET_NS { fail Broken { why: "the relay went silent" } }
     if l.stage == .Dialling {
         let .Some(fd) = l.fd else { return }
         if !l.ready { return }
         std.sys.Net.connect_finish(fd) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { return },
-            e => fail io_broken(e),
+            e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)),
         }
         l.stage = .Upgrading
         l.due = now + LOGIN_NS
@@ -197,8 +207,6 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
 
 /// Where the socket goes: the proxy if there is one.
 priv fn link_far(l: Link) -> (str, u16) { if l.proxy is .Some(p) { (p.host.clone(), p.port) } else { (l.url.name(), l.url.port()) } }
-
-priv fn Link.who(l: Link) -> str { if l.proxy is .Some(p) { "the proxy ${p.host}" } else { "the relay ${l.url.host}" } }
 
 /// Whether we can dial now. Otherwise asks for the name, once until the answer comes: a resolver that is stuck
 /// gets no second question.
@@ -232,14 +240,14 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
 {
     l.named = false
-    if l.homes.is_empty() { fail Broken { why: "no address for ${l.who()}" } }
+    if l.homes.is_empty() { fail l.blame(.Unreachable { detail: "no address for its name" }, Broken { why: "no address for the relay ${l.url.host}" }) }
     let random = nonce() catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
     let headers: Vec<(str, str)> = []
     if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
     l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } }
     l.end_wire()
     l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy)?)
-    let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail io_broken(e) }
+    let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)) }
     let (fresh, stage) = match move started {
         .Connected { fd } => (fd, Stage.Upgrading),
         .InProgress { fd } => (fd, Stage.Dialling),
@@ -282,7 +290,7 @@ fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Bro
     while l.has_unsent() {
         let n = std.sys.Net.send_vectored2(fd, l.sealed.view_of()[l.sealed_at..l.sealed.len()], b"") catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { break },
-            e => fail io_broken(e),
+            e => fail l.blame(.Ended, io_broken(e)),
         }
         l.sealed_at += n
     }
@@ -310,7 +318,7 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
         bytes.clear()
         let n = std.sys.Net.recv_upto(fd, mut raw, 65_536) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { return },
-            e => fail io_broken(e),
+            e => fail l.blame(.Ended, io_broken(e)),
         }
         if n == 0 { fail l.wire[0].hung_up("the relay hung up") }
         l.heard = now

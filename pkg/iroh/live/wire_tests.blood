@@ -221,3 +221,16 @@ test "a relay's token never goes through a proxy in the clear" {
         iroh.Endpoint.set_relay(at, .Some(relay))?
     }
 }
+
+test "a hello without its empty line is refused before anybody waits for an answer" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let at = bind_as(0x34, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        defer iroh.Endpoint.close(at) ?? ()
+        for hello in ["", "CONNECT relay.example:80 HTTP/1.1\r\nHost: relay.example:80\r\n"] {
+            let relay = iroh.Relay { url: "http://relay.example", proxy: .Some(iroh.Proxy { host: "127.0.0.1", port: 2, hello: hello.clone() }) }
+            let no: iroh.Error = .Invalid { why: "a proxy's hello has to end in an empty line" }
+            assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()) })) == .Err(no.clone())
+            assert (try iroh.Endpoint.set_relay(at, .Some(relay))) == .Err(no)
+        }
+    }
+}

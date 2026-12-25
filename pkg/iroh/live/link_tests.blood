@@ -80,3 +80,41 @@ test "no mask comes twice" {
         assert seen.len() >= 199
     }
 }
+
+/// The first failure that a link by the proxy at `host` and `port` tells of. Nobody waits: what takes long is made-up time.
+priv fn fault_at(host: str, port: u16) -> Option<Note> needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let hello = "CONNECT relay.example:80 HTTP/1.1\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"
+    let l = link_new(iroh.Relay { url: "http://relay.example", proxy: .Some(iroh.Proxy { host: host.clone(), port, hello }) })?
+    defer link_close(move l, mut poller)
+    let (notes, ready): (Vec<Note>, Vec<std.sys.PollEvent>) = ([], [])
+    link_step(mut l, mut poller, key, 0, mut notes)
+    if notes.any({ n => n is .LookUp { .. } }) {
+        link_found(mut l, host, [])
+        link_step(mut l, mut poller, key, 1, mut notes)
+    }
+    if l.stage == .Dialling {
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5 * SECOND))?
+        l.ready = true
+        link_step(mut l, mut poller, key, 1, mut notes)
+    }
+    link_step(mut l, mut poller, key, 11 * SECOND, mut notes)
+    for n in notes { if n is .Down { .. } { return .Some(n.clone()) } }
+    .None
+}
+
+test "a proxy that is not there, has no address or says nothing is named as such, and its login is not" {
+    provide { std.sys.Host, quic.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        // The system takes the connection, and nobody answers.
+        let silent: Option<Option<Note>> = try fault_at("127.0.0.1", port)
+        std.sys.Net.close_quiet(move listener)
+        assert (silent ?? .None) is .Some(.Down { why, proxy: .Some(.Silent) }) && why == "the proxy 127.0.0.1:$port does not answer"
+        assert fault_at("127.0.0.1", port)? is .Some(.Down { why, proxy: .Some(.Unreachable { detail }) }) && why == "the proxy 127.0.0.1:$port cannot be reached: $detail" && detail.contains("refused")
+        assert fault_at("proxy.example", 1)? is .Some(.Down { why, proxy: .Some(.Unreachable { .. }) }) && why == "the proxy proxy.example:1 cannot be reached: no address for its name"
+    }
+}

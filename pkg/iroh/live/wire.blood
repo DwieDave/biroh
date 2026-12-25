@@ -47,7 +47,7 @@ priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<
         w.proxy = "${p.host}:${p.port}"
         let pipes: Vec<quic.TlsPipe> = Vec.new_linear()
         errdefer close_pipes(move pipes)
-        if p.tls { pipe_to(mut pipes, p.host, proxy_ca) catch { e => fail tls_broken("the proxy ${w.proxy}", e) } }
+        if p.tls { pipe_to(mut pipes, p.host, proxy_ca) catch { e => fail w.blame(tls_error(e)) } }
         w.tunnel.push_linear(Tunnel.new(p.hello, move pipes))
     }
     if url.tls { pipe_to(mut w.tls, url.name(), ca_sha256) catch { e => fail tls_broken(url.authority(), e) } }
@@ -61,22 +61,28 @@ pub fn Wire.close(move w: Wire) needs { quic.Native } {
 }
 
 /// The way to the relay is free: there is no proxy, or it let us through.
-priv fn Wire.is_open(w: Wire) -> bool { w.tunnel.is_empty_linear() || w.tunnel.view_linear()[0].is_open() }
+fn Wire.is_open(w: Wire) -> bool { w.tunnel.is_empty_linear() || w.tunnel.view_linear()[0].is_open() }
 
-priv fn Wire.blame(w: Wire, e: iroh.TunnelError) -> Broken {
+priv fn Wire.blame(w: Wire, e: iroh.TunnelError) -> Broken { proxy_broken(w.proxy, e) }
+
+/// `who`: the proxy's host and port.
+priv fn proxy_broken(who: str, e: iroh.TunnelError) -> Broken {
     let clean: iroh.TunnelError = match e {
         .Refused { status, line } => .Refused { status, line: iroh.tidy(line) },
         .Tls { detail } => .Tls { detail: iroh.tidy(detail) },
+        .Unreachable { detail } => .Unreachable { detail: iroh.tidy(detail) },
         other => other.clone(),
     }
     let said = match clean {
         .Refused { line, .. } => "refused: $line",
+        .Unreachable { detail } => "cannot be reached: $detail",
+        .Silent => "does not answer",
         .TooLong => "answered with too much",
         .NotHttp => "does not speak HTTP",
         .Ended => "hung up before it answered",
         .Tls { detail } => "failed at TLS: $detail",
     }
-    Broken { why: "the proxy ${w.proxy} $said", proxy: .Some(move clean) }
+    Broken { why: "the proxy $who $said", proxy: .Some(move clean) }
 }
 
 /// Takes what is to be said to the relay, and answers how much of it: nothing before the way is free.

@@ -41,13 +41,17 @@ pub struct Proxy {
     pub host: str
     pub port: u16
     /// All that is said to it first: the CONNECT request for the relay's host and port, with a login if it wants
-    /// one, up to and including the empty line.
+    /// one, up to and including the empty line. `bind` and `set_relay` refuse one that does not end in it.
     pub hello: str
 }
 
 /// Why a proxy did not let us through.
 @derive(Eq, Show)
 pub enum TunnelError {
+    /// Its name has no address, or nobody takes the connection there.
+    Unreachable { detail: str },
+    /// It took the connection and gave no whole answer for 10 seconds.
+    Silent,
     /// The proxy answered with a status that is not 2xx. `line` is its status line, without the line break.
     Refused { status: u16, line: str },
     /// The answer's head is longer than 32 KB.
@@ -101,7 +105,8 @@ pub enum Event {
     /// This endpoint's own address changed. The relay is in it while connected.
     Address(EndpointAddr),
     /// The relay refused us or went away. It is tried again. `proxy` is set when it was the proxy's fault, for whoever
-    /// wants to say that in words of their own; what the proxy itself said has gone through `tidy`.
+    /// wants to say that in words of their own: all that fails before the proxy opened the tunnel, from looking up its name to
+    /// its answer. What the proxy itself said has gone through `tidy`.
     RelayFailed { why: str, proxy: Option<TunnelError> },
     /// Only from `work`: somebody has to look this name up and tell `found`. That can take many seconds, so not on
     /// the thread that calls `work`, or every connection waits for it. It is not asked for again before that.
