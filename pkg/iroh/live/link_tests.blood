@@ -1,6 +1,13 @@
 /// How a link waits for the address of its relay, with made-up time.
 namespace iroh.live
 
+/// With the system's roots.
+priv fn stepped(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    defer distrust(move none)
+    link_step(mut l, mut poller, key, none.view_linear(), now, mut notes)
+}
+
 priv fn asked(notes: Vec<Note>) -> u64 { notes.filter({ n => n is .LookUp { host } && host == "relay.example" }).len() }
 
 priv fn downs(notes: Vec<Note>) -> Vec<str> {
@@ -18,10 +25,10 @@ test "a relay's name is asked for once, waited for with a bound, and the pause c
         let l = link_new(iroh.Relay { url: "http://relay.example:1" })?
         defer link_close(move l, mut poller)
         let notes: Vec<Note> = []
-        for at in [0u64, 1, 9] { link_step(mut l, mut poller, key, at * SECOND, mut notes) }
+        for at in [0u64, 1, 9] { stepped(mut l, mut poller, key, at * SECOND, mut notes) }
         assert asked(notes) == 1 && notes.len() == 1
         // The resolver is stuck: said, but not asked again, however long it takes.
-        for at in 10..60 { link_step(mut l, mut poller, key, at * SECOND, mut notes) }
+        for at in 10..60 { stepped(mut l, mut poller, key, at * SECOND, mut notes) }
         assert asked(notes) == 1
         let said = downs(notes)
         assert said.len() >= 2 && said.all({ why => why == "looking up the relay relay.example takes too long" })
@@ -32,18 +39,18 @@ test "a relay's name is asked for once, waited for with a bound, and the pause c
         // No such name. The pause starts now, not when it was asked for.
         notes.clear()
         link_found(mut l, "relay.example", [])
-        link_step(mut l, mut poller, key, 100 * SECOND, mut notes)
+        stepped(mut l, mut poller, key, 100 * SECOND, mut notes)
         assert downs(notes) == ["no address for the relay relay.example"] && l.due > 100 * SECOND
-        link_step(mut l, mut poller, key, l.due - 1, mut notes)
+        stepped(mut l, mut poller, key, l.due - 1, mut notes)
         assert asked(notes) == 0
-        link_step(mut l, mut poller, key, l.due, mut notes)
+        stepped(mut l, mut poller, key, l.due, mut notes)
         assert asked(notes) == 1
 
         // An answer after we gave up still counts.
-        link_step(mut l, mut poller, key, 200 * SECOND, mut notes)
+        stepped(mut l, mut poller, key, 200 * SECOND, mut notes)
         assert l.stage == .Waiting && l.asked
         link_found(mut l, "relay.example", ["127.0.0.1"])
-        link_step(mut l, mut poller, key, 201 * SECOND, mut notes)
+        stepped(mut l, mut poller, key, 201 * SECOND, mut notes)
         assert l.homes.len() == 1 && !l.asked && !l.named
     }
 }
@@ -58,7 +65,7 @@ test "an address needs no lookup" {
             let l = link_new(iroh.Relay { url: url.clone() })?
             defer link_close(move l, mut poller)
             let notes: Vec<Note> = []
-            link_step(mut l, mut poller, key, 0, mut notes)
+            stepped(mut l, mut poller, key, 0, mut notes)
             assert asked(notes) == 0 && l.homes.len() == 1 && l.stage != .Naming
         }
     }
@@ -91,17 +98,17 @@ priv fn fault_at(host: str, port: u16) -> Option<Note> needs { quic.Native, std.
     let l = link_new(iroh.Relay { url: "http://relay.example", proxy: .Some(iroh.Proxy { host: host.clone(), port, hello }) })?
     defer link_close(move l, mut poller)
     let (notes, ready): (Vec<Note>, Vec<std.sys.PollEvent>) = ([], [])
-    link_step(mut l, mut poller, key, 0, mut notes)
+    stepped(mut l, mut poller, key, 0, mut notes)
     if notes.any({ n => n is .LookUp { .. } }) {
         link_found(mut l, host, [])
-        link_step(mut l, mut poller, key, 1, mut notes)
+        stepped(mut l, mut poller, key, 1, mut notes)
     }
     if l.stage == .Dialling {
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(5 * SECOND))?
         l.ready = true
-        link_step(mut l, mut poller, key, 1, mut notes)
+        stepped(mut l, mut poller, key, 1, mut notes)
     }
-    link_step(mut l, mut poller, key, 11 * SECOND, mut notes)
+    stepped(mut l, mut poller, key, 11 * SECOND, mut notes)
     for n in notes { if n is .Down { .. } { return .Some(n.clone()) } }
     .None
 }

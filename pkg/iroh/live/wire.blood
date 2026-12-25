@@ -25,6 +25,14 @@ priv fn tls_broken(who: str, e: quic.Error) -> Broken {
     match e { .TlsError { detail } => Broken { why: "TLS with $who failed: $detail" }, other => Broken { why: "TLS with $who failed: $other" } }
 }
 
+/// A context that trusts these authorities, in PEM, and nobody else. Reading a long list takes milliseconds, so an endpoint
+/// does that once.
+fn trust_only(pem: str) -> quic.ClientTlsCtx needs { quic.Native } fails { iroh.Error } {
+    quic.ClientTlsCtx.new(quic.ClientConfig { alpn: ["http/1.1"], ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }) catch { _ => fail .Invalid { why: "the roots are no certificates in PEM" } }
+}
+
+fn distrust(move trusted: Vec<quic.ClientTlsCtx>) needs { quic.Native } { std.Vec.drain_with(move trusted) { move t => t.close() } }
+
 /// The system's roots have to vouch for `host`, or the pinned CA.
 // note: OpenSSL's roots, /etc/ssl or SSL_CERT_FILE, and on Linux the places other distributions have
 // them in. A Mac's Keychain needs std.sys.TlsRoots.
@@ -37,10 +45,10 @@ priv fn pipe_to(mut into: Vec<quic.TlsPipe>, host: str, ca: Option<[u8; 32]>) ne
 
 priv fn close_pipes(move pipes: Vec<quic.TlsPipe>) needs { quic.Native } { Vec.drain_with(move pipes) { move p => p.close() } }
 
-/// `ca_sha256` is for the relay. A proxy always needs one of the system's roots.
-pub fn Wire.new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>) -> Wire needs { quic.Native } fails { Broken } { wire_new(url, ca_sha256, proxy, .None)? }
+/// `ca_sha256` and `trusted`, one from `trust_only` or none, are for the relay. A proxy always needs one of the system's roots.
+pub fn Wire.new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, trusted: [quic.ClientTlsCtx]) -> Wire needs { quic.Native } fails { Broken } { wire_new(url, ca_sha256, proxy, .None, trusted)? }
 
-priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, proxy_ca: Option<[u8; 32]>) -> Wire needs { quic.Native } fails { Broken } {
+priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, proxy_ca: Option<[u8; 32]>, trusted: [quic.ClientTlsCtx]) -> Wire needs { quic.Native } fails { Broken } {
     let w = Wire { url: url.clone(), proxy: "", tunnel: Vec.new_linear(), tls: Vec.new_linear(), tx: std.bytes.Bytes.new() }
     errdefer w.close()
     if proxy is .Some(p) {
@@ -50,7 +58,9 @@ priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<
         if p.tls { pipe_to(mut pipes, p.host, proxy_ca) catch { e => fail w.blame(tls_error(e)) } }
         w.tunnel.push_linear(Tunnel.new(p.hello, move pipes))
     }
-    if url.tls { pipe_to(mut w.tls, url.name(), ca_sha256) catch { e => fail tls_broken(url.authority(), e) } }
+    if url.tls {
+        try { if ca_sha256 == .None && !trusted.is_empty() { w.tls.push_linear(quic.TlsPipe.client(trusted[0], url.name())?) } else { pipe_to(mut w.tls, url.name(), ca_sha256)? } } catch { e => fail tls_broken(url.authority(), e) }
+    }
     w
 }
 

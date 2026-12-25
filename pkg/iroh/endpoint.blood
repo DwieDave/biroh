@@ -88,6 +88,9 @@ pub struct Config {
     /// Instead of `relay`, several to choose from: whichever answers fastest is this endpoint's. It is looked for again
     /// every five minutes, after `network_changed`, and when that relay goes away.
     pub relays: Vec<Relay> = []
+    /// Who may vouch for relays and lookup servers with https, as certificates in PEM: `MOZILLA_ROOTS`, which iroh has, or
+    /// your own. Without it the system's. A `ca_sha256` goes before both, and for a proxy it is always the system's.
+    pub roots: Option<str> = .None
     /// With it, `connect` needs no more than an id, and asks for newer addresses even when it was given some.
     pub lookup: Option<Lookup> = .None
     /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only.

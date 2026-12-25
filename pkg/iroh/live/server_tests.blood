@@ -37,7 +37,9 @@ priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { quic.Nat
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
     let url = iroh.RelayUrl.parse(url_of(relay))?
-    let wire = Wire.new(url, .Some(pin), .None) catch { Broken { why } => fail iroh.Error.Invalid { why: why.clone() } }
+    let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    defer distrust(move none)
+    let wire = Wire.new(url, .Some(pin), .None, none.view_linear()) catch { Broken { why } => fail iroh.Error.Invalid { why: why.clone() } }
     errdefer wire.close()
     let headers: Vec<(str, str)> = []
     if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }

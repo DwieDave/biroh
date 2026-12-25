@@ -99,6 +99,8 @@ linear struct End {
     /// What our relay is, or can be, and which of several it is.
     ours: Vec<iroh.Relay>,
     survey: Survey,
+    /// From `trust_only`, or none: then the system's roots count.
+    trusted: Vec<quic.ClientTlsCtx>,
     lookup: Option<iroh.Lookup>,
     told: Told,
     seeks: Vec<Seek>,
@@ -182,6 +184,9 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
 {
     if config.alpns.is_empty() { fail iroh.Error.Invalid { why: "no protocols to accept" } }
     if config.max_packet < quic.MIN_INITIAL_UDP_PAYLOAD || config.max_packet > quic.JUMBO { fail iroh.Error.Invalid { why: "max_packet must be 1200 to 8940" } }
+    let trusted: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    errdefer distrust(move trusted)
+    if config.roots is .Some(pem) { trusted.push_linear(trust_only(pem)?) }
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
@@ -217,7 +222,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), max_packet: config.max_packet, tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -695,7 +700,7 @@ fn sender(e: End, from: [u8; 32]) -> Option<iroh.EndpointId> {
 priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
     for k in 0..e.links.len_linear() {
         let notes: Vec<Note> = []
-        link_step(mut e.links[k], mut poller, e.key, now, mut notes)
+        link_step(mut e.links[k], mut poller, e.key, e.trusted.view_linear(), now, mut notes)
         let via = e.links[k].raw
         for note in notes { e.take_note(note, via, mut count, now) }
     }
@@ -919,9 +924,10 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { q
 priv fn end_close(move e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, owns, questions, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, owns, questions, trusted, .. } = move e
     key.wipe()
     tls.close()
+    distrust(move trusted)
     std.sync.Shared.with_mutex(poller) { mut p =>
         hang_up_all(move gone, mut p)
         hang_up_all(move links, mut p)

@@ -22,7 +22,9 @@ priv fn talk_through(url: str, by: Option<iroh.Proxy>, trusts_proxy: bool, yes: 
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
     let to = iroh.RelayUrl.parse(url)?
-    let w = wire_new(to, if to.tls { .Some(pin) } else { .None }, by, if trusts_proxy { .Some(pin) } else { .None })?
+    let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    defer distrust(move none)
+    let w = wire_new(to, if to.tls { .Some(pin) } else { .None }, by, if trusts_proxy { .Some(pin) } else { .None }, none.view_linear())?
     defer w.close()
     let (outer, inner): (Vec<quic.TlsPipe>, Vec<quic.TlsPipe>) = (Vec.new_linear(), Vec.new_linear())
     defer Vec.drain_with(move outer) { move p => p.close() }
@@ -231,6 +233,34 @@ test "a hello without its empty line is refused before anybody waits for an answ
             let no: iroh.Error = .Invalid { why: "a proxy's hello has to end in an empty line" }
             assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()) })) == .Err(no.clone())
             assert (try iroh.Endpoint.set_relay(at, .Some(relay))) == .Err(no)
+        }
+    }
+}
+
+test "a relay is trusted by the given roots alone, and a pinned one by its pin" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        let pin: [u8; 32] = [0u8; 32]
+        let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
+        let own = std.sys.Fs.read_text("$TESTDATA/ca.pem")?
+        scope {
+            let relay = fork { serve(true, up, stop) }
+            defer relay.cancel()
+            defer stop.store(true, .Release)
+            let at = iroh.Relay { url: "https://${up.recv()?.relay.text()}" }
+            let pinned = iroh.Relay { url: at.url.clone(), ca_sha256: .Some(pin) }
+            provide { Live } {
+                let cases: Vec<(iroh.Relay, str, bool)> = [(at.clone(), own.clone(), true), (at.clone(), iroh.MOZILLA_ROOTS.clone(), false), (pinned, iroh.MOZILLA_ROOTS.clone(), true)]
+                for (to, roots, works) in cases {
+                    let e = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(to.clone()), roots: .Some(roots.clone()) })?
+                    let said = wait_for(e, { x => x is .Address(_) || x is .RelayFailed { .. } })?
+                    iroh.Endpoint.close(e)?
+                    assert (said is .Address(_)) == works
+                }
+                assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], roots: .Some("x") })) == .Err(iroh.Error.Invalid { why: "the roots are no certificates in PEM" })
+            }
         }
     }
 }

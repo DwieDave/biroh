@@ -186,10 +186,10 @@ priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native
 }
 
 /// Does what can be done now.
-priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>)
+priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [quic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
-    let r = try l.try_step(mut poller, key, now, mut notes)
+    let r = try l.try_step(mut poller, key, trusted, now, mut notes)
     if r is .Err(broken) {
         // Nobody there: the other addresses first. Somebody who answered and then failed us is the relay,
         // and what went wrong is worth telling.
@@ -213,13 +213,13 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
     }
 }
 
-priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>)
+priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [quic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
 {
     if l.stage == .Waiting {
         if now < l.due { return }
         if l.turn == 0 && !l.named && !l.knows_homes(now, mut notes) { return }
-        l.dial(mut poller, now)?
+        l.dial(mut poller, trusted, now)?
     }
     if l.stage == .Naming {
         if now >= l.due { fail l.blame(.Unreachable { detail: "looking up its name takes too long" }, Broken { why: "looking up the relay ${l.url.host} takes too long" }) }
@@ -278,7 +278,7 @@ priv fn link_found(mut l: Link, host: str, addrs: Vec<str>) {
     l.due = 0
 }
 
-priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
+priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [quic.ClientTlsCtx], now: u64)
     needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
 {
     l.named = false
@@ -288,7 +288,7 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
     if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
     if !l.is_page { l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } } }
     l.end_wire()
-    l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy)?)
+    l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy, trusted)?)
     let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)) }
     let (fresh, stage) = match move started {
         .Connected { fd } => (fd, Stage.Upgrading),
