@@ -82,11 +82,29 @@ jobs:
           echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee 1/commit.txt
           cp -R 1/native/linux "$GITHUB_WORKSPACE/vendor/quic/native/linux"
 
+      - name: Build the C libraries twice and compare
+        if: runner.os == 'macOS'
+        env:
+          # Another compiler or SDK gives other bytes. When GitHub no longer has this one, this step fails, and the
+          # libraries have to be built with a newer one and committed anew. See vendor/quic/README.md.
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c)
+          for n in 1 2; do
+            mkdir "$RUNNER_TEMP/$n"
+            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
+            "$RUNNER_TEMP/$n/native.sh"
+            (cd "$RUNNER_TEMP/$n/native/macos/lib" && shasum -a 256 *.a) | tee "$RUNNER_TEMP/$n/SHA256SUMS"
+            (xcodebuild -version && clang --version && echo "SDK $(xcrun --show-sdk-version)") | tee "$RUNNER_TEMP/$n/built-with.txt"
+          done
+          diff -r "$RUNNER_TEMP/1" "$RUNNER_TEMP/2"
+          echo "commit $GITHUB_SHA, run $GITHUB_RUN_ID" | tee "$RUNNER_TEMP/1/commit.txt"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        # Not from a pull request: that may have changed native.sh.
-        if: matrix.system == 'linux-x86_64' && github.event_name != 'pull_request'
+        # Only from main: a pull request or another branch may have changed native.sh.
+        if: matrix.system != 'linux-arm64' && github.ref == 'refs/heads/main'
         with:
-          name: native-linux-x86_64
+          name: native-${{ matrix.system }}
           path: |
             ${{ runner.temp }}/1/native
             ${{ runner.temp }}/1/SHA256SUMS
@@ -108,18 +126,3 @@ jobs:
           IROH_INTEROP: ${{ github.workspace }}/pkg/iroh/interop/target/release/iroh-interop
       - run: blood lint
         if: ${{ !cancelled() }}
-
-      # Not with those in the repository: another compiler or SDK gives other bytes, see vendor/quic/README.md.
-      - name: Build the C libraries twice and compare
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: |
-          grep -E '^[0-9a-f]{64}  lib' vendor/quic/README.md | (cd vendor/quic/native/macos/lib && shasum -a 256 -c)
-          clang --version
-          xcrun --show-sdk-version
-          for n in 1 2; do
-            mkdir "$RUNNER_TEMP/$n"
-            cp vendor/quic/native.sh "$RUNNER_TEMP/$n"
-            "$RUNNER_TEMP/$n/native.sh"
-            (cd "$RUNNER_TEMP/$n/native/macos/lib" && shasum -a 256 *.a)
-          done
-          diff -r "$RUNNER_TEMP/1" "$RUNNER_TEMP/2"
