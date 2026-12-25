@@ -278,6 +278,7 @@ priv fn ask_reflector(mut e: End, now: u64) needs { std.sys.Net, std.sys.Random 
             e.socks[i].ask_at = NEVER
             continue
         }
+        e.socks[i].ask_at = now + SECOND
         let r = std.sys.Random.bytes(12) ?? []
         if r.len() < 12 { return }
         let id: [u8; 12] = [0u8; 12]
@@ -290,7 +291,7 @@ priv fn ask_reflector(mut e: End, now: u64) needs { std.sys.Net, std.sys.Random 
         let alone = e.socks[i].open < 2 && last is .Some(b) && e.reflectors.contains(b)
         e.socks[i].asked = .Some(id)
         e.socks[i].open += 1
-        e.socks[i].ask_at = now + (if alone || e.socks[i].seen is .None { SECOND } else { 25 * SECOND })
+        if !alone && e.socks[i].seen is .Some(_) { e.socks[i].ask_at = now + 25 * SECOND }
         for to in e.reflectors { if to.is_v4() == v4 && (!alone || last == .Some(to)) { let _ = std.sys.Net.send_to(e.socks[i].fd, to, packet.view_of()) ?? 0 } }
     }
 }
