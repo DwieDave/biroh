@@ -6,7 +6,7 @@ build what it needs.
 
 Every single value goes to target/measured.json.
 
-Everything runs on 127.0.0.1, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
+Everything runs on this machine's loopback, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
 every value comes from newly started processes. A cell is the median of the rounds, with the lowest and the highest.
 Besides that file it writes one temporary folder, and it ends only what it started. Let nothing else run meanwhile."""
 import json, os, re, statistics, subprocess, sys, tempfile, time
@@ -15,6 +15,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 OURS = os.path.join(ROOT, "target/iroh_speed")
 IROH = os.path.join(ROOT, "pkg/iroh/interop/target/release/iroh-interop")
 IROH_RELAY = os.path.join(ROOT, "target/bin/iroh-relay")
+LINE = os.path.join(ROOT, "target/line")
+# Milliseconds one way, bytes a second, and bytes that may wait: 100 ms there and back; 20 Mbit/s with 40 ms.
+LONG, NARROW = ["50"], ["20", "2500000", "1250000"]
 PEMS = os.path.join(ROOT, "pkg/iroh/live/testdata")
 KEYS = re.compile(r"key presses (alone|beside a stream)(?: of (\d+) MB/s| \((\d+) MB/s\))?: half within (\d+) us, 99 % within (\d+) us")
 LARGER = ", loopback only, larger packets"
@@ -94,13 +97,63 @@ def keys(table, side, said, mark=""):
             note(table, f"the stream beside it, MB/s{mark}", side, speed or other_speed)
 
 
+def megabytes(p):
+    return int(ps(p, "rss") or 0) / 1024
+
+
+def by_line(table, side, line, more, pauses):
+    """A key beside a stream for 12 seconds, through line.c. With `pauses` only what memory that takes counts."""
+    if side == "iroh":
+        take, press = [IROH, "take", "--shaped"] + ["--pauses"] * pauses, [IROH, "keys", "--long", "--port", "45003"]
+    else:
+        take, press = [OURS, "take", "shaped", "1452", *more] + ["pauses"] * pauses, [OURS, "keys", "shaped", "long", "1452", *more]
+    with Running() as programs:
+        between = programs.start(LINE, *line)
+        reader = programs.start(*take)
+        rest = megabytes(reader)
+        sender = programs.start(*press)
+        most = {reader: 0, sender: 0}
+        while sender.poll() is None:
+            for p in most:
+                most[p] = max(most[p], megabytes(p))
+            time.sleep(0.1)
+        said = sender.stdout.read()
+        reader.wait(5)
+        speed = re.search(r"(\d+) kB/s after the first 2 s", reader.stdout.read())
+        between.terminate()
+        passed = between.stdout.read()
+        if sender.returncode != 0 or speed is None or passed.count(" 0 no room") != 2:
+            sys.exit(f"{table}, {side}: {said}{passed}")
+    if pauses:
+        note(table, "memory of the reader when it stops for 3 s, most, MB", side, most[reader])
+        note(table, "memory of its sender, most, MB", side, most[sender])
+        return
+    half, late = KEYS.findall(said)[1][3:]
+    note(table, "a key beside a stream, p50, ms", side, int(half) / 1000)
+    note(table, "a key beside a stream, p99, ms", side, int(late) / 1000)
+    note(table, "the stream beside it after its first 2 s, MB/s", side, int(speed.group(1)) / 1000)
+    if table == "long":
+        note(table, "memory of the reader before anybody calls, MB", side, rest)
+        note(table, "memory of the reader, most, MB", side, most[reader])
+        note(table, "memory of the sender, most, MB", side, most[sender])
+
+
+def turned(runs, i):
+    return runs[i % len(runs):] + runs[:i % len(runs)]
+
+
 def one_round(i, folder):
     sides = ("ours", "iroh") if i % 2 == 0 else ("iroh", "ours")
-    direct = [("ours", [OURS], ["direct", "1452"], ""), ("iroh", [IROH], [], ""), ("ours", [OURS], ["direct"], LARGER)]
-    for side, program, tail, mark in direct[i % 3:] + direct[:i % 3]:
+    direct = [("ours", [OURS], ["direct", "1452"], ""), ("other", [OURS], ["direct", "1452", "cubic"], ""), ("iroh", [IROH], [], ""), ("ours", [OURS], ["direct"], LARGER)]
+    for side, program, tail, mark in turned(direct, i):
         with Running() as programs:
             programs.start(*program, "take", *tail)
             keys("direct", side, run(*program, "keys", *tail), mark)
+    for pauses in (False, True):
+        for side, more in turned([("ours", []), ("other", ["window=10000000"]), ("iroh", [])], i):
+            by_line("long", side, LONG, more, pauses)
+    for side, more in turned([("ours", []), ("other", ["cubic"]), ("iroh", [])], i):
+        by_line("narrow", side, NARROW, more, False)
     for side in sides:
         with Running() as programs:
             relay(programs, side, "https", folder)
@@ -154,6 +207,8 @@ def better(row):
 
 TITLES = {
     "direct": "A key press and its echo, direct",
+    "long": "A line of 100 ms there and back",
+    "narrow": "A line of 20 Mbit/s and 40 ms there and back, before which 1.25 MB can wait",
     "relayed": "The same over an https relay: both ends are ours, only the relay changes",
     "relay": "The relay under load from iroh's own clients",
     "stream": "A stream by itself, ours only: a number, not a comparison",
@@ -161,7 +216,12 @@ TITLES = {
 NOTES = {
     "direct": "On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours "
               "are held to that in the rows beside iroh's. Those marked \"loopback only, larger packets\" are ours without the limit "
-              "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each.",
+              "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each. "
+              "The column with CUBIC shows what of the difference is that.",
+    "long": "Through [`line.c`](pkg/iroh/speed/line.c), which holds every packet for 50 ms each way and loses none. A stream carries at most its "
+            "window per round trip: 12.5 MB/s with the 1.25 MB that ours and iroh start with, 100 MB/s with 10 MB, which is a setting.",
+    "narrow": "Through the same program. Where a line is the narrow place, congestion control decides how long the queue before it gets, and a "
+              "key waits behind it.",
     "relayed": "Packets between the two ends have up to 8,940 bytes here. They travel inside TCP, so Ethernet does not cut them.",
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
@@ -185,8 +245,10 @@ for table, rows in results.items():
         for row, got in rows.items():
             print(f"| {row} | {better(row)} | {cell(got['ours'])} |")
         continue
-    theirs = {"direct": "iroh 1.7.0", "relayed": "iroh-relay 1.7.0", "relay": "iroh-relay 1.7.0"}[table]
-    print(f"| | better | {'ours' if table == 'direct' else 'our relay'} | {theirs} | ours ÷ iroh's |\n|---|---|--:|--:|--:|")
+    other = {"direct": "ours with CUBIC", "long": "ours, window up to 10 MB", "narrow": "ours with CUBIC"}.get(table)
+    relays = table.startswith("relay")
+    names = ["our relay" if relays else "ours"] + ([other] if other else []) + ["iroh-relay 1.7.0" if relays else "iroh 1.7.0"]
+    print(f"| | better | {' | '.join(names)} | ours ÷ iroh's |\n|---|---|{'--:|' * (len(names) + 1)}")
     for row, got in rows.items():
-        beside = f"{cell(got['iroh'])} | {verdict(got['ours'], got['iroh'])}" if "iroh" in got else "– | –"
-        print(f"| {row} | {better(row)} | {cell(got['ours'])} | {beside} |")
+        cells = [cell(got[side]) if side in got else "–" for side in (["ours", "other", "iroh"] if other else ["ours", "iroh"])]
+        print(f"| {row} | {better(row)} | {' | '.join(cells)} | {verdict(got['ours'], got['iroh']) if 'iroh' in got else '–'} |")
