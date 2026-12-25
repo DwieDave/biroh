@@ -123,13 +123,13 @@ test "a relayed connection goes direct, and back to the relay when the direct pa
 /// Runs `e` alone for `ms`, or until it has an event.
 priv fn alone(mut e: End, ms: u64, mut count: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     let end = std.sys.Clock.now() + ms * MILLI
-    let link_ready = false
+    let ready: Vec<std.sys.PollEvent> = []
     loop {
-        let turn = end_turn(mut e, end, link_ready, mut count)
+        let turn = end_turn(mut e, end, ready, mut count)
         match move turn {
             .Done(_) => { return },
             .Pause | .LookUp { .. } => (),
-            .Wait { poller, ns } => link_ready = wait_on(move poller, ns)?,
+            .Wait { poller, ns } => ready = wait_on(move poller, ns)?,
         }
     }
 }
@@ -585,7 +585,7 @@ priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { quic.
     let calm: u64 = 0
     for _ in 0..20 {
         send_offer(mut a, 0)
-        let turn = end_turn(mut a, std.sys.Clock.now() + 60 * SECOND, false, mut count)
+        let turn = end_turn(mut a, std.sys.Clock.now() + 60 * SECOND, [], mut count)
         if move turn is .Wait { poller, ns } {
             poller_release(move poller)
             if ns > MILLI { calm += 1 }

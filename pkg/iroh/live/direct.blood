@@ -214,7 +214,7 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Ne
         return
     }
     if e.lines[i].route is .Direct(to) && e.lines[i].punch.theirs is .Some(_) {
-        if now >= e.lines[i].punch.heard + DEAD_NS && e.relay_up && e.lines[i].relayable {
+        if now >= e.lines[i].punch.heard + DEAD_NS && e.is_linked(e.lines[i].via) {
             if (try e.lines[i].quic.migrate(made_up(0), made_up(e.lines[i].raw), now)).is_ok() {
                 e.lines[i].punch.moving = true
                 e.lines[i].punch.offers = OFFERS

@@ -112,3 +112,114 @@ test "a connection that began on the relay moves to the address it was dialled a
         }
     }
 }
+
+/// Two endpoints on one relay each say something to each other over both, and nothing direct.
+priv fn across(one: str, two: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, std.NotFound } {
+    provide { Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: one.clone() }) })?
+        let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: two.clone() }) })?
+        // At once: the way begins when its relay is there.
+        let to_b = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(two.clone()) }, NET)?
+        let to_a = iroh.Endpoint.connect(b, iroh.EndpointAddr { id: id_of(0x33), relay: .Some(one.clone()) }, NET)?
+        let (ups, heard): (u64, u64) = (0, 0)
+        for _ in 0..1_000 {
+            for at in [a, b] {
+                match iroh.Endpoint.next(at, 5)? {
+                    .Some(.Connected { conn, incoming, .. }) => {
+                        ups += 1
+                        if !incoming { say(iroh.Endpoint.open(conn)?, "hello")? }
+                    },
+                    .Some(.Readable { stream }) => {
+                        let got = std.bytes.Bytes.new()
+                        let _ = iroh.Endpoint.read(stream, mut got, 100)?
+                        heard += got.len()
+                    },
+                    // Nobody hears of the other's relay, and nothing is lost.
+                    .Some(.Address(x)) => assert x.relay == .Some(iroh.RelayUrl.parse(if at == a { one } else { two })?.canonical()),
+                    .Some(.Closed { .. }) | .Some(.RelayFailed { .. }) | .Some(.Moved { .. }) => fail std.NotFound {},
+                    _ => (),
+                }
+            }
+            if ups == 4 && heard == 10 { break }
+        }
+        assert ups == 4 && heard == 10 && to_a != to_b
+    }
+}
+
+test "endpoints on two relays reach each other, each on the other's" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(2)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let one = fork { serve(false, up, stop) }
+            defer one.cancel()
+            let two = fork { serve(false, up, stop) }
+            defer two.cancel()
+            defer stop.store(true, .Release)
+            across("http://${up.recv()?.relay.text()}", "http://${up.recv()?.relay.text()}")?
+        }
+    }
+}
+
+/// True as for `dial` with the Rust peer.
+priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.NotFound, iroh.Error, iroh.KeyError } {
+    let .Some(path) = peer_path() else { return true }
+    let near = spawn(path, ["serve", "--relay"])?
+    defer near.abort()
+    let far = spawn(path, ["serve", "--relay"])?
+    defer far.abort()
+    let (ours, theirs) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let id = iroh.EndpointId.parse(said(mut far, mut theirs, "id")?)?
+    let to = iroh.EndpointAddr { id, relay: .Some(said(mut far, mut theirs, "relay")?) }
+    provide { Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: said(mut near, mut ours, "relay")? }) })?
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
+        assert echo(a, conn, "hello from blood")? == "hello from blood"
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+    }
+    said(mut far, mut theirs, "closed")?.contains("bye")
+}
+
+test "reaches an iroh endpoint on a relay that is not ours" {
+    provide { std.sys.Host, quic.Native } { assert iroh_across()? }
+}
+
+test "a relay that a peer names is dialled only for whoever has one, never past a proxy or less safely, and not kept" {
+    provide { std.sys.Host, quic.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let there = iroh.EndpointAddr { id: id_of(0x77), relay: .Some("http://127.0.0.1:1") }
+        let proxy = iroh.Proxy { host: "127.0.0.1", port: 2, hello: "\r\n\r\n" }
+        let ours: Vec<Option<iroh.Relay>> = [.None, .Some(iroh.Relay { url: "https://127.0.0.1:2" }), .Some(iroh.Relay { url: "http://127.0.0.1:3", proxy: .Some(proxy) })]
+        for relay in ours {
+            let e = end_bind(key, iroh.Config { alpns: ["x"], relay: relay.clone() }, 1)?
+            let had = e.links.len_linear()
+            let dialled = try end_connect(mut e, there, "x", 5, 0)
+            let (has, events) = (e.links.len_linear(), e.events.clone())
+            end_close(move e, std.sys.Clock.now())
+            assert dialled == .Ok(iroh.Conn { raw: 5 }) && has == had
+            assert events == [iroh.Event.Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "no way to reach it from here" } }]
+        }
+
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "http://127.0.0.1:2" }) }, 1)?
+        let _ = try end_connect(mut e, there, "x", 5, 0)
+        let _ = try end_connect(mut e, there, "x", 6, 0)
+        let opened = e.links.len_linear()
+        e.drop_links(100 * SECOND)
+        let needed = e.links.len_linear()
+        e.give_up_on(e.links[1].raw, "gone")
+        let events = e.events.clone()
+        // It was up, so it stays for a minute.
+        e.links[1].stage = .Ready
+        e.drop_links(159 * SECOND)
+        let idle = e.links.len_linear()
+        e.drop_links(160 * SECOND)
+        let after = e.links.len_linear()
+        e.links[0].stage = .Waiting
+        end_close(move e, std.sys.Clock.now())
+        assert (opened, needed, idle, after) == (2, 2, 2, 1)
+        assert events.len() == 2 && events[0] == .Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "its relay: gone" } }
+    }
+}

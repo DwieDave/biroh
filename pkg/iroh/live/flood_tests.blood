@@ -171,7 +171,7 @@ priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, quic.Native } fails {
             let head = quic.parse_packet_header(packet, CID_LEN)?
             let s = quic.Connection.server_with_tls(e.tls, packet, transport(quic.JUMBO), near, far, now)?
             raw += 1
-            End.accept(mut e, move s, head.dcid, .None, near, far, true, raw, now)
+            End.accept(mut e, move s, head.dcid, .None, 0, near, far, true, raw, now)
         }
     }
 }
@@ -219,7 +219,7 @@ priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, quic.Native } fa
         if (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { c.read_packet(packet.view_of(), far, near, std.sys.Clock.now())? }
         packet.clear()
         if c.write_packet(mut packet, std.sys.Clock.now())? == 0 { continue }
-        End.receive(mut e, packet.view_of(), .None, near, far, mut count, std.sys.Clock.now())
+        End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, std.sys.Clock.now())
         if e.lines.len_linear() == 1 && e.lines[0].up { return true }
         if e.lines.len_linear() == 1 && e.lines[0].heard { return false }
     }

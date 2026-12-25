@@ -29,6 +29,10 @@ priv enum Note {
 }
 
 priv linear struct Link {
+    /// Its number in the endpoint, and `iroh.OURS` more its token in the poller.
+    raw: u64,
+    /// When somebody last had use for it. Only for a peer's relay.
+    needed: u64,
     url: iroh.RelayUrl,
     text: str,
     token: Option<str>,
@@ -76,7 +80,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     }
     if relay.proxy is .Some(p) && !p.hello.ends_with("\r\n\r\n") { fail iroh.Error.Invalid { why: "a proxy's hello has to end in an empty line" } }
     Link {
-        text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
+        raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
         stage: .Waiting, due: 0, heard: 0, fails: 0, ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
     }
@@ -260,7 +264,7 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, now: u64)
     l.wants_room = true
     l.ready = false
     if l.fd is .Some(fd) {
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable).with(.Writable)) catch { e => fail io_broken(e) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + l.raw }, std.sys.Interest.of(.Readable).with(.Writable)) catch { e => fail io_broken(e) }
     }
 }
 
@@ -305,7 +309,7 @@ priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native,
     if wants != l.wants_room {
         l.wants_room = wants
         let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, interest) catch { e => fail io_broken(e) }
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + l.raw }, interest) catch { e => fail io_broken(e) }
     }
 }
 

@@ -165,8 +165,10 @@ pub fn tidy(text: str) -> str {
 pub const OUSTED: str = "another endpoint with our id took over at the relay"
 
 /// In a poller from `Endpoint.lend`: the token of what wakes it from outside. Smaller ones are the endpoint's own, and
-/// larger ones are for the app's sockets.
+/// larger ones, below `OURS`, are for the app's sockets.
 pub const WAKE: u64 = 3
+/// From this token on they are the endpoint's own again.
+pub const OURS: u64 = 1 << 63
 
 pub shareable service Endpoint {
     fn bind(key: SecretKey, config: Config) -> Binding fails { Error };
@@ -182,7 +184,8 @@ pub shareable service Endpoint {
     fn work(at: Binding, mut poller: std.sys.Poller, mut events: Vec<Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { Error };
     /// The answer to `LookUp`, as `std.sys.Dns` gives it. None when there is no such name.
     fn found(at: Binding, host: str, addrs: Vec<str>) fails { Error };
-    /// Starts to connect. `Connected` or `Closed` follows.
+    /// Starts to connect, at every address at once. `Connected` or `Closed` follows. `to.relay` may be another than
+    /// ours, but an endpoint without a relay uses none.
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
     /// The peer may know our addresses now, so that a connection it made through the relay finds a direct
     /// path. Until then it is anyone who knows our id.
