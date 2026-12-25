@@ -67,7 +67,7 @@ jobs:
         run: |
           build() {
             mkdir "$RUNNER_TEMP/$1"
-            cp vendor/quic/native.sh vendor/quic/ngtcp2.patch "$RUNNER_TEMP/$1"
+            cp vendor/quic/native.sh vendor/quic/openssl.patch vendor/quic/ngtcp2.patch "$RUNNER_TEMP/$1"
             docker run --rm -v "$RUNNER_TEMP/$1:/src" "$BUILD_IMAGE" sh -euc '
               export DEBIAN_FRONTEND=noninteractive
               apt-get update -qq
@@ -99,7 +99,7 @@ jobs:
           (cd vendor/quic && grep -E '^[0-9a-f]{64}  native/' README.md | shasum -a 256 -c)
           build() {
             mkdir "$RUNNER_TEMP/$1"
-            cp vendor/quic/native.sh vendor/quic/ngtcp2.patch "$RUNNER_TEMP/$1"
+            cp vendor/quic/native.sh vendor/quic/openssl.patch vendor/quic/ngtcp2.patch "$RUNNER_TEMP/$1"
             "$RUNNER_TEMP/$1/native.sh"
           }
           build 1 & first=$!
