@@ -657,11 +657,12 @@ priv layer MeasuredNet: std.sys.Net needs { std.sys.Net, Longest } {
     ..
 }
 
-/// The longest packet of 2 MB from one endpoint to another.
-priv fn longest_with(max_packet: u64) -> u64 needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error } {
+/// The longest packet, either way, of 2 MB from one endpoint to another.
+priv fn longest_with(from: u64, to: u64) -> u64 needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error } {
     provide { Longest.Kept } { provide { MeasuredNet } { provide { Live } {
-        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_packet }
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_packet: from }
         let a = bind_as(0x33, config)?
+        config.max_packet = to
         let b = bind_as(0x77, config)?
         let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
         assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
@@ -685,9 +686,9 @@ priv fn longest_with(max_packet: u64) -> u64 needs { std.sys.Host, quic.Native, 
     } } }
 }
 
-test "packets grow to what the config allows and no further" {
+test "packets grow to what both ends allow and no further" {
     provide { std.sys.Host, quic.Native, std.tasks.PoolTasks } {
-        for most in [1_200u64, 1_452, 8_940] { assert longest_with(most)? == most }
+        for (from, to) in [(1_200u64, 1_200u64), (1_452, 8_940), (8_940, 1_452), (8_940, 8_940)] { assert longest_with(from, to)? == std.num.min(from, to) }
         provide { Live } {
             for bad in [1_199u64, 8_941] { assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], max_packet: bad })) is .Err(.Invalid { .. }) }
         }
