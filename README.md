@@ -108,6 +108,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **No server unless you name one.** A plain `iroh.Config` has no relay and looks nothing up; `iroh.Config.n0` names number zero's, see below. There is no search in the local network and none in the BitTorrent DHT.
 - **Our own IPv6 addresses** are offered only if `listen` names them one by one, or once the relay's host has told the one that `[::]` has to the outside.
 - **Between iroh and us the address goes unused.** Each learns its own, but they do not exchange them: iroh 1.7 does that inside its multipath extension, which ngtcp2 does not have.
+- **A `DiscoveryServer` can be filled up.** It has 4,096 places and does not check where a first packet came from, so whoever sends enough of them from made-up addresses takes all places for 10 seconds, again and again. Until that ends no new endpoint learns its public address. The relay goes on.
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **The system's roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
