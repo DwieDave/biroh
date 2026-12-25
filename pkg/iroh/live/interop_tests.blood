@@ -290,3 +290,26 @@ test "an iroh without post-quantum key exchange and we get through to each other
         assert missed(.Udp, true, true)? == ""
     }
 }
+
+/// Whether iroh's second connection to iroh sent data before the handshake was over, and what came back. It shows that the
+/// peer's `--early` does what it says: our own server gives out no tickets.
+priv fn early() -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, Missing } {
+    let .Some(path) = peer_path() else { return true }
+    let host = spawn(path, ["serve"])?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let (id, addr) = (said(mut host, mut heard, "id")?, said(mut host, mut heard, "addr")?)
+    let caller = spawn(path, ["connect", id, "--addr", addr, "--early"])?
+    defer caller.abort()
+    let printed = std.bytes.Bytes.new()
+    let how = said(mut caller, mut printed, "early")?
+    for _ in 0..50 {
+        if printed.to_str()?.contains("echo early from rust") { return how == "taken" }
+        let _ = caller.read_stdout_within(mut printed, 200 * MILLI) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, e => fail e }
+    }
+    false
+}
+
+test "iroh sends iroh data before the handshake is over" {
+    provide { std.sys.Host } { assert early()? }
+}
