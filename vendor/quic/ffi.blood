@@ -67,7 +67,7 @@ priv struct RawTransportCfg {
     cc_algo: u32,
     grease_quic_bit: u32,
     allow_migration: u32,
-    pad: u32,
+    address_discovery: u32,
 }
 
 @repr(C)
@@ -305,6 +305,10 @@ pub shareable extern service Native {
 
     priv fn conn_remote_addr(conn: std.ffi.MutPtr<u8>, mut out: RawAddr) -> i32 = "blood_quic_conn_remote_addr"
 
+    priv fn conn_report(conn: std.ffi.MutPtr<u8>, mut at: RawAddr) -> i32 = "blood_quic_conn_report"
+
+    priv fn conn_seen(conn: std.ffi.MutPtr<u8>, mut out: RawAddr) -> i32 = "blood_quic_conn_seen"
+
     priv fn conn_migrate(conn: std.ffi.MutPtr<u8>, mut local: RawAddr, mut remote: RawAddr, now_ns: u64) -> i32 = "blood_quic_conn_migrate"
 
     priv fn conn_key_update(conn: std.ffi.MutPtr<u8>, now_ns: u64) -> i32 = "blood_quic_conn_key_update"
@@ -503,7 +507,7 @@ priv fn raw_transport_cfg(cfg: TransportConfig) -> RawTransportCfg {
         cc_algo,
         grease_quic_bit: if cfg.grease_quic_bit { 1u32 } else { 0u32 },
         allow_migration: if cfg.allow_migration { 1u32 } else { 0u32 },
-        pad: 0u32,
+        address_discovery: if cfg.address_discovery { 1u32 } else { 0u32 },
     }
 }
 

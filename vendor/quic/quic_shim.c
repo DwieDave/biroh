@@ -127,7 +127,7 @@ typedef struct {
     uint32_t cc_algo; /* 0 = Reno, 1 = Cubic, 2 = BBR */
     uint32_t grease_quic_bit;
     uint32_t allow_migration;
-    uint32_t pad;
+    uint32_t address_discovery; /* A server tells clients their address, a client asks for it. */
 } bq_transport_cfg;
 
 typedef struct {
@@ -1126,6 +1126,12 @@ typedef struct {
     uint64_t look_at;
     /* When the packet being read came. */
     uint64_t read_at;
+    /* Address discovery: 1 when we do our half, 2 when the peer does the other one; what we say in the handshake, the next report's number or
+     * one more than the last one's that came, and what that said. */
+    uint32_t agreed;
+    uint8_t tls_params[266];
+    uint64_t report_next;
+    bq_addr seen;
 
     /* Path storage */
     struct sockaddr_storage local_ss;
@@ -1845,6 +1851,174 @@ static int bq_recv_datagram_cb(
     return 0;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Address discovery (draft-seemann-quic-address-discovery)                   */
+/* -------------------------------------------------------------------------- */
+
+/* ngtcp2 does not know this extension and ends a connection on a frame it does not know. So the frame never gets to it:
+ * a client takes it out of a packet that was just decrypted and leaves a PING, which has it acknowledged. A server gives
+ * the report to ngtcp2 as a NEW_TOKEN of the same length, which it repeats when it is lost, and puts the right type in
+ * front before the packet is encrypted. Our servers send no other NEW_TOKEN. All of this only with bq_transport_cfg's
+ * address_discovery, and nothing is taken or sent unless both sides said in the handshake that they do their half. */
+
+/* Reads a variable-length integer at *at and goes behind it. 0 when it is cut. */
+static int bq_varint(const uint8_t *p, size_t n, size_t *at, uint64_t *out) {
+    if (*at >= n || n - *at < (size_t)1 << (p[*at] >> 6)) return 0;
+    size_t len = (size_t)1 << (p[*at] >> 6);
+    *out = p[*at] & 63u;
+    for (size_t i = 1; i < len; i++) *out = *out << 8 | p[*at + i];
+    *at += len;
+    return 1;
+}
+
+/* What follows the type of each frame of RFC 9000 and RFC 9221: v an integer, d a length and as many bytes, c the same with
+ * a length of one byte, 8 and t so many bytes and 16, a the ranges of an ACK, r the rest of the packet. */
+static const char *const bq_frame_parts[0x32] = {
+    "", "", "vvav", "vvavvvv", "vvv", "vv", "vd", "d", "vr", "vr", "vd", "vd", "vvr", "vvr", "vvd", "vvd",
+    "v", "vv", "v", "v", "v", "vv", "v", "v", "vvct", "v", "8", "8", "vvd", "vd", "", [0x30] = "r", [0x31] = "d",
+};
+
+/* How long the frame at `p` is; 0 when it is cut or unknown. ngtcp2 judges it, this only finds the next one. */
+static size_t bq_frame_len(const uint8_t *p, size_t n) {
+    if (n == 0 || p[0] >= 0x32 || !bq_frame_parts[p[0]]) return 0;
+    size_t at = 1;
+    uint64_t v = 0;
+    for (const char *part = bq_frame_parts[p[0]]; *part; part++) {
+        if (*part == 'v') {
+            if (!bq_varint(p, n, &at, &v)) return 0;
+        } else if (*part == 'a') {
+            /* The number of ranges, the first one, and two integers for each other, of which the format has the last. */
+            uint64_t ranges = 0;
+            if (!bq_varint(p, n, &at, &ranges) || ranges > n) return 0;
+            for (uint64_t i = 0; i < 2 * ranges; i++) if (!bq_varint(p, n, &at, &v)) return 0;
+        } else {
+            if (*part == 'd' && !bq_varint(p, n, &at, &v)) return 0;
+            if (*part == 'c') v = at < n ? p[at++] : n;
+            if (*part == '8') v = 8;
+            if (*part == 't') v = 16;
+            if (*part == 'r') v = n - at;
+            if (v > n - at) return 0;
+            at += (size_t)v;
+        }
+    }
+    return at;
+}
+
+/* Whether a report is at `p`, type 0x9f81a6 for IPv4 or 0x9f81a7 for IPv6, after its first two bytes. */
+static int bq_is_report(const uint8_t *p, size_t n) { return n >= 4 && p[2] == 0x81 && (p[3] | 1) == 0xa7; }
+
+static void bq_take_reports(bq_conn *c, uint8_t *p, size_t n) {
+    while (n > 0) {
+        size_t len = bq_frame_len(p, n);
+        if (bq_is_report(p, n) && p[0] == 0x80 && p[1] == 0x9f) {
+            uint64_t number = 0;
+            size_t ip = p[3] == 0xa7 ? 16 : 4;
+            len = 4;
+            /* What is cut stays, and ngtcp2 ends the connection. */
+            if (!bq_varint(p, n, &len, &number) || n - len < ip + 2) return;
+            if (number >= c->report_next) {
+                c->report_next = number + 1;
+                memset(&c->seen, 0, sizeof(c->seen));
+                memcpy(c->seen.ip, p + len, ip);
+                c->seen.port = (uint16_t)(p[len + ip] << 8 | p[len + ip + 1]);
+                c->seen.family = ip == 16 ? 6 : 4;
+            }
+            len += ip + 2;
+            memset(p, 0, len);
+            p[0] = 1;
+        }
+        if (len == 0) return;
+        p += len;
+        n -= len;
+    }
+}
+
+/* Whose packet ngtcp2 reads: its decrypt callback does not say. */
+static _Thread_local bq_conn *bq_reading;
+
+static int bq_read_pkt(bq_conn *c, const ngtcp2_path *path, const ngtcp2_pkt_info *pi, const uint8_t *pkt, size_t len, uint64_t now_ns) {
+    if (!c->agreed) return ngtcp2_conn_read_pkt(c->conn, path, pi, pkt, len, now_ns);
+    bq_reading = c;
+    int rv = ngtcp2_conn_read_pkt(c->conn, path, pi, pkt, len, now_ns);
+    bq_reading = NULL;
+    return rv;
+}
+
+static int bq_decrypt_cb(uint8_t *dest, const ngtcp2_crypto_aead *aead, const ngtcp2_crypto_aead_ctx *aead_ctx, const uint8_t *in,
+                         size_t len, const uint8_t *nonce, size_t noncelen, const uint8_t *head, size_t headlen) {
+    int rv = ngtcp2_crypto_decrypt_cb(dest, aead, aead_ctx, in, len, nonce, noncelen, head, headlen);
+    /* Only in packets with a short header, which come after the handshake's. */
+    if (rv == 0 && bq_reading && bq_reading->agreed == 2 && !(head[0] & 0x80)) bq_take_reports(bq_reading, dest, len - aead->max_overhead);
+    return rv;
+}
+
+static int bq_encrypt_cb(uint8_t *dest, const ngtcp2_crypto_aead *aead, const ngtcp2_crypto_aead_ctx *aead_ctx, const uint8_t *in,
+                         size_t len, const uint8_t *nonce, size_t noncelen, const uint8_t *head, size_t headlen) {
+    if (dest != in) memmove(dest, in, len);
+    for (size_t at = 0, n; !(head[0] & 0x80) && (n = bq_frame_len(dest + at, len - at)) > 0; at += n) {
+        if (dest[at] == 0x07 && bq_is_report(dest + at, n)) memcpy(dest + at, "\x80\x9f", 2);
+    }
+    return ngtcp2_crypto_encrypt_cb(dest, aead, aead_ctx, dest, len, nonce, noncelen, head, headlen);
+}
+
+/* Before each step of the handshake: ngtcp2 sets our transport parameters in one of them, ours has one more. */
+static void bq_say_params(const SSL *ssl, int where, int ret) {
+    (void)ret;
+    ngtcp2_crypto_conn_ref *ref = (ngtcp2_crypto_conn_ref *)SSL_get_app_data(ssl);
+    bq_conn *c = ref ? (bq_conn *)ref->user_data : NULL;
+    if (!(where & SSL_CB_LOOP) || !c || !c->conn) return;
+    ngtcp2_ssize n = ngtcp2_conn_encode_local_transport_params2(c->conn, c->tls_params, sizeof(c->tls_params) - 10);
+    if (n < 0) return;
+    /* 0x9f81a176, one byte: 0 tells, 1 asks. */
+    memcpy(c->tls_params + n, "\xc0\x00\x00\x00\x9f\x81\xa1\x76\x01", 9);
+    c->tls_params[n + 9] = !c->is_server;
+    SSL_set_quic_tls_transport_params(c->ssl, c->tls_params, (size_t)n + 10);
+}
+
+/* What the peer said about it: 0 tells, 1 asks, 2 does both. */
+static void bq_hear_params(SSL *ssl, int from_server, int type, const unsigned char *p, int n, void *arg) {
+    (void)ssl, (void)from_server;
+    bq_conn *c = (bq_conn *)arg;
+    if (type != TLSEXT_TYPE_quic_transport_parameters || n < 0) return;
+    uint64_t id = 0, len = 0;
+    for (size_t at = 0; bq_varint(p, (size_t)n, &at, &id) && bq_varint(p, (size_t)n, &at, &len) && len <= (size_t)n - at; at += (size_t)len) {
+        if (id == 0x9f81a176 && len == 1) c->agreed = p[at] == 2 || p[at] == c->is_server ? 2 : 1;
+    }
+}
+
+static void bq_discover(bq_conn *c, const bq_transport_cfg *cfg, ngtcp2_callbacks *cb) {
+    if (!cfg->address_discovery) return;
+    c->agreed = 1;
+    if (c->is_server) cb->encrypt = bq_encrypt_cb; else cb->decrypt = bq_decrypt_cb;
+    SSL_set_info_callback(c->ssl, bq_say_params);
+    SSL_set_tlsext_debug_callback(c->ssl, bq_hear_params);
+    SSL_set_tlsext_debug_arg(c->ssl, c);
+}
+
+/* Tells the client that it is seen at `at`. */
+int32_t blood_quic_conn_report(void *ptr, const bq_addr *at) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !c->conn || !at) return BQ_ERR_INVALID_ARG;
+    if (!c->is_server || c->agreed != 2 || !c->handshake_completed || c->report_next >> 30) return BQ_ERR_INVALID_STATE;
+    size_t ip = at->family == 6 ? 16 : 4;
+    uint32_t number = 0x80000000u | (uint32_t)c->report_next;
+    uint8_t token[24] = {0x81, ip == 16 ? 0xa7 : 0xa6, (uint8_t)(number >> 24), (uint8_t)(number >> 16), (uint8_t)(number >> 8), (uint8_t)number};
+    memcpy(token + 6, at->ip, ip);
+    token[6 + ip] = (uint8_t)(at->port >> 8);
+    token[7 + ip] = (uint8_t)at->port;
+    if (ngtcp2_conn_submit_new_token(c->conn, token, 8 + ip) != 0) return BQ_ERR_NOMEM;
+    c->report_next++;
+    return BQ_OK;
+}
+
+/* Where the server sees us, by its latest report. */
+int32_t blood_quic_conn_seen(void *ptr, bq_addr *out) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !out) return BQ_ERR_INVALID_ARG;
+    *out = c->seen;
+    return c->seen.family ? BQ_OK : BQ_ERR_WOULD_BLOCK;
+}
+
 /* The longest UDP payload to try: a jumbo frame's 9,000 bytes less the headers. `JUMBO` in burst.blood. */
 #define BQ_JUMBO 8940
 
@@ -2096,6 +2270,7 @@ void *blood_quic_conn_client_new(
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
     bq_fill_callbacks(&cb, 0);
+    bq_discover(c, cfg, &cb);
     if (bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 0) != 0) {
         bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
         blood_quic_conn_free(c);
@@ -2228,6 +2403,7 @@ static void *bq_conn_server(
     ngtcp2_settings settings;
     ngtcp2_transport_params params;
     bq_fill_callbacks(&cb, 1);
+    bq_discover(c, cfg, &cb);
     if (bq_apply_settings_and_params(&settings, &params, cfg, now_ns, 1) != 0) {
         bq_set_err(err_buf, err_cap, err_len, "RAND_bytes failed");
         blood_quic_conn_free(c);
@@ -2281,7 +2457,7 @@ static void *bq_conn_server(
     /* Immediately feed the Initial packet that opened the connection */
     ngtcp2_pkt_info pi;
     memset(&pi, 0, sizeof(pi));
-    int read_rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, initial_pkt, initial_len, now_ns);
+    int read_rv = bq_read_pkt(c, &path, &pi, initial_pkt, initial_len, now_ns);
     if (bq_transport_error(c) != BQ_OK) {
         bq_set_err(err_buf, err_cap, err_len, c->rng_failed ? "RAND_bytes failed" : "client ALPN verification failed");
         blood_quic_conn_free(c);
@@ -2409,7 +2585,7 @@ int32_t blood_quic_conn_read_pkt(
     ngtcp2_conn_get_conn_info2(c->conn, &ci_before);
 
     c->read_at = now_ns;
-    int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, pkt, pkt_len, now_ns);
+    int rv = bq_read_pkt(c, &path, &pi, pkt, pkt_len, now_ns);
     if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
     if (rv == NGTCP2_ERR_DISCARD_PKT) {
         return BQ_ERR_DISCARD;
@@ -3708,7 +3884,7 @@ int32_t blood_quic_conn_recv_udp_batch(
         path.remote.addrlen = rlen;
         path.user_data = NULL;
         c->read_at = now_ns;
-        int rv = ngtcp2_conn_read_pkt(c->conn, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
+        int rv = bq_read_pkt(c, &path, &pi, c->rx_slab + i * 2048u, lens[i], now_ns);
         if (bq_transport_error(c) != BQ_OK) return bq_transport_error(c);
         if (rv == 0) {
             (*read_out)++;

@@ -749,6 +749,11 @@ priv fn Server.reconcile_peer_cids(mut s: Server, slot: u64) needs { Native } {
     s.peers[slot].cids = move fresh
 }
 
+/// Tells a client that asks for it where we see it.
+priv fn Server.tell_seen(mut s: Server, slot: u64) needs { Native } {
+    if (try s.peers[slot].conn.report(s.peers[slot].remote)) is .Ok(_) { s.peers[slot].tx_dirty = true }
+}
+
 priv fn Server.drain_peer_events(mut s: Server, slot: u64) needs { Native } {
     s.peers[slot].events_dirty = false
     let scids_dirty = false
@@ -760,6 +765,7 @@ priv fn Server.drain_peer_events(mut s: Server, slot: u64) needs { Native } {
                 if !s.peers[slot].connected_emitted {
                     s.peers[slot].connected_emitted = true
                     s.push_event(.PeerConnected { conn_id: cid, peer_addr: remote })
+                    s.tell_seen(slot)
                 }
                 if s.peers[slot].orig_dcid is .Some(_) {
                     s.peers[slot].orig_dcid = .None
@@ -942,8 +948,9 @@ priv fn server_ingest_packet(
             .Ok(true) => {
                 s.peers[slot].tx_dirty = true
                 s.peers[slot].events_dirty = true
-                if conn_active_remote_addr(s.peers[slot].conn) is .Some(active) {
+                if conn_active_remote_addr(s.peers[slot].conn) is .Some(active) && active != s.peers[slot].remote {
                     s.peers[slot].remote = active
+                    s.tell_seen(slot)
                 }
             }
             .Ok(false) => ()

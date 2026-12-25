@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds pipe_fuzz.c with the address and undefined behaviour sanitizers and runs it: for every change of the
-# pipe in quic_shim.c. Needs what native.sh built. First it puts three faults into copies of the shim, one that
-# writes a byte too far, one that loses bytes and one that lets a peer flood us, and stops if they go unseen.
+# pipe or of address discovery in quic_shim.c. Needs what native.sh built. First it puts faults into copies of the shim
+# and stops if one goes unseen: one writes a byte too far, one loses bytes, one lets a peer flood us, one reads past a cut
+# report, one takes reports nobody agreed to, one lets an old report win.
 #     vendor/quic/fuzz/pipe_fuzz.sh [RUNS [SEED]]
 set -eu
 cd "$(dirname "$0")"
@@ -30,6 +31,9 @@ fault() { # name, what in the shim, what instead
 fault too-far 'p->out_cap - p->out_len >= (size_t)len' 'p->out_cap - p->out_len + 1 >= (size_t)len'
 fault lost 'p->out_len = \*sealed;' 'p->out_len = 0;'
 fault flood 'p->updates++;' ';'
+fault cut-report '|| n - len < ip + 2) return' ') return'
+fault not-agreed 'bq_reading->agreed == 2 \&\&' ''
+fault old-report 'if (number >= c->report_next)' 'if (1)'
 
 build .. "$work/fuzz" $sane
 "$work/fuzz" "$runs" "$seed"

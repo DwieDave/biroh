@@ -25,6 +25,8 @@ Package {
             "blood_quic_tls_raw_key_new",
             "blood_quic_conn_peer_key",
             "blood_quic_conn_migrate",
+            "blood_quic_conn_report",
+            "blood_quic_conn_seen",
             "blood_quic_tls_free",
             "blood_quic_tls_pin_ca",
             "blood_quic_pipe_new",

@@ -227,6 +227,9 @@ pub struct TransportConfig {
     pub grease_quic_bit: bool = true,
     /// Server: lets the client move the connection to another path (`Connection.migrate`).
     pub allow_migration: bool = false,
+    /// Address discovery (draft-seemann-quic-address-discovery). A client asks the server for the address it is seen at
+    /// (`Connection.seen_at`), a server tells clients that ask (`Connection.report`; `Server` does it by itself).
+    pub address_discovery: bool = false,
 }
 
 /// Client TLS + QUIC configuration.

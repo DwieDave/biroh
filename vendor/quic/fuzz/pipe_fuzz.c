@@ -3,7 +3,31 @@
  *
  *     pipe_fuzz RUNS SEED
  *
+ * Then address discovery: a packet's frames with reports among them, whole and cut, and connections in memory that lose,
+ * repeat and swap packets, whose reports come, and in whose packets something is planted that no peer of ours sends.
+ *
  * Run `r` with seed `s` is run 0 with seed `s + r`. The certificate and its key are the ones of conn_tests.blood. */
+/* Before any header, as in the shim. */
+#define _GNU_SOURCE
+#define __APPLE_USE_RFC_3542
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <string.h>
+/* What the next packet with a short header says instead of what it should, at its start or its end. */
+static struct {
+    uint8_t b[64];
+    size_t n;
+    int at_end, done;
+} plant;
+static int plant_and_encrypt(uint8_t *dest, const ngtcp2_crypto_aead *aead, const ngtcp2_crypto_aead_ctx *ctx, const uint8_t *in, size_t len,
+                             const uint8_t *nonce, size_t noncelen, const uint8_t *head, size_t headlen) {
+    if (plant.n && !plant.done && !(head[0] & 0x80) && len >= plant.n && dest == in) {
+        memset(dest, 0, len);
+        memcpy(plant.at_end ? dest + len - plant.n : dest, plant.b, plant.n);
+        plant.done = 1;
+    }
+    return ngtcp2_crypto_encrypt_cb(dest, aead, ctx, in, len, nonce, noncelen, head, headlen);
+}
+#define ngtcp2_crypto_encrypt_cb plant_and_encrypt
 #include "quic_shim.c"
 #include <stdio.h>
 static const char CA[] = "-----BEGIN CERTIFICATE-----\n"
@@ -223,6 +247,241 @@ static void flood(void *st, void *ct, int talks) {
     free(c.wire.b);
     free(s.wire.b);
 }
+/* Frames, written from RFC 9000 and not from the shim's table. */
+static void byte(buf *q, uint32_t b) { put(q, &(uint8_t){(uint8_t)b}, 1); }
+static void bytes(buf *q, size_t n) {
+    while (n--) byte(q, rnd(256));
+}
+static void num(buf *q, uint64_t v) {
+    int least = v < 64 ? 0 : v < 16384 ? 1 : v < 1u << 30 ? 2 : 3, k = least + (int)rnd((uint32_t)(4 - least));
+    for (int i = (1 << k) - 1; i >= 0; i--) byte(q, (uint32_t)(v >> 8 * i & 255) | (i == (1 << k) - 1 ? (uint32_t)k << 6 : 0));
+}
+static void any(buf *q, int n) {
+    while (n--) num(q, rnd(4) ? rnd(70000) : (uint64_t)rnd(1u << 30) << 31);
+}
+static void lump(buf *q) {
+    size_t n = rnd(80);
+    num(q, n);
+    bytes(q, n);
+}
+/* 1 when it goes to the end of the packet. */
+static int frame(buf *q) {
+    static const uint8_t with_one[] = {0x10, 0x12, 0x13, 0x14, 0x16, 0x17, 0x19};
+    uint32_t n = rnd(5), t;
+    switch (rnd(14)) {
+    case 0: byte(q, 0); return 0;
+    case 1: byte(q, 1); return 0;
+    case 2:
+        byte(q, t = 2 + rnd(2));
+        any(q, 2);
+        num(q, n);
+        any(q, 1 + 2 * (int)n + (t == 3 ? 3 : 0));
+        return 0;
+    case 3: byte(q, t = 4 + rnd(2)); any(q, t == 4 ? 3 : 2); return 0;
+    case 4: byte(q, 6); any(q, 1); lump(q); return 0;
+    case 5: byte(q, 7); lump(q); return 0;
+    case 6:
+    case 7:
+        byte(q, t = 8 + rnd(8));
+        any(q, t & 4 ? 2 : 1);
+        if (t & 2) lump(q); else bytes(q, rnd(40));
+        return !(t & 2);
+    case 8: byte(q, with_one[rnd(7)]); any(q, 1); return 0;
+    case 9: byte(q, rnd(2) ? 0x11 : 0x15); any(q, 2); return 0;
+    case 10: byte(q, 0x18); any(q, 2); byte(q, n = 1 + rnd(20)); bytes(q, n + 16); return 0;
+    case 11: byte(q, 0x1a + rnd(2)); bytes(q, 8); return 0;
+    case 12: byte(q, t = 0x1c + rnd(2)); any(q, t == 0x1c ? 2 : 1); lump(q); return 0;
+    default:
+        byte(q, t = rnd(3) ? 0x31 : rnd(2) ? 0x30 : 0x1e);
+        if (t == 0x31) lump(q);
+        if (t == 0x30) bytes(q, rnd(40));
+        return t == 0x30;
+    }
+}
+static bq_addr some_addr(void) {
+    bq_addr a = {.port = (uint16_t)rnd(65536), .family = rnd(2) ? 4 : 6};
+    for (int i = 0; i < (a.family == 4 ? 4 : 16); i++) a.ip[i] = (uint8_t)rnd(256);
+    return a;
+}
+static void report(buf *q, uint64_t number, const bq_addr *a) {
+    put(q, (const uint8_t *)(a->family == 4 ? "\x80\x9f\x81\xa6" : "\x80\x9f\x81\xa7"), 4);
+    num(q, number);
+    put(q, a->ip, a->family == 4 ? 4 : 16);
+    byte(q, a->port >> 8);
+    byte(q, a->port & 255);
+}
+static int same(const bq_addr *a, const bq_addr *b) { return memcmp(a, b, sizeof *a) == 0; }
+/* One packet's frames, cut somewhere or not: the reports that are whole are taken, nothing else is touched. */
+static void take(void) {
+    buf in = {0}, out = {0};
+    size_t ends[12] = {0}, from[12] = {0};
+    uint64_t numbers[12];
+    bq_addr at[12];
+    int n = 0;
+    for (int k = 1 + (int)rnd(12), last = 0; k > 0 && !last; k--) {
+        if (rnd(3)) {
+            size_t was = in.n;
+            last = frame(&in);
+            put(&out, in.b + was, in.n - was);
+            continue;
+        }
+        from[n] = in.n;
+        at[n] = some_addr();
+        report(&in, numbers[n] = rnd(2) ? rnd(8) : (uint64_t)rnd(1u << 30) << rnd(32), &at[n]);
+        ends[n] = in.n;
+        byte(&out, 1);
+        while (out.n < in.n) byte(&out, 0);
+        n++;
+    }
+    size_t len = rnd(3) ? in.n : rnd((uint32_t)in.n + 1);
+    uint8_t *p = malloc(len ? len : 1);
+    if (len) memcpy(p, in.b, len);
+    bq_conn c = {.report_next = rnd(4)};
+    bq_addr want = {0};
+    uint64_t next = c.report_next;
+    for (int i = 0; i < n && ends[i] <= len; i++) {
+        if (numbers[i] < next) continue;
+        next = numbers[i] + 1;
+        want = at[i];
+    }
+    bq_take_reports(&c, p, len);
+    CHECK(c.report_next == next && same(&c.seen, &want));
+    for (size_t i = 0; i < len; i++) {
+        int cut = 0;
+        for (int k = 0; k < n; k++) cut |= i >= from[k] && i < ends[k] && ends[k] > len;
+        CHECK(p[i] == (cut ? in.b[i] : out.b[i]));
+    }
+    /* Noise, of which much looks like a report. */
+    for (size_t i = 0; i < len; i++) p[i] = (uint8_t)(rnd(3) ? "\x80\x9f\x81\xa6\xa7\x00\x01\xff"[rnd(8)] : rnd(256));
+    bq_take_reports(&c, p, len);
+    free(p);
+    free(in.b);
+    free(out.b);
+}
+typedef struct {
+    bq_conn *c;
+    bq_addr at;
+} side;
+static uint64_t now;
+static int give(side *to, side *from, const uint8_t *d, size_t n) {
+    uint8_t *p = malloc(n);
+    memcpy(p, d, n);
+    int rc = blood_quic_conn_read_pkt(to->c, p, n, &to->at, &from->at, now);
+    free(p);
+    return rc;
+}
+/* Five milliseconds: each side sends what it has, and of `bad` packets one is lost, one comes twice and one before the
+ * one that was sent first. */
+static void pass(side *a, side *b, uint32_t bad) {
+    for (int k = 0; k < 2; k++) {
+        side *from = k ? b : a, *to = k ? a : b;
+        static uint8_t d[64][65536];
+        size_t len[64], n = 0;
+        while (n < 64) {
+            CHECK(blood_quic_conn_write_pkt(from->c, d[n], sizeof d[n], now, &len[n]) == BQ_OK);
+            if (!len[n]) break;
+            n++;
+        }
+        for (size_t i = 0; i < n; i++) {
+            size_t which = bad && i + 1 < n && rnd(bad) == 0 ? i + 1 : i;
+            for (int times = bad && rnd(bad) == 0 ? 0 : bad && rnd(bad) == 0 ? 2 : 1; times > 0; times--) {
+                int rc = give(to, from, d[which], len[which]);
+                CHECK(rc == BQ_OK || rc == BQ_ERR_DISCARD);
+            }
+            if (which != i) {
+                int rc = give(to, from, d[i], len[i]);
+                CHECK(rc == BQ_OK || rc == BQ_ERR_DISCARD);
+                i++;
+            }
+        }
+    }
+    now += 5000000;
+    if (blood_quic_conn_expiry(a->c) <= now) CHECK(blood_quic_conn_handle_expiry(a->c, now) == BQ_OK);
+    if (blood_quic_conn_expiry(b->c) <= now) CHECK(blood_quic_conn_handle_expiry(b->c, now) == BQ_OK);
+}
+static size_t agreed_runs, came, ended;
+static void discover(void *st, void *ct) {
+    uint8_t err[256], first[2048];
+    size_t el, n;
+    bq_transport_cfg cfg = {
+        .max_idle_timeout_ns = 30000000000, .initial_max_data = 1 << 20, .initial_max_stream_data_uni = 1 << 20, .initial_max_streams_uni = 9,
+        .max_udp_payload_size = 1452, .handshake_timeout_ns = 10000000000, .cc_algo = 1, .address_discovery = rnd(4) != 0,
+    }, scfg = cfg;
+    scfg.address_discovery = rnd(4) != 0;
+    int both = cfg.address_discovery && scfg.address_discovery;
+    uint32_t bad = rnd(2) ? 0 : 5 + rnd(20);
+    side c = {.at = {.ip = {10, 0, 0, 1}, .port = 1, .family = 4}}, s = {.at = {.ip = {10, 0, 0, 2}, .port = 2, .family = 4}};
+    now = 1000000000;
+    c.c = blood_quic_conn_client_new(ct, (const uint8_t *)"localhost", 9, 0, &c.at, &s.at, &cfg, now, err, 256, &el);
+    CHECK(c.c && blood_quic_conn_write_pkt(c.c, first, sizeof first, now, &n) == BQ_OK);
+    s.c = blood_quic_conn_server_new(st, first, n, &s.at, &c.at, &scfg, now, err, 256, &el);
+    CHECK(s.c);
+    CHECK(blood_quic_conn_report(s.c, &c.at) == BQ_ERR_INVALID_STATE);
+    for (int k = 0; !c.c->handshake_completed || !s.c->handshake_completed; k++) {
+        CHECK(k < 1900);
+        pass(&c, &s, bad);
+    }
+    CHECK((c.c->agreed == 2) == both && (s.c->agreed == 2) == both);
+    bq_addr seen = {0}, got;
+    for (int k = (int)rnd(5); k > 0; k--) {
+        bq_addr at = some_addr();
+        CHECK(blood_quic_conn_report(s.c, &at) == (both ? BQ_OK : BQ_ERR_INVALID_STATE));
+        CHECK(blood_quic_conn_report(c.c, &at) == BQ_ERR_INVALID_STATE);
+        if (both) seen = at;
+        for (int i = (int)rnd(3); i > 0; i--) pass(&c, &s, bad);
+        if (rnd(4) == 0) blood_quic_conn_key_update(rnd(2) ? c.c : s.c, now);
+    }
+    for (int k = 0; k < 20 || !same(&c.c->seen, &seen); k++) {
+        CHECK(k < 2000);
+        pass(&c, &s, bad);
+    }
+    CHECK(blood_quic_conn_seen(c.c, &got) == (seen.family ? BQ_OK : BQ_ERR_WOULD_BLOCK) && same(&got, &seen));
+    agreed_runs += (size_t)both;
+    for (int k = 0; k < 400; k++) pass(&c, &s, 0); /* until nothing waits to be acknowledged */
+    /* Now one side says what it should not, or a server what ours does not say in this way. */
+    int kind = (int)rnd(3), up = rnd(4) == 0;
+    side *from = up ? &c : &s, *to = up ? &s : &c;
+    buf q = {0};
+    uint64_t next = c.c->report_next;
+    bq_addr want = seen;
+    if (kind == 0) {
+        for (int k = 1 + (int)rnd(2); k > 0; k--) {
+            uint64_t number = rnd(12);
+            bq_addr at = some_addr();
+            report(&q, number, &at);
+            if (number >= next) next = number + 1, want = at;
+        }
+    } else {
+        bq_addr at = some_addr();
+        report(&q, rnd(12), &at);
+        if (kind == 1) q.n = 4 + rnd((uint32_t)q.n - 4);
+        else
+            for (size_t i = 4; i < q.n; i++) q.b[i] = (uint8_t)rnd(256);
+    }
+    memcpy(plant.b, q.b, q.n);
+    plant.n = q.n;
+    plant.at_end = kind == 1;
+    plant.done = 0;
+    free(q.b);
+    int64_t id;
+    uint8_t text[200] = {0};
+    CHECK(blood_quic_stream_open(from->c, 1, &id) == BQ_OK && blood_quic_stream_write(from->c, id, text, sizeof text, 0, &n) == BQ_OK);
+    while (!plant.done) CHECK(blood_quic_conn_write_pkt(from->c, first, sizeof first, now, &n) == BQ_OK && n);
+    plant.n = 0;
+    int rc = give(to, from, first, n);
+    if (up || !both || kind == 1) {
+        CHECK(rc != BQ_OK && rc != BQ_ERR_DISCARD && same(&c.c->seen, &seen));
+        ended++;
+    } else if (kind == 0) {
+        CHECK(rc == BQ_OK && same(&c.c->seen, &want));
+        if (rnd(2)) CHECK(give(to, from, first, n) == BQ_ERR_DISCARD && same(&c.c->seen, &want));
+        for (int k = 0; k < 20; k++) pass(&c, &s, bad);
+        CHECK(same(&c.c->seen, &want));
+        came++;
+    }
+    blood_quic_conn_free(c.c);
+    blood_quic_conn_free(s.c);
+}
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "pipe_fuzz RUNS SEED\n");
@@ -316,6 +575,13 @@ int main(int argc, char **argv) {
            closed, early, peak);
     flood(st, ct, 0);
     flood(st, ct, 1);
+    for (size_t r = 0; r < runs; r++) {
+        seed = 0x9e3779b97f4a7c15ull * (r + 1 + (size_t)atoi(argv[2]));
+        for (int k = 0; k < 100; k++) take();
+        discover(st, ct);
+    }
+    printf("address discovery: %zu packets, %zu connections of which %zu agreed, %zu took what was planted, %zu ended on it\n",
+           runs * 100, runs, agreed_runs, came, ended);
     blood_quic_tls_free(st);
     blood_quic_tls_free(ct);
     return 0;

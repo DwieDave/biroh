@@ -689,6 +689,22 @@ pub fn Connection.migrate(mut c: Connection, local: std.sys.SocketAddr, remote: 
 /// The peer's address on the path in use.
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> needs { Native } { conn_active_remote_addr(c) }
 
+/// Client with `TransportConfig.address_discovery`: our address as the server last reported it. None before that, and
+/// always when the server does not do this. It is only what the server says.
+pub fn Connection.seen_at(c: Connection) -> Option<std.sys.SocketAddr> needs { Native } {
+    let raw = raw_addr_zero()
+    if Native.conn_seen(c.ptr, mut raw) != BQ_OK { return .None }
+    socket_addr_of_raw(raw)
+}
+
+/// Server with `TransportConfig.address_discovery`: tells the client that it is seen at `at`. Fails with
+/// `Error.InvalidState` when the client did not ask for that, and before the handshake is complete.
+pub fn Connection.report(mut c: Connection, at: std.sys.SocketAddr) needs { Native } fails { Error } {
+    let raw = raw_addr_of(at)
+    let rc = Native.conn_report(c.ptr, mut raw)
+    if rc != BQ_OK { fail map_ffi_err(rc, 0) }
+}
+
 /// Initiates an RFC 9001 §6 1-RTT key update on this connection.
 pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { Native } fails { Error } {
     let rc = Native.conn_key_update(c.ptr, now_ns)
