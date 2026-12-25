@@ -17,7 +17,7 @@ blood --version
 
 echo; echo "== the C libraries"
 (cd vendor/quic && grep -E '^[0-9a-f]{64}  native/' README.md | shasum -a 256 -c)
-cp vendor/quic/native.sh vendor/quic/ngtcp2.patch "$work"
+cp vendor/quic/native.sh vendor/quic/openssl.patch vendor/quic/ngtcp2.patch "$work"
 "$work/native.sh"
 diff -r "$work/native/macos" vendor/quic/native/macos
 echo "built anew: the same bytes as those in the repository"

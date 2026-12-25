@@ -133,7 +133,7 @@ iroh.Relay {
 
 ## Benchmarks
 
-Everything here is one Mac talking to itself on 127.0.0.1, and where a table says "line", through a small program that holds the packets back: no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `2ecaa17`, with ngtcp2 1.27.0 and [`ngtcp2.patch`](vendor/quic/ngtcp2.patch), with other work on the machine stopped. The commits since then change nothing on a packet's way.
+Everything here is one Mac talking to itself on 127.0.0.1, and where a table says "line", through a small program that holds the packets back: no real network. Measured on 25 December 2026 on an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, at commit `2ecaa17`, with ngtcp2 1.27.0 and [`ngtcp2.patch`](vendor/quic/ngtcp2.patch), with other work on the machine stopped. One commit since then changes something on a packet's way: [`openssl.patch`](vendor/quic/openssl.patch) makes AES faster on an M5, and these tables are from before it.
 
 A cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as level. iroh runs with its defaults: `pkg/iroh/interop` for the endpoints and `iroh-relay` 1.7.0, without its metrics, for the relay, both built with fat LTO and one codegen unit. Every single value is in [`measured.json`](pkg/iroh/speed/measured.json).
 

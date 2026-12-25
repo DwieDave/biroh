@@ -12,11 +12,11 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 
 ## In the built libraries, `vendor/quic/native`
 
-Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's source is unchanged. ngtcp2's is changed in two places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch), which [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains.
+Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's is changed in one line by [`vendor/quic/openssl.patch`](vendor/quic/openssl.patch), which is OpenSSL's own later commit `9b810d9256`, and ngtcp2's in two places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch). [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains both.
 
 | What | Version | License | Text |
 |---|---|---|---|
-| `libssl.a`, `libcrypto.a`, `include/openssl`: [OpenSSL](https://www.openssl.org), Copyright The OpenSSL Project Authors | 3.5.10 | Apache-2.0 | [`vendor/quic/LICENSE.openssl`](vendor/quic/LICENSE.openssl) |
+| `libssl.a`, `libcrypto.a`, `include/openssl`: [OpenSSL](https://www.openssl.org), Copyright The OpenSSL Project Authors | 3.5.10, patched | Apache-2.0 | [`vendor/quic/LICENSE.openssl`](vendor/quic/LICENSE.openssl) |
 | `libngtcp2.a`, `libngtcp2_crypto_ossl.a`, `include/ngtcp2`: [ngtcp2](https://github.com/ngtcp2/ngtcp2), Copyright (c) 2016 to 2026 ngtcp2 contributors | 1.27.0, patched | MIT | [`vendor/quic/LICENSE.ngtcp2`](vendor/quic/LICENSE.ngtcp2) |
 | inside `libngtcp2.a`: files from [nghttp2](https://github.com/nghttp2/nghttp2) | as in ngtcp2 1.27.0 | MIT | [`vendor/quic/LICENSE.nghttp2`](vendor/quic/LICENSE.nghttp2) |
 | inside `libngtcp2.a`: random numbers from [PCG](https://github.com/imneme/pcg-c) | as in ngtcp2 1.27.0 | Apache-2.0 or MIT, used under MIT | [`vendor/quic/LICENSE.pcg`](vendor/quic/LICENSE.pcg) |
