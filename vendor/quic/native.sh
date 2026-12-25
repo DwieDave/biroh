@@ -2,7 +2,8 @@
 # Builds the C libraries `quic` links, static, from pinned sources into ./native/macos or ./native/linux.
 # Those for macOS on Apple silicon are in the repository. On Linux run it once after cloning. It does nothing when
 # the folder is already what this file describes.
-# Needs a C compiler, make, perl, curl and xz-capable tar: on macOS that is Xcode's command line tools.
+# ngtcp2 is built with ngtcp2.patch, see README.md.
+# Needs a C compiler, make, patch, perl, curl and xz-capable tar: on macOS that is Xcode's command line tools.
 set -eu
 cd "$(dirname "$0")"
 here=$PWD
@@ -15,7 +16,7 @@ NGTCP2=1.27.0
 NGTCP2_SHA256=47a45831928b84f6829834326820b25ecc5728a4971dd1b0cbd7dd4aed99c4d7
 
 case $(uname -s) in Darwin) os=macos ;; Linux) os=linux ;; *) echo "only for macOS and Linux" >&2; exit 1 ;; esac
-want=$(cksum < native.sh)
+want=$(cat native.sh ngtcp2.patch | cksum)
 [ "$(cat "native/$os/built" 2>/dev/null)" = "$want" ] && exit 0
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/quic-native.XXXXXX")
@@ -37,6 +38,8 @@ quietly() { "$@" > "$work/log" 2>&1 || { tail -40 "$work/log" >&2; exit 1; }; }
 
 fetch "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL/openssl-$OPENSSL.tar.gz" "$OPENSSL_SHA256" openssl.tar.gz
 fetch "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2/ngtcp2-$NGTCP2.tar.xz" "$NGTCP2_SHA256" ngtcp2.tar.xz
+# Every line around a change has to be as expected.
+quietly patch -p1 -F0 -d "$work/ngtcp2-$NGTCP2" -i "$here/ngtcp2.patch"
 
 echo "building OpenSSL $OPENSSL"
 cd "$work/openssl-$OPENSSL"

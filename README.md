@@ -107,6 +107,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
 - **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** passes all tests in this repository's CI, on x86-64 and arm64, but its C libraries are not here yet: see [`vendor/quic`](vendor/quic/README.md). Windows is not supported.
+- **The first key beside a new stream** waits on a long line. Over 100 ms there and back the slowest of about 113 keys took 138 ms, with iroh 113 to 129: the window is still small then, and the stream has it full. After the first quarter second they are as quick as iroh's.
 - **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream.
 
 ### Proxies
@@ -219,7 +220,7 @@ The tests against iroh itself need a small Rust program on iroh 1.7.0 in `pkg/ir
 IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
-[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. On Linux it builds the C libraries first; on macOS it uses those in the repository. On all three it also builds them twice and compares the two.
+[CI](.github/workflows/ci.yml) does this for every push to `main` and every pull request, with the Rust program, on Linux x86-64, Linux arm64 and macOS on Apple silicon. On Linux it builds the C libraries first; on macOS it uses those in the repository. On all three it also builds them twice and compares the two. GitHub often has no Mac free and then gives that job up after 15 minutes, so a run may be red for that alone. What counts for a release on macOS is `tools/check-macos.sh`, which does the same steps on a Mac of your own and is stricter about the libraries.
 
 `pkg/iroh/live/testdata/key.pem` and the private keys inside `vendor/quic/*_tests.blood` and `vendor/quic/fuzz/pipe_fuzz.c` are test keys: they are used on 127.0.0.1 only and protect nothing. Secret scanners report them.
 

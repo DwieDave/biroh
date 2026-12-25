@@ -963,9 +963,9 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
     if state.peer_reset is .Some(code) { fail iroh.Error.Reset { code } }
     let r = s.ends[e].lines[i].quic.stream_read(id, mut into, max) catch { q => fail of_quic(q) }
     // The peer may send more now, and has to hear of it: not of each read, but long before it runs out of room.
-    // ngtcp2 says so once more than half a window is owed, so looking at every half could come too late.
+    // ngtcp2, with our patch, has it say so at every eighth, so that is when to look.
     s.ends[e].lines[i].read += r.bytes_read
-    if r.fin || s.ends[e].lines[i].read >= STREAM_ROOM / 4 {
+    if r.fin || s.ends[e].lines[i].read >= STREAM_ROOM / 8 {
         s.ends[e].lines[i].read = 0
         s.ends[e].wake()
     }

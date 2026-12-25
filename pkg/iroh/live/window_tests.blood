@@ -91,7 +91,8 @@ test "over 100 ms a stream is as fast as its window, and that grows only as far 
     provide { quic.Native } {
         let as_iroh = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 0, 40_000_000)?
         let larger = outcome(iroh.Config { alpns: [], max_packet: 1_452, max_stream_window: 10_000_000 }, 0, 100_000_000)?
-        assert as_iroh.rate > 9_000_000 && as_iroh.rate <= 12_500_000
+        // Seven eighths of the window a round trip, as iroh: the peer hears of new room after each eighth.
+        assert as_iroh.rate > 10_500_000 && as_iroh.rate <= 12_500_000
         assert larger.rate > 5 * as_iroh.rate
         assert as_iroh.unread <= 1_250_000 && as_iroh.held <= 2 * 1_250_000
         assert larger.unread <= 10_000_000 && larger.held <= 2 * 10_000_000
@@ -104,5 +105,50 @@ test "CUBIC fills the queue before a slow line and BBR does not" {
         let bbr = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 2_500_000, 20_000_000)?
         let cubic = outcome(iroh.Config { alpns: [], max_packet: 1_452, congestion: .Cubic }, 2_500_000, 20_000_000)?
         assert bbr.rtt_ms < 200 && cubic.rtt_ms > 350
+    }
+}
+
+/// The longest that a key took one way, in ms, of those pressed in the first second of a stream. Each is pressed 5 ms after
+/// the answer to the one before could be there.
+priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
+    let config = iroh.Config { alpns: [], max_packet: 1_452 }
+    let key = iroh.SecretKey.from_bytes([0x77; 32])
+    defer key.wipe()
+    let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
+    defer theirs.close()
+    let ours = quic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
+    defer ours.close()
+    let (r, up, down) = (Run {}, LongWire {}, LongWire {})
+    let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
+    defer c.destroy()
+    let first = std.bytes.Bytes.new()
+    let _ = c.write_packet(mut first, r.now)?
+    let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
+    defer s.destroy()
+    s.read_packet(first, far(), near(), r.now) ?? ()
+    r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
+    let (keys, bulk) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+    let (got, most, begin) = (std.bytes.Bytes.new(), 0u64, r.now)
+    while r.now < begin + 1_000_000_000 {
+        let at = r.now
+        let _ = c.stream_write(keys, b"k", false)?
+        let there = false
+        while !there {
+            r.go(mut up, mut down, mut c, mut s, .Some(bulk), std.u32.MAX.to_u64(), 1)?
+            got.clear()
+            there = (try s.stream_read(keys, mut got, 16)) is .Ok(x) && x.bytes_read > 0
+        }
+        most = std.num.max(most, (r.now - at) / 1_000_000)
+        r.go(mut up, mut down, mut c, mut s, .Some(bulk), std.u32.MAX.to_u64(), 55)?
+    }
+    most
+}
+
+test "a key does not wait a whole round trip for a stream that has just begun" {
+    provide { quic.Native } {
+        // 50 ms are the way itself. Without ngtcp2.patch the stream fills its window at once, and the next key waits for the
+        // answer to that.
+        let most = slowest_key()?
+        assert most < 80
     }
 }
