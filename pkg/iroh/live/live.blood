@@ -255,6 +255,10 @@ fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { quic.Native } {
     e.mirror = .Some((url.name(), port))
     // note: behind a proxy the link never asks for this name, so it is asked for once, here.
     if r.proxy is .Some(p) && p.host != url.name() { e.events.push(.LookUp { host: url.name() }) }
+    // A link that is there already, because a peer is on this relay, does not ask again.
+    let known: Vec<str> = []
+    for l in e.links.view_linear() { if l.proxy is .None && !l.is_page && l.url.name() == url.name() { for at in l.homes { known.push(at.ip().text()) } } }
+    end_found(mut e, url.name(), known)
 }
 
 /// More addresses of one name than this do not count. Each is dialled in turn and asked for our address, so whoever

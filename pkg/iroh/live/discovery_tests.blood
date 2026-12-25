@@ -89,6 +89,19 @@ priv fn three_looks(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, 
     [at_first, then, e.socks[0].seen, .Some(std.sys.SocketAddr.localhost(std.sys.Net.local_port(e.socks[0].fd)?))]
 }
 
+test "the address of a relay that a link knows already is asked, without another lookup" {
+    provide { std.sys.Host, quic.Native } {
+        let relay = iroh.Relay { url: "https://relay.example:1", discovery_port: .Some(7) }
+        let e = asker(relay, .None)?
+        e.links[0].homes = [std.sys.SocketAddr.localhost(1)]
+        let before = e.reflectors.clone()
+        e.reflect_at(.Some(relay))
+        let after = e.reflectors.clone()
+        end_close(move e, std.sys.Clock.now())
+        assert before == [] && after == [std.sys.SocketAddr.localhost(7)]
+    }
+}
+
 test "a dead address is left for the next one, and a new address of ours is noticed" {
     provide { std.sys.Host, quic.Native } {
         let (a, b) = tellers()?

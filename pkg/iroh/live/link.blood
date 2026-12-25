@@ -241,12 +241,17 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
         l.due = now + LOGIN_NS
     }
     link_flush(mut l, mut poller)?
-    if l.is_page && l.asked_at == 0 && l.request.is_empty() && !l.has_unsent() { l.asked_at = now }
+    l.note_asked(now)
     if !l.ready { return }
     l.ready = false
     l.receive(key, now, mut notes)?
     link_flush(mut l, mut poller)?
+    // With TLS it goes only now, after the last of the handshake.
+    l.note_asked(now)
 }
+
+/// Notes when a page's request has gone out.
+priv fn Link.note_asked(mut l: Link, now: u64) { if l.is_page && l.asked_at == 0 && l.request.is_empty() && !l.has_unsent() { l.asked_at = now } }
 
 /// Where the socket goes: the proxy if there is one.
 priv fn link_far(l: Link) -> (str, u16) { if l.proxy is .Some(p) { (p.host.clone(), p.port) } else { (l.url.name(), l.url.port()) } }

@@ -125,3 +125,31 @@ test "a proxy that is not there, has no address or says nothing is named as such
         assert fault_at("proxy.example", 1)? is .Some(.Down { why, proxy: .Some(.Unreachable { .. }) }) && why == "the proxy proxy.example:1 cannot be reached: no address for its name"
     }
 }
+
+/// With made-up time: when `l` says that its request went out, and when it did. Nothing if it never did.
+priv fn asks_at(mut l: Link, mut s: RelayServer, mut poller: std.sys.Poller) -> Option<(u64, u64)> needs { std.sys.Host, quic.Native, std.tasks.Tasks, Admission } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let notes: Vec<Note> = []
+    for k in 1..200 {
+        l.ready = true
+        stepped(mut l, mut poller, key, k * 10 * MILLI, mut notes)
+        if l.stage == .Upgrading && l.request.is_empty() && l.sealed_at == l.sealed.len() { return .Some((l.asked_at, k * 10 * MILLI)) }
+        s.step(5)?
+    }
+    .None
+}
+
+test "the time a relay takes counts from when it was asked, also with TLS" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([], .None) } {
+        for tls in [false, true] {
+            let s = RelayServer.bind(if tls { https() } else { plain() })?
+            defer s.close()
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller) ?? ()
+            let l = page_new(iroh.Relay { url: "${if tls { "https" } else { "http" }}://${s.addr.text()}", ca_sha256: if tls { .Some(test_pin()?) } else { .None } }, "GET", "/ping", b"")?
+            defer link_close(move l, mut poller)
+            assert asks_at(mut l, mut s, mut poller)? is .Some((says, did)) && says == did
+        }
+    }
+}
