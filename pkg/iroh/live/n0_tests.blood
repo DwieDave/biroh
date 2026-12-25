@@ -1,0 +1,53 @@
+namespace iroh.live
+
+test "the preset names the servers that iroh's has, and is taken" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let c = iroh.Config.n0(["x"])
+        let urls: Vec<str> = []
+        for r in c.relays { urls.push(iroh.RelayUrl.parse(r.url)?.text()) }
+        assert urls == ["https://use1-1.relay.n0.iroh.link./", "https://usw1-1.relay.n0.iroh.link./", "https://euc1-1.relay.n0.iroh.link./", "https://aps1-1.relay.n0.iroh.link./"]
+        assert c.relay is .None && c.lookup is .Some(l) && l.url == "https://dns.iroh.link/pkarr" && l.dns == .Some("dns.iroh.link") && l.publish && !l.direct
+        // Bound and closed without a turn of its loop: nothing is sent.
+        let e = bind_as(0x33, c)?
+        assert !iroh.Endpoint.address(e)?.direct.any({ a => a.port() == 0 })
+        iroh.Endpoint.close(e)?
+        // Nobody gets them without asking.
+        let plain = iroh.Config { alpns: ["x"] }
+        assert plain.relay is .None && plain.relays.is_empty() && plain.lookup is .None && plain.roots == .None
+    }
+}
+
+/// Two endpoints with keys made for this meet through number zero's servers, by id.
+priv fn meets_at_n0() -> str needs { std.sys.Host, quic.Native } fails { iroh.Error, std.os.Errno, std.NotFound } {
+    provide { Live } {
+        let (near, far) = (iroh.SecretKey.generate()?, iroh.SecretKey.generate()?)
+        defer near.wipe()
+        defer far.wipe()
+        let config = iroh.Config.n0([NET.clone()])
+        // By relay, or this machine's own addresses would do.
+        config.listen = []
+        let b = iroh.Endpoint.bind(far, config)?
+        if !(wait_for(b, { e => e is .Address(_) || e is .RelayFailed { .. } })? is .Address(_)) { return "no relay" }
+        // Its record is on its way.
+        for _ in 0..20 { if iroh.Endpoint.next(b, 100)? is .Some(.LookupFailed { why }) { return why } }
+        let a = iroh.Endpoint.bind(near, config)?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: far.id() }, NET)?
+        for _ in 0..200 {
+            let _ = iroh.Endpoint.next(b, 50)?
+            match iroh.Endpoint.next(a, 50)? {
+                .Some(.Connected { conn: c, .. }) => if c == conn { return "met" },
+                .Some(.Closed { why, .. }) => return std.text.show(why),
+                _ => {},
+            }
+        }
+        "nothing happened"
+    }
+}
+
+test "two endpoints meet through number zero's servers, if IROH_N0 asks for it" {
+    provide { std.sys.Host, quic.Native } {
+        let asked = std.sys.Env.var("IROH_N0") == .Some("1")
+        let said = if asked { meets_at_n0()? } else { "met" }
+        assert said == "met"
+    }
+}

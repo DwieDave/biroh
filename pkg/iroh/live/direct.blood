@@ -109,7 +109,7 @@ priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     for s in e.socks.view_linear() {
         if s.near.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) {
             for ip in std.sys.Net.local_addrs() ?? [] { all.push(std.sys.SocketAddr.v4(ip, s.near.port())) }
-        } else { all.push(s.near) }
+        } else if s.near.ip() != std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0u8; 16])) { all.push(s.near) }
     }
     all
 }

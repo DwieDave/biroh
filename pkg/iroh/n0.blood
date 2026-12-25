@@ -1,0 +1,21 @@
+/// The servers that iroh itself uses unless told otherwise.
+namespace iroh
+
+/// What iroh's preset `N0` sets: the nearest of number zero's four public relays, their lookup server, Mozilla's roots, and
+/// any free UDP port. `connect` then needs only an id.
+///
+/// These servers belong to number zero (N0, INC.), who have nothing to do with this package. They are for development and
+/// hobby use only, with limits and without any guarantee: https://docs.iroh.computer/iroh-services/relays/public. They see your IP
+/// address, your id and whom you dial, and anyone who knows your id can look up which relay you are on. For anything
+/// that others rely on, run your own and name them in `relays` and `lookup`. Nothing in this package calls this function.
+pub fn Config.n0(alpns: Vec<str>) -> Config {
+    let relays: Vec<Relay> = []
+    // With the dot at the end, as iroh spells them: to iroh another spelling is another relay.
+    for name in ["use1-1", "usw1-1", "euc1-1", "aps1-1"] { relays.push(Relay { url: "https://$name.relay.n0.iroh.link./" }) }
+    Config {
+        alpns: alpns.clone(), relays, roots: .Some(MOZILLA_ROOTS.clone()),
+        lookup: .Some(Lookup { url: "https://dns.iroh.link/pkarr", dns: .Some("dns.iroh.link") }),
+        // IPv4 only: which IPv6 addresses are ours nobody tells us, so none could be offered.
+        listen: [std.sys.SocketAddr.unspecified(0)],
+    }
+}

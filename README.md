@@ -93,26 +93,52 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **Connections with iroh 1.7.0, both ways,** directly and through its relay or ours, over http and https. Two-way streams; no datagrams, no one-way streams.
 - **Every address at once.** `Endpoint.connect` tries the relay and up to 16 direct addresses side by side, and the first that gets through to the right id is the connection. The peer's app hears of one connection only. If the relay was first and one of the direct addresses works too, the connection moves there, also with a peer that is iroh.
 - **The nearest of several relays.** With `iroh.Config.relays` an endpoint asks each one for `/ping` and takes whichever answers fastest: at the start, every five minutes, after `Endpoint.network_changed` and when its relay goes away. It changes only for one that takes at most two thirds of the time, as iroh does, and connections stay where they are.
-- **The peer's relay may be another than ours.** An endpoint that has a relay also connects to the one its peer is on, for as long as a connection needs it and a minute more. That relay is dialled without our token and checked against the system's roots. It stays out of reach if our own goes through a proxy, or if it has no TLS and ours has.
+- **The peer's relay may be another than ours.** An endpoint that has a relay also connects to the one its peer is on, for as long as a connection needs it and a minute more. That relay is dialled without our token and checked as ours is, but for a pinned CA. It stays out of reach if our own goes through a proxy, or if it has no TLS and ours has.
 - **Finding a peer by its id.** With `iroh.Config.lookup` an endpoint says where it is at a server that speaks [pkarr](https://pkarr.org), such as [iroh-dns-server](https://github.com/n0-computer/iroh/tree/main/iroh-dns-server), in a record signed with its key, and `Endpoint.connect` needs only an id: it asks that server, and at the same time a name server if `dns` names a domain. What they say is where to knock, never who is there. iroh endpoints with the same server are found, and find ours. Told are the relay and, with `direct`, the IP addresses: at every change and every five minutes.
 - **From the relay to a direct path and back.** A connection made through the relay looks for a direct path and moves there, and back within about 6 seconds when that path dies. Streams carry on, `Event.Moved` tells. This part is a protocol of our own (`punch.blood`; its messages begin with `ff-offer` and `ff-probe`, and changing those bytes cuts off older versions), so finding an address nobody named works between two of our endpoints only. With iroh a connection stays where it began.
   - An endpoint that was dialled gives its addresses away only after `Endpoint.trust`.
   - `Endpoint.network_changed` says that the machine's network is another now. Without it, only the probes notice a dead path.
   - For two endpoints behind different NATs to meet, a `Reflector` has to run beside the relay, named in `iroh.Relay.reflectors` or by its port in `reflector_port`.
-- **Relays with TLS.** An `https://` relay is checked against the system's roots, or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
+- **Relays with TLS.** An `https://` relay is checked against the system's roots, against those in `iroh.Config.roots` instead (`iroh.MOZILLA_ROOTS` is the list iroh has built in), or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. The same goes for a lookup server. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
 - **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` lowers that maximum, for both directions, since the peer is told.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
 
 ## What does not
 
-- **No default relay, no discovery.** There is no relay address built in and no address lookup. You name the relay, and you bring the other side's address.
+- **No server unless you name one.** A plain `iroh.Config` has no relay and looks nothing up; `iroh.Config.n0` names number zero's, see below. There is no search in the local network and none in the BitTorrent DHT.
+- **Our public address stays unknown with number zero's relays.** They tell it in a way that these packages do not speak yet, so between two NATs a connection through them stays on the relay. A `Reflector` of your own tells it.
+- **Our own IPv6 addresses** are offered only if `listen` names them one by one.
 - **It stays on the relay** between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked. Everything else about NATs has been tried on loopback only, never across a real one.
-- **Roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
+- **The system's roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** compiles from the same sources but has not been tried with this repository. Windows is not supported.
 - **One stream** carries at most 1.25 MB that its reader has not taken, about 100 Mbit/s at a round trip of 100 ms.
 - **BBR instead of CUBIC.** Congestion control is ngtcp2's BBR, which keeps keys quick beside a stream. When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue.
 - **A proxy that refuses and hangs up** before the empty line that ends its answer is reported as having hung up; its status is lost.
 - **`iroh.Endpoint.Test` takes more than the real one:** any `max_packet`, a token in the clear and a proxy's `hello` without its empty line. `iroh.live.Live` refuses those with `Error.Invalid`.
+
+## Number zero's servers
+
+`iroh.Config.n0(alpns)` is what iroh's own preset sets: the nearest of four public relays, a lookup server at `dns.iroh.link`, Mozilla's roots. With it an id is all that `connect` needs:
+
+```blood
+let near = iroh.Endpoint.bind(key, iroh.Config.n0([ALPN.clone()]))?
+let conn = iroh.Endpoint.connect(near, iroh.EndpointAddr { id }, ALPN)?
+```
+
+**Those servers are not ours.** They belong to number zero (N0, INC.), who neither know nor endorse this repository. Their [public relays](https://docs.iroh.computer/iroh-services/relays/public) are for development and hobby use only, with rate limits, for the latest iroh only and without any guarantee that they are up or stay. They see your IP address, your id and whom you talk to or look up, never what you say. Anyone who knows your id can look up which relay you are on.
+
+For anything that others rely on, run your own: a `RelayServer` from here or iroh's `iroh-relay`, and iroh's `iroh-dns-server`. Name them the same way:
+
+```blood
+iroh.Config {
+    alpns: [ALPN.clone()]
+    relays: [iroh.Relay { url: "https://relay-1.example" }, iroh.Relay { url: "https://relay-2.example" }]
+    lookup: .Some(iroh.Lookup { url: "https://dns.example/pkarr", dns: .Some("dns.example") })
+    listen: [std.sys.SocketAddr.unspecified(0)]
+}
+```
+
+The tests talk to 127.0.0.1 only. One more goes to number zero's servers, with keys made for it, and runs only with `IROH_N0=1`.
 
 ### Proxies
 
