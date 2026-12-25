@@ -73,10 +73,12 @@ priv linear struct Own { to: std.sys.SocketAddr, fd: Vec<std.os.Fd>, broken: boo
 priv struct Sock {
     fd: std.os.Fd,
     near: std.sys.SocketAddr,
-    /// Where a reflector says we are, the last request, which reflector answered it first, and when to ask next.
+    /// Where a reflector says we are, the last request, which reflector we stay with, how many requests in a row nobody has
+    /// answered, and when to ask next.
     seen: Option<std.sys.SocketAddr>,
     asked: Option<[u8; 12]>,
     by: Option<std.sys.SocketAddr>,
+    open: u64,
     ask_at: u64,
     /// The connection to whoever tells it by QUIC, or none, and how many there were.
     scout: Vec<quic.Connection>,
@@ -222,7 +224,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
         if std.sys.Net.native_fd(fd) is .Some(_) { quic.tune(fd) }
         let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
-        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: .None, by: .None, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
+        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
     }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let e = End {
@@ -578,7 +580,8 @@ fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut 
         if !e.socks[s].scout.is_empty_linear() { return e.hear_scout(s, packet, from, now) }
         if e.socks[s].asked is .Some(id) && iroh.read_address_answer(packet, id) is .Some(seen) {
             // Behind some NATs each reflector sees another port. Only the first to answer counts.
-            if e.socks[s].by is .Some(_) { return }
+            if e.socks[s].open == 0 { return }
+            e.socks[s].open = 0
             e.socks[s].by = .Some(from)
             e.socks[s].ask_at = now + 25 * SECOND
             return e.saw(s, seen)

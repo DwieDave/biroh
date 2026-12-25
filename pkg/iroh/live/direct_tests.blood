@@ -458,19 +458,19 @@ priv layer AskedNet: std.sys.Net needs { std.sys.Net, Asks } {
     ..
 }
 
-/// Six rounds of questions to two reflectors that see two ports of ours. The second answers first in every other round, and
-/// the one at port `dead` says nothing in the last three. How often the app was told an address and the lookup server is to be
+/// Seven rounds of questions to two reflectors that see two ports of ours. The second answers first in every other round, and
+/// the one at port `dead` says nothing in `lost` rounds from the fifth on. How often the app was told an address and the lookup server is to be
 /// told, and the port at the end.
-priv fn seen_by_two(mut e: End, dead: u16) -> (u64, u64, u16) needs { std.sys.Host, quic.Native, Asks } fails { std.Malformed } {
+priv fn seen_by_two(mut e: End, dead: u16, lost: u64) -> (u64, u64, u16) needs { std.sys.Host, quic.Native, Asks } fails { std.Malformed } {
     let (count, tells): (u64, u64) = (0, 0)
-    for round in 0..6u64 {
+    for round in 0..7u64 {
         let now = (round + 1) * 25 * SECOND
         e.told.due = NEVER - 1
         ask_reflector(mut e, now)
         let asks = Asks.all()
         if round % 2 == 1 { asks.reverse() }
         for (to, ask) in asks {
-            if round >= 3 && to.port() == dead { continue }
+            if round >= 4 && round < 4 + lost && to.port() == dead { continue }
             let answer = iroh.answer_address_request(ask.view_of(), std.sys.SocketAddr.parse("192.0.2.1:${to.port()}")?) ?? std.bytes.Bytes.new()
             End.take_udp(mut e, 0, answer.view_of(), to, mut count, now)
         }
@@ -485,13 +485,32 @@ test "two reflectors that see two ports of ours are no change, and one that fall
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let both = [std.sys.SocketAddr.parse("192.0.2.7:1001")?, std.sys.SocketAddr.parse("192.0.2.8:1002")?]
-        for (dead, want) in [(0u16, (1u64, 1u64, 1_001u16)), (1_001, (2, 2, 1_002)), (1_002, (1, 1, 1_001))] {
+        // The last but one loses a single packet.
+        for (dead, lost, want) in [(0u16, 0u64, (1u64, 1u64, 1_001u16)), (1_001, 3, (2, 2, 1_002)), (1_001, 1, (1, 1, 1_001)), (1_002, 3, (1, 1, 1_001))] {
             let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
             e.reflectors = [both[0], both[1]]
-            let got: Option<(u64, u64, u16)> = try seen_by_two(mut e, dead)
+            let got: Option<(u64, u64, u16)> = try seen_by_two(mut e, dead, lost)
             end_close(move e, std.sys.Clock.now())
             assert got == .Some(want)
         }
+    } }
+}
+
+test "on another network every reflector is asked, not only the one that answered on the last" {
+    provide { std.sys.Host, quic.Native, Asks.Kept } { provide { AskedNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let both = [std.sys.SocketAddr.parse("192.0.2.7:1001")?, std.sys.SocketAddr.parse("192.0.2.8:1002")?]
+        let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
+        e.reflectors = [both[0], both[1]]
+        let _ = try seen_by_two(mut e, 0, 0)
+        ask_reflector(mut e, 1_000 * SECOND)
+        let before = Asks.all().len()
+        e.network_changed()
+        ask_reflector(mut e, 1_000 * SECOND)
+        let after = Asks.all().len()
+        end_close(move e, std.sys.Clock.now())
+        assert before == 1 && after == 2
     } }
 }
 

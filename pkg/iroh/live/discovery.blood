@@ -40,6 +40,7 @@ fn End.ask_anew(mut e: End) needs { quic.Native } {
     for i in 0..e.socks.len_linear() {
         drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear()))
         e.socks[i].ask_at = 0
+        e.socks[i].by = .None
         e.socks[i].scouted = 0
     }
 }
