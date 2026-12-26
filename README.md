@@ -93,7 +93,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 
 Medians of six runs on one Mac with simulated lines, 25 and 26 December 2026. Commit `09278f8`, shortly before v0.2.0; the 40 s row has v0.2.2's ngtcp2. The lead on the 20 Mbit/s line comes from BBR, 0.2's default: with CUBIC biroh's echo takes about as long as iroh's. [All results](docs/benchmarks.md) say how, and where biroh is slower.
 
-Since 0.3 the default is CUBIC, as in iroh. `congestion: .Bbr` in `iroh.Config` makes short messages quicker during a large transfer. In exchange the transfer is slower on a busy machine, and it takes more than its share of a line with a short queue.
+Since 0.3 the default is CUBIC, as in iroh. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the 20 Mbit/s line with a long queue. `congestion: .Bbr` in `iroh.Config` makes short messages quicker during a large transfer. In exchange the transfer is slower on a busy machine, and it takes more than its share of a line with a short queue.
 
 ## Platforms
 macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.

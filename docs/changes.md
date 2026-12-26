@@ -8,6 +8,8 @@
 iroh.Config { alpns: ["example/1"], congestion: .Bbr }
 ```
 
+With it, 0.3 is a little quicker than 0.2.2 there: the median message comes back 10 % sooner, and the transfer is as fast.
+
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 
 New:
