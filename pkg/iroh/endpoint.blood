@@ -176,6 +176,9 @@ pub struct Stream {
     pub raw: u64
 }
 
+/// Whether only the side that opened it writes.
+pub fn Stream.is_one_way(s: Stream) -> bool { s.raw & 2 != 0 }
+
 @derive(Eq, Show)
 pub enum Event {
     /// A connection is up and `peer` has proved its id. `incoming` when the peer dialled. `post_quantum` when its keys come from
@@ -183,10 +186,17 @@ pub enum Event {
     Connected { conn: Conn, peer: EndpointId, alpn: str, incoming: bool, post_quantum: bool },
     /// The peer opened a stream. It shows once the peer has written to it, not before.
     Opened { stream: Stream },
+    /// The same for a stream that only the peer writes to.
+    OpenedOneWay { stream: Stream },
     /// There is something to read. Read until a read returns nothing, then it comes again for more.
     Readable { stream: Stream },
     /// A stream whose last write was cut short takes bytes again.
     Writable { stream: Stream },
+    /// The peer has all of a stream that ended with `deliver`. Its QUIC has, which does not say that its app has read it. With
+    /// `stopped` it gave up reading before that, and this is its code.
+    Delivered { stream: Stream, stopped: Option<u64> },
+    /// There are messages for `read_datagram`. Read until there is none, then it comes again for more.
+    Datagram { conn: Conn },
     /// The connection is over, or never came up. Its handles are dead.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
@@ -209,8 +219,8 @@ pub enum Event {
 /// Whether the event is about `conn` or one of its streams.
 pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
-        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } => c == conn,
-        .Opened { stream } | .Readable { stream } | .Writable { stream } => stream.conn == conn,
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } => c == conn,
+        .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
         .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } => false,
     }
 }
@@ -295,16 +305,26 @@ pub shareable service Endpoint {
     /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side.
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error };
     fn open(conn: Conn) -> Stream fails { Error };
+    /// Opens a stream that only we write to.
+    fn open_one_way(conn: Conn) -> Stream fails { Error };
     /// How many bytes were taken. Fewer than given means wait for `Writable`.
     fn write(stream: Stream, bytes: [u8]) -> u64 fails { Error };
     /// Says that nothing more will be written.
     fn finish(stream: Stream) fails { Error };
+    /// The same, and `Delivered` says once whether the peer has all of it, unless we `reset` the stream before.
+    fn deliver(stream: Stream) fails { Error };
     /// Appends up to `max` bytes to `into`.
     fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error };
     /// Gives up sending.
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.
     fn stop(stream: Stream, code: u64) fails { Error };
+    /// Sends one message, at most `ConnStats.max_datagram` bytes, that may get lost or overtake another. False when too many
+    /// wait to be sent already. That one was not taken.
+    fn send_datagram(conn: Conn, message: [u8]) -> bool fails { Error };
+    /// Appends the next message that came to `into`. False when there is none. Of more than 256 that nobody read the oldest are
+    /// gone.
+    fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error };
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
     /// read what was sent last, for a second at most.
     fn close(at: Binding) fails { Error };

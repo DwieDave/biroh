@@ -4,7 +4,7 @@
 //!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--udp] [--classic]   accept and echo until stdin closes
 //!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
-//!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic] [--early]   send one line, print the echo
+//!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic] [--early] [--more]   send one line, print the echo
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take [--shaped] [--pauses]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
@@ -13,6 +13,8 @@
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
 //! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
+//!
+//! `serve` sends one-way streams and datagrams back as such, and connect --more asks for that. Each says what became of its stream.
 //!
 //! --early connects a second time with the first connection's ticket and sends another line before the handshake is over. It
 //! prints "early taken", "early refused", or "early none" when there was no ticket that allows it, and then the echo.
@@ -218,6 +220,22 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
                 match incoming.await {
                     Ok(conn) => {
                         println!("accepted {} {}", conn.remote_id(), String::from_utf8_lossy(conn.alpn()));
+                        let c = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok(mut rx) = c.accept_uni().await {
+                                let Ok(data) = rx.read_to_end(1 << 20).await else { break };
+                                if one_way(&c, &data).await.is_err() { break }
+                            }
+                        });
+                        let c = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok(message) = c.read_datagram().await {
+                                println!("message {}", message.len());
+                                // As much of it as we could send ourselves: that need not be as much.
+                                let most = c.max_datagram_size().unwrap_or(0).min(message.len());
+                                let _ = c.send_datagram(message.slice(..most));
+                            }
+                        });
                         while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
                             let Ok(data) = rx.read_to_end(1 << 20).await else { break };
                             // Not all of it: nobody may be reading, and a full pipe would stop the echo.
@@ -251,6 +269,15 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     let conn = ep.connect(to.clone(), ALPN).await?;
     println!("connected {}", conn.remote_id());
     echo(&conn, b"hello from rust").await?;
+    if std::env::args().any(|a| a == "--more") {
+        one_way(&conn, b"news from rust").await?;
+        println!("back {}", String::from_utf8_lossy(&conn.accept_uni().await?.read_to_end(1 << 20).await?));
+        // As long as one can be.
+        let message = vec![7u8; conn.max_datagram_size().ok_or("no datagrams")?];
+        conn.send_datagram(message.clone().into())?;
+        let back = conn.read_datagram().await?;
+        println!("message {} {}", message.len(), !back.is_empty() && message.starts_with(&back));
+    }
     if both {
         while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -289,6 +316,15 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
         conn.close(0u32.into(), b"done");
     }
     ep.close().await;
+    Ok(())
+}
+
+/// Sends `data` on a stream of its own, and waits until the other side has it or refuses it.
+async fn one_way(conn: &Connection, data: &[u8]) -> Res<()> {
+    let mut tx = conn.open_uni().await?;
+    tx.write_all(data).await?;
+    tx.finish()?;
+    println!("delivered {:?}", tx.stopped().await?);
     Ok(())
 }
 

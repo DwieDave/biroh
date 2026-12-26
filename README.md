@@ -136,7 +136,8 @@ pub fn main() -> u8 fails { iroh.Error, iroh.wait.Error, std.Malformed } {
 ```
 
 - **Every event wakes every task that waits.** That is nothing for a few dozen of them; whoever has hundreds of streams at once, or counts microseconds, is better off with `Endpoint.next` or `Endpoint.work`.
-- **`write_all` and `finish` don't say that the peer has it all.** Closing the connection right after them loses what is still on its way, so let the side that reads last close it.
+- **`write_all` and `finish` don't say that the peer has it all.** Closing the connection right after them loses what is still on its way. `deliver` in place of `finish` waits until the peer has it, or let the side that reads last close it.
+- **One-way streams and datagrams** have calls that wait as well: `open_one_way`, `accept_one_way`, `send_datagram` and `read_datagram`.
 - **A call that is given up,** by `with_timeout` or a cancelled task, leaves nothing behind: a dial ends, and a connection that came up at that moment is closed. A peer that nobody accepts, though, waits until it goes, as with iroh.
 - **`work` fails when the network cannot go on,** and says why. All other calls then get `Ended`.
 - **`iroh.Endpoint.set_alpns`** changes the protocols of an endpoint that is bound, for connections that begin after it.
@@ -144,7 +145,9 @@ pub fn main() -> u8 fails { iroh.Error, iroh.wait.Error, std.Malformed } {
 ## What works
 
 - **Identity.** Keys are generated, parsed, stored and signed with; ids are read and written in the forms iroh prints (hex, base32, z-base-32).
-- **Connections with iroh 1.7.0, both ways,** directly and through its relay or ours, over http and https. Two-way streams; no datagrams, no one-way streams.
+- **Connections with iroh 1.7.0, both ways,** directly and through its relay or ours, over http and https. Two-way and one-way streams, and datagrams.
+- **To know that it got there.** A stream that ends with `Endpoint.deliver` instead of `finish` says so with `Event.Delivered`, or that the peer gave up reading. It is the peer's QUIC that has it all then, which does not say that its app has read it.
+- **Datagrams.** `Endpoint.send_datagram` sends a message that may get lost or overtake another, as long as `ConnStats.max_datagram` allows, which depends on the path. At most 256 wait to be sent, then it takes no more; and at most 256 wait to be read, then the oldest go.
 - **Every address at once.** `Endpoint.connect` tries the relay and up to 16 direct addresses side by side, and the first that gets through to the right id is the connection. The peer's app hears of one connection only. Until one has proved the id, no answer counts against the others: a stranger who has one of the addresses by now cannot end the dial. A peer that does not speak the protocol is therefore refused only once every other address has failed, which takes about ten seconds if one of them is silent. If the relay was first and one of the direct addresses works too, the connection moves there, also with a peer that is iroh.
 - **The nearest of several relays.** With `iroh.Config.relays` an endpoint asks each one for `/ping` and takes whichever answers fastest: at the start, every five minutes, after `Endpoint.network_changed` and when its relay goes away. It changes only for one that takes at most two thirds of the time, as iroh does, and connections stay where they are.
 - **The peer's relay may be another than ours.** An endpoint that has a relay also connects to the one its peer is on, for as long as a connection needs it and a minute more. That relay is dialled without our token and checked as ours is, but for a pinned CA. It stays out of reach if our own goes through a proxy, or if it has no TLS and ours has.

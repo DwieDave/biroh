@@ -91,7 +91,11 @@ priv layer Broken: iroh.Endpoint {
     fn relays(_at: iroh.Binding) -> Vec<iroh.RelayStatus> fails { iroh.Error } { fail .NotOpen }
     fn close_conn(_conn: iroh.Conn, _code: u64, _reason: str) fails { iroh.Error } { fail .NotOpen }
     fn open(_conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { fail .NotOpen }
+    fn open_one_way(_conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { fail .NotOpen }
     fn write(_stream: iroh.Stream, _bytes: [u8]) -> u64 fails { iroh.Error } { fail .NotOpen }
+    fn deliver(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
+    fn send_datagram(_conn: iroh.Conn, _message: [u8]) -> bool fails { iroh.Error } { fail .NotOpen }
+    fn read_datagram(_conn: iroh.Conn, mut _into: std.bytes.Bytes) -> bool fails { iroh.Error } { fail .NotOpen }
     fn finish(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
     fn read(_stream: iroh.Stream, mut _into: std.bytes.Bytes, _max: u64) -> iroh.Read fails { iroh.Error } { fail .NotOpen }
     fn reset(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
@@ -104,5 +108,68 @@ test "why the network work ended is said, and whoever waits is told that it did"
         let a = bound()?
         assert (try a.work()) == .Err(.Io { why: "the cable is cut" })
         assert (try a.accept()) == .Err(.Ended)
+    }
+}
+
+/// Writes to `s` until the peer refuses it, and gives its code.
+priv fn refusal(a: Node, s: iroh.Stream) -> Option<u64> needs { iroh.Endpoint, Board, std.tasks.Tasks } {
+    for _ in 0..5_000 {
+        match try a.write_all(s, b".") {
+            .Ok(_) => std.tasks.sleep(std.time.millis(1)) ?? (),
+            .Err(.Endpoint(.Stopped { code })) => { return .Some(code) },
+            .Err(_) => { return .None },
+        }
+    }
+    .None
+}
+
+/// Takes a notice, does not want the second stream, and answers a message with a stream of its own.
+priv fn take_notice(b: Node) -> str needs { iroh.Endpoint, Board } fails { Error } {
+    let peer = b.accept()?
+    let notice = b.read_to_end(b.accept_one_way(peer.conn)?, 1_000_000)?
+    let unwanted = b.accept_one_way(peer.conn)?
+    iroh.Endpoint.stop(unwanted, 5) catch { e => fail .Endpoint(e.clone()) }
+    let message = std.bytes.Bytes.new()
+    b.read_datagram(peer.conn, mut message)?
+    let back = b.open_one_way(peer.conn)?
+    b.write_all(back, message.view_of())?
+    // Not `deliver`: the other side closes once it has read this, and that may be heard of first.
+    b.finish(back)?
+    let _ = b.closed(peer.conn)?
+    "${notice.len()} ${message.to_str() ?? "no text"}"
+}
+
+/// The other side of it: what came back, and why the second stream ended.
+priv fn give_notice(a: Node, to: iroh.EndpointAddr) -> (str, Option<u64>) needs { iroh.Endpoint, Board, std.tasks.Tasks } fails { Error } {
+    let peer = a.connect(to, ALPN)?
+    defer a.close(peer.conn, 0, "")
+    let notice = a.open_one_way(peer.conn)?
+    let long: Vec<u8> = Vec.filled(200_000, 7u8)
+    a.write_all(notice, long)?
+    a.deliver(notice)?
+    let code = refusal(a, a.open_one_way(peer.conn)?)
+    a.send_datagram(peer.conn, b"a message")?
+    let back = a.read_to_end(a.accept_one_way(peer.conn)?, 100)?
+    (back.to_str() ?? "no text", code)
+}
+
+test "one-way streams, a message, and what the other side has or refuses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } {
+        let (a, b) = (bound()?, bound()?)
+        let to = b.address()?
+        scope {
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
+            defer a.shut()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
+            defer b.shut()
+            let taken = fork { take_notice(b)? }
+            let given = try give_notice(a, to)
+            if given is .Err(_) { b.shut() }
+            let heard = taken.join()
+            assert given? == ("a message", .Some(5))
+            assert heard? == "200000 a message"
+        }
     }
 }

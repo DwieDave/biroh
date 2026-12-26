@@ -30,6 +30,10 @@ pub struct Peer {
 /// Of this many connections that are over a node still says why. Of older ones it says `Lost`.
 priv const REMEMBERED: u64 = 1_024
 
+/// `stopped` of `iroh.Event.Delivered`.
+@derive(Copy)
+pub struct Delivery { pub stopped: Option<u64> }
+
 priv struct Book {
     up: Map<u64, Peer>
     /// Who dialled which node and was not accepted yet.
@@ -41,6 +45,8 @@ priv struct Book {
     ended: Set<u64>
     /// Which node a connection that is up belongs to.
     of: Map<u64, u64>
+    /// Streams somebody waits to see delivered, and what `Delivered` said.
+    awaited: Map<iroh.Stream, Option<Delivery>>
 }
 
 priv linear struct Desk {
@@ -60,11 +66,14 @@ pub shareable service Board {
     fn peer(conn: iroh.Conn) -> Option<Peer>;
     fn why(conn: iroh.Conn) -> Option<iroh.Close>;
     fn next_peer(at: iroh.Binding) -> Option<Peer>;
-    fn next_stream(conn: iroh.Conn) -> Option<iroh.Stream>;
+    fn next_stream(conn: iroh.Conn, one_way: bool) -> Option<iroh.Stream>;
+    /// Notes that somebody waits for `stream` to be delivered, or no longer does.
+    fn await_delivery(stream: iroh.Stream, on: bool);
+    fn delivery(stream: iroh.Stream) -> Option<Delivery>;
 }
 
 pub layer Board.Live: Board {
-    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { book: Book { up: Map.new(), waiting: [], opened: [], over: [], ended: Set.new(), of: Map.new() }, news: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { book: Book { up: Map.new(), waiting: [], opened: [], over: [], ended: Set.new(), of: Map.new(), awaited: Map.new() }, news: std.sync.Shared.new(std.sync.WaitFlag.new()) })
     defer drop_desk(move desk)
     fn tell(at: iroh.Binding, event: iroh.Event) { change(desk) { mut b => b.tell(at, event) } }
     fn end(at: iroh.Binding) { change(desk) { mut b => b.shut(at) } }
@@ -73,7 +82,11 @@ pub layer Board.Live: Board {
     fn peer(conn: iroh.Conn) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.up.get_cloned(conn.raw) } }
     fn why(conn: iroh.Conn) -> Option<iroh.Close> { std.sync.Shared.with_mutex(desk) { mut d => d.book.why(conn) } }
     fn next_peer(at: iroh.Binding) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.next_peer(at) } }
-    fn next_stream(conn: iroh.Conn) -> Option<iroh.Stream> { std.sync.Shared.with_mutex(desk) { mut d => d.book.next_stream(conn) } }
+    fn next_stream(conn: iroh.Conn, one_way: bool) -> Option<iroh.Stream> { std.sync.Shared.with_mutex(desk) { mut d => d.book.next_stream(conn, one_way) } }
+    fn await_delivery(stream: iroh.Stream, on: bool) {
+        std.sync.Shared.with_mutex(desk) { mut d => if on { d.book.awaited.insert(stream, .None) } else { let _ = d.book.awaited.remove(stream) } }
+    }
+    fn delivery(stream: iroh.Stream) -> Option<Delivery> { std.sync.Shared.with_mutex(desk) { mut d => d.book.awaited.lookup(stream) ?? .None } }
 }
 
 /// Changes the book, then wakes everybody who waits.
@@ -105,7 +118,8 @@ priv fn Book.tell(mut b: Book, at: iroh.Binding, event: iroh.Event) {
             b.of.insert(conn.raw, at.raw)
             if incoming { b.waiting.push((at, who.clone())) }
         },
-        .Opened { stream } => if b.up.contains(stream.conn.raw) { b.opened.push(stream) },
+        .Opened { stream } | .OpenedOneWay { stream } => if b.up.contains(stream.conn.raw) { b.opened.push(stream) },
+        .Delivered { stream, stopped } => if b.awaited.contains(stream) { b.awaited.insert(stream, .Some(Delivery { stopped })) },
         .Closed { conn, why } => b.end(conn, why),
         _ => (),
     }
@@ -146,8 +160,8 @@ priv fn Book.next_peer(mut b: Book, at: iroh.Binding) -> Option<Peer> {
     .Some(w.1.clone())
 }
 
-priv fn Book.next_stream(mut b: Book, conn: iroh.Conn) -> Option<iroh.Stream> {
-    let .Some(i) = b.opened.find_index({ s => s.conn == conn }) else { return .None }
+priv fn Book.next_stream(mut b: Book, conn: iroh.Conn, one_way: bool) -> Option<iroh.Stream> {
+    let .Some(i) = b.opened.find_index({ s => s.conn == conn && s.is_one_way() == one_way }) else { return .None }
     b.opened.try_remove(i)
 }
 
@@ -292,9 +306,14 @@ pub fn Node.close(node: Node, conn: iroh.Conn, code: u64, reason: str) needs { i
 priv const AGAIN_NS: u64 = 20_000_000
 
 /// Opens a stream, and waits while the peer allows no more of them. The peer hears of it with the first bytes.
-pub fn Node.open(node: Node, conn: iroh.Conn) -> iroh.Stream needs { iroh.Endpoint, Board } fails { Error } {
+pub fn Node.open(node: Node, conn: iroh.Conn) -> iroh.Stream needs { iroh.Endpoint, Board } fails { Error } { node.open_some(conn, false)? }
+
+/// The same for a stream that only we write to. The peer takes it with `accept_one_way`.
+pub fn Node.open_one_way(node: Node, conn: iroh.Conn) -> iroh.Stream needs { iroh.Endpoint, Board } fails { Error } { node.open_some(conn, true)? }
+
+priv fn Node.open_some(node: Node, conn: iroh.Conn, one_way: bool) -> iroh.Stream needs { iroh.Endpoint, Board } fails { Error } {
     node.until(.Some(AGAIN_NS)) {
-        match try iroh.Endpoint.open(conn) {
+        match try { if one_way { iroh.Endpoint.open_one_way(conn)? } else { iroh.Endpoint.open(conn)? } } {
             .Ok(s) => .Some(.Ok(s)),
             .Err(.StreamLimit) => .None,
             .Err(e) => explain(conn, e),
@@ -303,9 +322,14 @@ pub fn Node.open(node: Node, conn: iroh.Conn) -> iroh.Stream needs { iroh.Endpoi
 }
 
 /// The next stream the peer opened.
-pub fn Node.accept_stream(node: Node, conn: iroh.Conn) -> iroh.Stream needs { Board } fails { Error } {
+pub fn Node.accept_stream(node: Node, conn: iroh.Conn) -> iroh.Stream needs { Board } fails { Error } { node.accept_some(conn, false)? }
+
+/// The next stream that only the peer writes to.
+pub fn Node.accept_one_way(node: Node, conn: iroh.Conn) -> iroh.Stream needs { Board } fails { Error } { node.accept_some(conn, true)? }
+
+priv fn Node.accept_some(node: Node, conn: iroh.Conn, one_way: bool) -> iroh.Stream needs { Board } fails { Error } {
     node.until(.None) {
-        if Board.next_stream(conn) is .Some(s) { return .Some(.Ok(s)) }
+        if Board.next_stream(conn, one_way) is .Some(s) { return .Some(.Ok(s)) }
         if Board.peer(conn) is .None { .Some(.Err(over(conn))) } else { .None }
     }?
 }
@@ -325,11 +349,46 @@ pub fn Node.write_all(node: Node, stream: iroh.Stream, bytes: [u8]) needs { iroh
 }
 
 /// Says that nothing more will be written.
-pub fn Node.finish(node: Node, stream: iroh.Stream) needs { iroh.Endpoint, Board } fails { Error } {
+pub fn Node.finish(node: Node, stream: iroh.Stream) needs { iroh.Endpoint, Board } fails { Error } { node.end_stream(stream, false)? }
+
+priv fn Node.end_stream(node: Node, stream: iroh.Stream, told: bool) needs { iroh.Endpoint, Board } fails { Error } {
     node.until(.None) {
-        match try iroh.Endpoint.finish(stream) {
+        match try { if told { iroh.Endpoint.deliver(stream)? } else { iroh.Endpoint.finish(stream)? } } {
             .Ok(_) => .Some(.Ok(())),
             .Err(e) => explain(stream.conn, e),
+        }
+    }?
+}
+
+/// Says that nothing more will be written, and waits until the peer has all of it. Its QUIC has, which does not say that its app
+/// has read it.
+pub fn Node.deliver(node: Node, stream: iroh.Stream) needs { iroh.Endpoint, Board } fails { Error } {
+    Board.await_delivery(stream, true)
+    defer Board.await_delivery(stream, false)
+    node.end_stream(stream, true)?
+    node.until(.None) {
+        if Board.delivery(stream) is .Some(d) { return if d.stopped is .Some(code) { .Some(.Err(.Endpoint(.Stopped { code }))) } else { .Some(.Ok(())) } }
+        if Board.peer(stream.conn) is .None { .Some(.Err(over(stream.conn))) } else { .None }
+    }?
+}
+
+/// Sends one message, at most `iroh.ConnStats.max_datagram` bytes, that may get lost or overtake another. Waits while too many
+/// others wait.
+pub fn Node.send_datagram(node: Node, conn: iroh.Conn, message: [u8]) needs { iroh.Endpoint, Board } fails { Error } {
+    node.until(.Some(AGAIN_NS)) {
+        match try iroh.Endpoint.send_datagram(conn, message) {
+            .Ok(taken) => if taken { .Some(.Ok(())) } else { .None },
+            .Err(e) => explain(conn, e),
+        }
+    }?
+}
+
+/// Appends the next message that comes to `into`.
+pub fn Node.read_datagram(node: Node, conn: iroh.Conn, mut into: std.bytes.Bytes) needs { iroh.Endpoint, Board } fails { Error } {
+    node.until(.None) {
+        match try iroh.Endpoint.read_datagram(conn, mut into) {
+            .Ok(got) => if got { .Some(.Ok(())) } else { .None },
+            .Err(e) => explain(conn, e),
         }
     }?
 }

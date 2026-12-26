@@ -65,6 +65,11 @@ priv linear struct Line {
     /// What a caller addressed its first packets to.
     first: Option<bquic.wire.ConnectionId>,
     punch: Punch,
+    /// Messages for the app, and whether it knows that there are any.
+    mail: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new(),
+    mail_told: bool = false,
+    /// Streams that ended with `deliver` and are not delivered yet.
+    awaited: Vec<u64> = [],
 }
 
 /// A socket for one address alone, or none if there could be none. `stale`: made before the machine's network changed.
@@ -144,6 +149,8 @@ priv struct State { ends: Vec<End>, count: u64 }
 /// streams a peer may have open.
 priv const STREAM_ROOM: u64 = 1_250_000
 priv const MAX_STREAMS: u64 = 128
+/// Messages that wait for the app.
+priv const MAIL_MOST: u64 = 256
 
 /// BBR (v3) unless the config says otherwise, since it sends as fast as the path carries and hardly fills a queue there. CUBIC, iroh's choice, fills it up to a
 /// stream's room: whoever types beside a file waits for all of that, 0.4 s at 20 Mbit/s. Its price: where the round
@@ -155,8 +162,8 @@ priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
         max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM,
         // As in iroh.
         max_paths: config.max_paths, max_peer_addresses: 32, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
-        // Both sides' streams at once, so that those nobody reads never stop the others.
-        initial_max_streams_bidi: MAX_STREAMS, initial_max_data: 2 * MAX_STREAMS * config.max_stream_window,
+        // Both sides' two-way streams and the peer's one-way ones at once, so that those nobody reads never stop the others.
+        initial_max_streams_bidi: MAX_STREAMS, initial_max_streams_uni: MAX_STREAMS, initial_max_stream_data_uni: STREAM_ROOM, initial_max_data: 3 * MAX_STREAMS * config.max_stream_window,
     }
 }
 
@@ -566,14 +573,29 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 let post_quantum = e.lines[i].quic.negotiated_group() == .Some("X25519MLKEM768")
                 e.events.push(.Connected { conn, peer, alpn, incoming: e.lines[i].incoming, post_quantum })
             },
-            .StreamOpened { id } => e.events.push(.Opened { stream: iroh.Stream { conn, raw: id.raw() } }),
+            .StreamOpened { id } => {
+                let stream = iroh.Stream { conn, raw: id.raw() }
+                e.events.push(if stream.is_one_way() { .OpenedOneWay { stream } } else { .Opened { stream } })
+            },
+            .StreamDelivered { id } => e.settle_delivery(i, id.raw(), .None),
             .StreamReadable { id, .. } | .StreamReset { id, .. } => e.events.push(.Readable { stream: iroh.Stream { conn, raw: id.raw() } }),
-            .StreamWritable { id } | .StreamStopSending { id, .. } => e.events.push(.Writable { stream: iroh.Stream { conn, raw: id.raw() } }),
+            .StreamStopSending { id, error_code } => {
+                e.events.push(.Writable { stream: iroh.Stream { conn, raw: id.raw() } })
+                e.settle_delivery(i, id.raw(), .Some(error_code))
+            },
+            .StreamWritable { id } => e.events.push(.Writable { stream: iroh.Stream { conn, raw: id.raw() } }),
             .DatagramReceived => loop {
                 let message = std.bytes.Bytes.new()
                 let got = e.lines[i].quic.recv_datagram(mut message) ?? .None
                 if got == .None { break }
-                take_offer(mut e, i, message.view_of(), now)
+                // With several paths nobody sends offers, so that it is the app's whatever it looks like.
+                if !e.lines[i].quic.is_multipath() && take_offer(mut e, i, message.view_of(), now) { continue }
+                if e.lines[i].mail.len() == MAIL_MOST { let _ = e.lines[i].mail.pop_front() }
+                e.lines[i].mail.push_back(move message)
+                if !e.lines[i].mail_told {
+                    e.lines[i].mail_told = true
+                    e.events.push(.Datagram { conn })
+                }
             },
             // Where the peer may be reached: `punch_tick` begins a round.
             .AddressAdded { .. } => e.lines[i].punch.at = now,
@@ -581,6 +603,13 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
             _ => (),
         }
     }
+}
+
+/// Tells the app, if it asked, what became of stream `raw` of line `i`.
+priv fn End.settle_delivery(mut e: End, i: u64, raw: u64, stopped: Option<u64>) {
+    let .Some(k) = e.lines[i].awaited.find_index({ s => s == raw }) else { return }
+    let _ = e.lines[i].awaited.try_remove(k)
+    e.events.push(.Delivered { stream: iroh.Stream { conn: iroh.Conn { raw: e.lines[i].raw }, raw }, stopped })
 }
 
 /// Takes in what socket `s` got.
@@ -1065,6 +1094,7 @@ priv fn State.stats(mut s: State, conn: iroh.Conn) -> iroh.ConnStats needs { bqu
     iroh.ConnStats {
         rtt_ns: q.smoothed_rtt_ns, least_rtt_ns: q.min_rtt_ns, window: q.cwnd, under_way: q.bytes_in_flight, sent: q.pkt_sent, sent_bytes: q.bytes_sent,
         received: q.pkt_recv, received_bytes: q.bytes_recv, lost: q.pkt_lost, lost_bytes: q.bytes_lost, direct,
+        max_datagram: s.ends[e].lines[i].quic.max_datagram_size(),
     }
 }
 
@@ -1150,16 +1180,47 @@ priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) 
     s.ends[e].close_line(i, code, reason, std.sys.Clock.now())
 }
 
-priv fn State.open(mut s: State, conn: iroh.Conn) -> iroh.Stream needs { bquic.native.Native } fails { iroh.Error } {
+priv fn State.open(mut s: State, conn: iroh.Conn, one_way: bool) -> iroh.Stream needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(conn)?
-    let id = s.ends[e].lines[i].quic.open_bidi_stream() catch { q => fail of_quic(q) }
+    let id = try { if one_way { s.ends[e].lines[i].quic.open_uni_stream()? } else { s.ends[e].lines[i].quic.open_bidi_stream()? } } catch { q => fail of_quic(q) }
     iroh.Stream { conn, raw: id.raw() }
+}
+
+priv fn State.deliver(mut s: State, stream: iroh.Stream) needs { bquic.native.Native } fails { iroh.Error } {
+    let _ = s.write(stream, b"", true)?
+    let (e, i) = s.line(stream.conn)?
+    s.ends[e].lines[i].awaited.push(stream.raw)
+}
+
+priv fn State.send_datagram(mut s: State, conn: iroh.Conn, message: [u8]) -> bool needs { bquic.native.Native } fails { iroh.Error } {
+    let (e, i) = s.line(conn)?
+    if message.len() > s.ends[e].lines[i].quic.max_datagram_size() { fail .Invalid { why: "longer than ConnStats.max_datagram" } }
+    if !s.ends[e].lines[i].quic.is_multipath() && (try iroh.Offer.decode(message)).is_ok() { fail .Invalid { why: "this peer would take it for something else" } }
+    match try s.ends[e].lines[i].quic.send_datagram(message) {
+        .Ok(_) => {
+            s.ends[e].wake()
+            true
+        },
+        .Err(.WouldBlock) => false,
+        .Err(q) => fail of_quic(q),
+    }
+}
+
+priv fn State.read_datagram(mut s: State, conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } {
+    let (e, i) = s.line(conn)?
+    if move s.ends[e].lines[i].mail.pop_front() is .Some(d) {
+        into.push_bytes(d.view_of())
+        return true
+    }
+    s.ends[e].lines[i].mail_told = false
+    false
 }
 
 priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     s.ends[e].lines[i].quic.stream_reset(id, code) catch { q => fail of_quic(q) }
+    s.ends[e].lines[i].awaited.retain() { raw => raw != stream.raw }
     s.ends[e].wake()
 }
 
@@ -1192,11 +1253,15 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn trust(conn: iroh.Conn) { std.sync.Shared.with_mutex(state) { mut s => s.trust(conn) ?? () } }
     fn network_changed(at: iroh.Binding) { std.sync.Shared.with_mutex(state) { mut s => s.network_changed(at) } }
     fn close_conn(conn: iroh.Conn, code: u64, reason: str) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.close_conn(conn, code, reason)? } }
-    fn open(conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.open(conn)? } }
+    fn open(conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.open(conn, false)? } }
+    fn open_one_way(conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.open(conn, true)? } }
     fn write(stream: iroh.Stream, bytes: [u8]) -> u64 fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.write(stream, bytes, false)? } }
     fn finish(stream: iroh.Stream) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => let _ = s.write(stream, b"", true)? } }
+    fn deliver(stream: iroh.Stream) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.deliver(stream)? } }
     fn read(stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read(stream, mut into, max)? } }
     fn reset(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.reset(stream, code)? } }
     fn stop(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stop(stream, code)? } }
+    fn send_datagram(conn: iroh.Conn, message: [u8]) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.send_datagram(conn, message)? } }
+    fn read_datagram(conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read_datagram(conn, mut into)? } }
     fn close(at: iroh.Binding) fails { iroh.Error } { close_at(state, at)? }
 }

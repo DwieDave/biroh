@@ -5,6 +5,10 @@ namespace iroh
 /// Bytes one direction of a stream holds before a write is cut short.
 pub const TEST_WINDOW: u64 = 65_536
 
+/// The longest message, and how many wait for a reader.
+pub const TEST_DATAGRAM: u64 = 1_200
+priv const TEST_MAIL: u64 = 256
+
 priv struct Pipe {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     at: u64 = 0
@@ -20,7 +24,8 @@ priv struct Pipe {
 /// `ways[side]` is what that side writes.
 priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 
-priv struct MemConn { ends: [u64; 2], open: bool, streams: Vec<MemStream> }
+/// `mail[side]` is what that side was sent, and `told[side]` whether it knows.
+priv struct MemConn { ends: [u64; 2], open: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2] }
 
 priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup> }
 
@@ -30,6 +35,8 @@ priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
 priv fn Conn.side(c: Conn) -> u64 { c.raw % 2 }
 priv fn Conn.index(c: Conn) -> u64 { c.raw / 2 }
 priv fn Conn.other(c: Conn) -> Conn { Conn { raw: c.raw ^ 1 } }
+// A stream's is its number times four, and two more for one-way.
+priv fn Stream.index(s: Stream) -> u64 { s.raw / 4 }
 
 priv fn Network.end(n: Network, at: Binding) -> u64 fails { Error } {
     if at.raw >= n.ends.len() || !n.ends[at.raw].open { fail .NotOpen }
@@ -47,7 +54,7 @@ priv fn Network.check(n: Network, conn: Conn) fails { Error } {
 
 priv fn Network.check_stream(n: Network, s: Stream) fails { Error } {
     n.check(s.conn)?
-    if s.raw >= n.conns[s.conn.index()].streams.len() { fail .NotOpen }
+    if s.index() >= n.conns[s.conn.index()].streams.len() { fail .NotOpen }
 }
 
 priv fn url_of(relay: Option<Relay>) -> Option<str> {
@@ -117,7 +124,7 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str
     }
     let there = target ?? from
     let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !n.ends[there].alpns.contains(alpn) { .Some(.NoProtocol) } else { .None }
-    n.conns.push(MemConn { ends: [from, there], open: refused is .None, streams: [] })
+    n.conns.push(MemConn { ends: [from, there], open: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2] })
     if refused is .Some(why) {
         n.tell(conn, .Closed { conn, why: why.clone() })
         return conn
@@ -141,86 +148,117 @@ priv fn Network.close_conn(mut n: Network, conn: Conn, code: u64, reason: str) f
     n.tell(conn.other(), .Closed { conn: conn.other(), why: .ByPeer { code, reason: reason.clone() } })
 }
 
-priv fn Network.open(mut n: Network, conn: Conn) -> Stream fails { Error } {
+priv fn Network.open(mut n: Network, conn: Conn, one_way: bool) -> Stream fails { Error } {
     n.check(conn)?
     let i = conn.index()
     n.conns[i].streams.push(MemStream { ways: [Pipe {}, Pipe {}], opener: conn.side(), shown: false })
-    Stream { conn, raw: n.conns[i].streams.len() - 1 }
+    Stream { conn, raw: (n.conns[i].streams.len() - 1) * 4 + (if one_way { 2 } else { 0 }) }
+}
+
+/// Fails for the half that a one-way stream does not have: the opener only writes, the other only reads.
+priv fn Network.check_half(n: Network, s: Stream, writes: bool) fails { Error } {
+    n.check_stream(s)?
+    if s.is_one_way() && (n.conns[s.conn.index()].streams[s.index()].opener == s.conn.side()) != writes { fail .NotOpen }
+}
+
+priv fn Network.send_datagram(mut n: Network, conn: Conn, message: [u8]) -> bool fails { Error } {
+    n.check(conn)?
+    if message.len() > TEST_DATAGRAM { fail .Invalid { why: "longer than ConnStats.max_datagram" } }
+    let (i, there) = (conn.index(), conn.other())
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(message)
+    if n.conns[i].mail[there.side()].len() == TEST_MAIL { let _ = n.conns[i].mail[there.side()].pop_front() }
+    n.conns[i].mail[there.side()].push_back(move copy)
+    if !n.conns[i].told[there.side()] {
+        n.conns[i].told[there.side()] = true
+        n.tell(there, .Datagram { conn: there })
+    }
+    true
+}
+
+priv fn Network.read_datagram(mut n: Network, conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } {
+    n.check(conn)?
+    if move n.conns[conn.index()].mail[conn.side()].pop_front() is .Some(d) {
+        into.push_bytes(d.view_of())
+        return true
+    }
+    n.conns[conn.index()].told[conn.side()] = false
+    false
 }
 
 /// Tells the other side what `s`'s side just did to its half of the stream.
 priv fn Network.announce(mut n: Network, s: Stream) {
     let (i, side) = (s.conn.index(), s.conn.side())
     let there = Stream { conn: s.conn.other(), raw: s.raw }
-    if !n.conns[i].streams[s.raw].shown && n.conns[i].streams[s.raw].opener == side {
-        n.conns[i].streams[s.raw].shown = true
-        n.tell(there.conn, .Opened { stream: there })
+    if !n.conns[i].streams[s.index()].shown && n.conns[i].streams[s.index()].opener == side {
+        n.conns[i].streams[s.index()].shown = true
+        n.tell(there.conn, if s.is_one_way() { .OpenedOneWay { stream: there } } else { .Opened { stream: there } })
     }
-    if !n.conns[i].streams[s.raw].ways[side].told {
-        n.conns[i].streams[s.raw].ways[side].told = true
+    if !n.conns[i].streams[s.index()].ways[side].told {
+        n.conns[i].streams[s.index()].ways[side].told = true
         n.tell(there.conn, .Readable { stream: there })
     }
 }
 
 priv fn Network.write(mut n: Network, s: Stream, bytes: [u8]) -> u64 fails { Error } {
-    n.check_stream(s)?
+    n.check_half(s, true)?
     let (i, side) = (s.conn.index(), s.conn.side())
-    let way = n.conns[i].streams[s.raw].ways[side]
+    let way = n.conns[i].streams[s.index()].ways[side]
     if way.stopped is .Some(code) { fail .Stopped { code } }
     if way.fin || way.reset != .None { fail .NotOpen }
     let room = TEST_WINDOW - (way.bytes.len() - way.at)
     let len = std.num.min(room, bytes.len())
-    n.conns[i].streams[s.raw].ways[side].bytes.push_bytes(bytes[0..len])
-    if len < bytes.len() { n.conns[i].streams[s.raw].ways[side].blocked = true }
+    n.conns[i].streams[s.index()].ways[side].bytes.push_bytes(bytes[0..len])
+    if len < bytes.len() { n.conns[i].streams[s.index()].ways[side].blocked = true }
     if len > 0 { n.announce(s) }
     len
 }
 
 priv fn Network.finish(mut n: Network, s: Stream) fails { Error } {
-    n.check_stream(s)?
+    n.check_half(s, true)?
     let (i, side) = (s.conn.index(), s.conn.side())
-    let way = n.conns[i].streams[s.raw].ways[side]
+    let way = n.conns[i].streams[s.index()].ways[side]
     if way.fin || way.reset != .None { fail .NotOpen }
-    n.conns[i].streams[s.raw].ways[side].fin = true
+    n.conns[i].streams[s.index()].ways[side].fin = true
     n.announce(s)
 }
 
 priv fn Network.read(mut n: Network, s: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error } {
-    n.check_stream(s)?
+    n.check_half(s, false)?
     let (i, side) = (s.conn.index(), s.conn.other().side())
-    let way = n.conns[i].streams[s.raw].ways[side]
+    let way = n.conns[i].streams[s.index()].ways[side]
     if way.reset is .Some(code) { fail .Reset { code } }
     if way.stopped != .None { fail .NotOpen }
     let len = std.num.min(max, way.bytes.len() - way.at)
     into.push_bytes(way.bytes.view_of()[way.at..way.at + len])
     let fin = way.fin && way.at + len == way.bytes.len()
     let blocked = way.blocked && len > 0
-    n.conns[i].streams[s.raw].ways[side].at += len
-    if len == 0 { n.conns[i].streams[s.raw].ways[side].told = false }
-    if n.conns[i].streams[s.raw].ways[side].at == n.conns[i].streams[s.raw].ways[side].bytes.len() {
-        n.conns[i].streams[s.raw].ways[side].bytes.clear()
-        n.conns[i].streams[s.raw].ways[side].at = 0
+    n.conns[i].streams[s.index()].ways[side].at += len
+    if len == 0 { n.conns[i].streams[s.index()].ways[side].told = false }
+    if n.conns[i].streams[s.index()].ways[side].at == n.conns[i].streams[s.index()].ways[side].bytes.len() {
+        n.conns[i].streams[s.index()].ways[side].bytes.clear()
+        n.conns[i].streams[s.index()].ways[side].at = 0
     }
     if blocked {
-        n.conns[i].streams[s.raw].ways[side].blocked = false
+        n.conns[i].streams[s.index()].ways[side].blocked = false
         n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
     }
     Read { len, fin }
 }
 
 priv fn Network.reset(mut n: Network, s: Stream, code: u64) fails { Error } {
-    n.check_stream(s)?
+    n.check_half(s, true)?
     let (i, side) = (s.conn.index(), s.conn.side())
-    if n.conns[i].streams[s.raw].ways[side].reset != .None { fail .NotOpen }
-    n.conns[i].streams[s.raw].ways[side].reset = .Some(code)
+    if n.conns[i].streams[s.index()].ways[side].reset != .None { fail .NotOpen }
+    n.conns[i].streams[s.index()].ways[side].reset = .Some(code)
     n.announce(s)
 }
 
 priv fn Network.stop(mut n: Network, s: Stream, code: u64) fails { Error } {
-    n.check_stream(s)?
+    n.check_half(s, false)?
     let (i, side) = (s.conn.index(), s.conn.other().side())
-    n.conns[i].streams[s.raw].ways[side].stopped = .Some(code)
-    n.conns[i].streams[s.raw].ways[side].blocked = false
+    n.conns[i].streams[s.index()].ways[side].stopped = .Some(code)
+    n.conns[i].streams[s.index()].ways[side].blocked = false
     n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
 }
 
@@ -247,7 +285,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     /// Nothing is measured here.
     fn stats(conn: Conn) -> ConnStats fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
-        ConnStats { rtt_ns: 0, least_rtt_ns: 0, window: 0, under_way: 0, sent: 0, sent_bytes: 0, received: 0, received_bytes: 0, lost: 0, lost_bytes: 0, direct: .None }
+        ConnStats { rtt_ns: 0, least_rtt_ns: 0, window: 0, under_way: 0, sent: 0, sent_bytes: 0, received: 0, received_bytes: 0, lost: 0, lost_bytes: 0, direct: .None, max_datagram: TEST_DATAGRAM }
     }
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n =>
@@ -274,11 +312,20 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn found(_at: Binding, _host: str, _addrs: Vec<str>) fails { Error } {}
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, alpn)? } }
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close_conn(conn, code, reason)? } }
-    fn open(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn)? } }
+    fn open(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, false)? } }
+    fn open_one_way(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, true)? } }
     fn write(stream: Stream, bytes: [u8]) -> u64 fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.write(stream, bytes)? } }
     fn finish(stream: Stream) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.finish(stream)? } }
+    fn deliver(stream: Stream) fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n =>
+            n.finish(stream)?
+            n.tell(stream.conn, .Delivered { stream, stopped: n.conns[stream.conn.index()].streams[stream.index()].ways[stream.conn.side()].stopped })
+        }
+    }
     fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read(stream, mut into, max)? } }
     fn reset(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.reset(stream, code)? } }
     fn stop(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.stop(stream, code)? } }
+    fn send_datagram(conn: Conn, message: [u8]) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }
+    fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read_datagram(conn, mut into)? } }
     fn close(at: Binding) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
 }

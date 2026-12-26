@@ -224,3 +224,167 @@ test "a stream that is over is not a connection that is over, and no limit is on
         }
     }
 }
+
+/// Writes to `s` until the peer refuses it, and gives its code.
+priv fn wait_refusal(a: iroh.wait.Node, s: iroh.Stream) -> Option<u64> needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks } {
+    for _ in 0..5_000 {
+        match try a.write_all(s, b".") {
+            .Ok(_) => std.tasks.sleep(std.time.millis(1)) ?? (),
+            .Err(.Endpoint(.Stopped { code })) => { return .Some(code) },
+            .Err(_) => { return .None },
+        }
+    }
+    .None
+}
+
+/// Takes a notice, does not want the second stream, and answers a message with a stream of its own.
+priv fn wait_take_notice(b: iroh.wait.Node) -> str needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let peer = b.accept()?
+    let notice = b.read_to_end(b.accept_one_way(peer.conn)?, 1_000_000)?
+    let unwanted = b.accept_one_way(peer.conn)?
+    iroh.Endpoint.stop(unwanted, 5) catch { e => fail .Endpoint(e.clone()) }
+    let message = std.bytes.Bytes.new()
+    b.read_datagram(peer.conn, mut message)?
+    let back = b.open_one_way(peer.conn)?
+    b.write_all(back, message.view_of())?
+    // Not `deliver`: the other side closes once it has read this, and that may be heard of first.
+    b.finish(back)?
+    let _ = b.closed(peer.conn)?
+    "${notice.len()} ${message.to_str() ?? "no text"}"
+}
+
+/// The other side of it: what came back, and why the second stream ended.
+priv fn wait_give_notice(a: iroh.wait.Node, to: iroh.EndpointAddr) -> (str, Option<u64>) needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks } fails { iroh.wait.Error } {
+    let peer = a.connect(to, NET)?
+    defer a.close(peer.conn, 0, "")
+    let notice = a.open_one_way(peer.conn)?
+    let long: Vec<u8> = Vec.filled(200_000, 7u8)
+    a.write_all(notice, long)?
+    a.deliver(notice)?
+    let code = wait_refusal(a, a.open_one_way(peer.conn)?)
+    a.send_datagram(peer.conn, b"a message")?
+    let back = a.read_to_end(a.accept_one_way(peer.conn)?, 100)?
+    (back.to_str() ?? "no text", code)
+}
+
+test "one-way streams, a message, and what the other side has or refuses, over the network" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        let to = b.address()?
+        scope {
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
+            defer a.shut()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
+            defer b.shut()
+            let taken = fork { wait_take_notice(b)? }
+            let given = try wait_give_notice(a, to)
+            if given is .Err(_) { b.shut() }
+            let heard = taken.join()
+            assert given? == ("a message", .Some(5))
+            assert heard? == "200000 a message"
+        }
+    }
+}
+
+/// Talks to the Rust peer in every way there is besides two-way streams, and says what is not as it should be. `relayed`: only
+/// through its relay.
+priv fn wait_iroh(relayed: bool, dials_us: bool) -> str
+    needs { std.sys.Host, iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Missing, iroh.wait.Error, iroh.Error }
+{
+    let .Some(path) = peer_path() else { return "" }
+    let host = spawn(path, if relayed { ["serve", "--relay"] } else { ["serve"] })?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let to = iroh.EndpointAddr { id: id_of(0x42) }
+    let config = iroh.Config { alpns: [NET.clone()] }
+    if relayed {
+        let url = said(mut host, mut heard, "relay")?
+        to.relay = .Some(url.clone())
+        config.relay = .Some(iroh.Relay { url })
+    } else {
+        to.direct.push(std.sys.SocketAddr.parse(said(mut host, mut heard, "addr")?)?)
+        config.listen.push(std.sys.SocketAddr.localhost(0))
+    }
+    let a = iroh.wait.Node.bind_new(config)?
+    scope {
+        let work = fork { a.work()? }
+        defer { let _ = work.join() }
+        defer a.shut()
+        if !dials_us {
+            let peer = a.connect(to, NET)?
+            defer a.close(peer.conn, 0, "")
+            let news = a.open_one_way(peer.conn)?
+            a.write_all(news, b"news from blood")?
+            a.deliver(news)?
+            let back = a.read_to_end(a.accept_one_way(peer.conn)?, 100)?
+            if back.to_str()? != "news from blood" { return "the stream came back as ${back.len()} bytes" }
+            if said(mut host, mut heard, "delivered")? != "None" { return "iroh's stream was not delivered" }
+            let long: Vec<u8> = Vec.filled(iroh.Endpoint.stats(peer.conn)?.max_datagram, 7u8)
+            a.send_datagram(peer.conn, long)?
+            let message = std.bytes.Bytes.new()
+            a.read_datagram(peer.conn, mut message)?
+            let got = said(mut host, mut heard, "message")?
+            return if got == "${long.len()}" && message.len() > 1_000 && message.view_of() == long[0..message.len()] { "" } else { "a message of ${long.len()} bytes got there as $got and came back as ${message.len()}" }
+        }
+        let here = a.address()?
+        let how: Vec<str> = if to.relay is .Some(url) { ["--relay", url.clone()] } else { ["--addr", here.direct[0].text()] }
+        let args: Vec<str> = ["connect", std.text.show(here.id), "--more"]
+        for word in how { args.push(word.clone()) }
+        let caller = spawn(path, args)?
+        defer caller.abort()
+        let peer = a.accept()?
+        let hello = a.accept_stream(peer.conn)?
+        a.write_all(hello, a.read_to_end(hello, 100)?.view_of())?
+        a.finish(hello)?
+        let news = a.read_to_end(a.accept_one_way(peer.conn)?, 100)?
+        let back = a.open_one_way(peer.conn)?
+        a.write_all(back, news.view_of())?
+        a.deliver(back)?
+        let message = std.bytes.Bytes.new()
+        a.read_datagram(peer.conn, mut message)?
+        a.send_datagram(peer.conn, message.view_of()[0..std.num.min(message.len(), iroh.Endpoint.stats(peer.conn)?.max_datagram)])?
+        let _ = a.closed(peer.conn)?
+        let seen = std.bytes.Bytes.new()
+        if said(mut caller, mut seen, "delivered")? != "None" { return "iroh's stream was not delivered" }
+        if said(mut caller, mut seen, "back")? != "news from rust" { return "the stream came back as something else" }
+        let told = said(mut caller, mut seen, "message")?
+        if told == "${message.len()} true" { "" } else { "a message of ${message.len()} bytes is $told for iroh" }
+    }
+}
+
+test "one-way streams and messages between iroh and us, whoever dials, directly and through a relay" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        for relayed in [false, true] {
+            for dials_us in [false, true] { assert wait_iroh(relayed, dials_us)? == "" }
+        }
+    }
+}
+
+test "a message that looks like an offer is the app's, or is refused where offers are sent" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let like = iroh.Offer { key: iroh.ProbeKey { tag: 1, secret: [2u8; 32] }, addrs: [std.sys.SocketAddr.localhost(9)] }.encode()
+        for max_paths in [8u64, 1] {
+            let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_paths }
+            let (a, b) = (iroh.wait.Node.bind_new(config.clone())?, iroh.wait.Node.bind_new(config)?)
+            scope {
+                let a_work = fork { a.work()? }
+                defer { let _ = a_work.join() }
+                defer a.shut()
+                let b_work = fork { b.work()? }
+                defer { let _ = b_work.join() }
+                defer b.shut()
+                let peer = a.connect(b.address()?, NET)?
+                let sent = try a.send_datagram(peer.conn, like.view_of())
+                if max_paths == 1 {
+                    assert sent is .Err(.Endpoint(.Invalid { .. }))
+                    a.send_datagram(peer.conn, b"another")?
+                } else { assert sent is .Ok(_) }
+                let got = std.bytes.Bytes.new()
+                b.read_datagram(b.accept()?.conn, mut got)?
+                assert got.view_of() == (if max_paths == 1 { b"another" } else { like.view_of() })
+            }
+        }
+    }
+}

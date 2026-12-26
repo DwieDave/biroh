@@ -20,6 +20,8 @@ pub struct ConnStats {
     pub lost_bytes: u64
     /// The address it goes to now, or none for the relay.
     pub direct: Option<std.sys.SocketAddr>
+    /// The longest message `send_datagram` takes now. It depends on the path, and is 0 for a peer that takes none.
+    pub max_datagram: u64
 }
 
 /// A relay this endpoint has to do with: its own, those it could choose instead, and those its peers are on.

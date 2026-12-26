@@ -141,10 +141,10 @@ priv fn send_offer(mut e: End, i: u64) needs { bquic.native.Native, std.sys.Net 
     e.lines[i].quic.send_datagram(message.view_of()) ?? ()
 }
 
-priv fn take_offer(mut e: End, i: u64, message: [u8], now: u64) {
+/// False when it is no offer.
+priv fn take_offer(mut e: End, i: u64, message: [u8], now: u64) -> bool {
     let read = try iroh.Offer.decode(message)
-    // Not for us: some other protocol's datagram.
-    let .Ok(offer) = read else { return }
+    let .Ok(offer) = read else { return false }
     e.lines[i].punch.theirs = .Some(offer.clone())
     if e.lines[i].incoming {
         e.lines[i].punch.owed = true
@@ -155,6 +155,7 @@ priv fn take_offer(mut e: End, i: u64, message: [u8], now: u64) {
         if e.lines[i].route == .Relayed && !e.lines[i].punch.moving { e.lines[i].punch.rounds = ROUNDS }
         if !e.lines[i].punch.moving { e.lines[i].punch.at = now }
     }
+    true
 }
 
 priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { std.sys.Net } {

@@ -187,3 +187,39 @@ test "the test layer refuses what a real endpoint refuses" {
         Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
     }
 }
+
+test "a one-way stream has one writer, and messages stay whole" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, ours, b, theirs) = pair()?
+        let s = Endpoint.open_one_way(ours)?
+        assert s.is_one_way() && !Endpoint.open(ours)?.is_one_way()
+        assert Endpoint.write(s, "news")? == 4
+        Endpoint.deliver(s)?
+        assert Endpoint.next(a, 0)? == .Some(Event.Delivered { stream: s, stopped: .None })
+        let .Some(.OpenedOneWay { stream: t }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert Endpoint.next(b, 0)? == .Some(Event.Readable { stream: t })
+        assert read_all(t)? == ("news", true)
+        assert (try Endpoint.write(t, "no")) == .Err(Error.NotOpen) && (try Endpoint.finish(t)) == .Err(Error.NotOpen)
+        assert (try Endpoint.read(s, mut std.bytes.Bytes.new(), 1)) == .Err(Error.NotOpen)
+
+        let refused = Endpoint.open_one_way(theirs)?
+        assert Endpoint.write(refused, "no")? == 2
+        let .Some(.OpenedOneWay { stream: unread }) = Endpoint.next(a, 0)? else { fail Error.NotOpen }
+        Endpoint.stop(unread, 9)?
+        Endpoint.deliver(refused)?
+        assert Endpoint.next(b, 0)? == .Some(Event.Writable { stream: refused })
+        assert Endpoint.next(b, 0)? == .Some(Event.Delivered { stream: refused, stopped: .Some(9) })
+
+        for word in ["one", "", "three"] { assert Endpoint.send_datagram(ours, word)? }
+        assert (try Endpoint.send_datagram(ours, std.bytes.Bytes.zeroed(TEST_DATAGRAM + 1))) is .Err(.Invalid { .. })
+        assert Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs }) && Endpoint.next(b, 0)? == .None
+        for word in ["one", "", "three"] {
+            let got = std.bytes.Bytes.new()
+            assert Endpoint.read_datagram(theirs, mut got)? && got.to_str()? == word
+        }
+        let none = std.bytes.Bytes.new()
+        assert !Endpoint.read_datagram(theirs, mut none)?
+        // Now it is told again.
+        assert Endpoint.send_datagram(ours, "four")? && Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs })
+    }
+}

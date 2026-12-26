@@ -317,13 +317,13 @@ priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { bquic.nati
 
 /// Whether what `a` tells `b` over QUIC arrives.
 priv fn gets_through(mut a: End, mut b: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
-    b.lines[0].punch.theirs = .None
-    send_offer(mut a, 0)
+    b.lines[0].mail.clear()
+    a.lines[0].quic.send_datagram("anything") ?? ()
     let count: u64 = 50
     for _ in 0..200 {
         alone(mut a, 5, mut count)?
         alone(mut b, 5, mut count)?
-        if b.lines[0].punch.theirs is .Some(_) { return true }
+        if !b.lines[0].mail.is_empty() { return true }
     }
     false
 }
