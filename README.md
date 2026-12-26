@@ -1,4 +1,4 @@
-# blood-iroh
+# biroh
 
 [iroh](https://github.com/n0-computer/iroh) 1.7's wire protocol in [Blood](https://github.com/anomalyco/blood): connections between two programs that know each other by a public key, directly over UDP or through a relay.
 
@@ -26,9 +26,9 @@ In `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.2.2", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.2.2", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.2.2", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
