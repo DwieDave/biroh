@@ -7,8 +7,8 @@ test "a CUBIC that joins our BBR gets half of the line, with the default window"
     }
 }
 
-// 41 %, and never under 30 in 240 runs, which differ since BBR draws lots. While ngtcp2 took a sender that waits for the
-// peer's window for one with nothing to send, it was 14, and in all but one of 240 runs under 20.
+// 40 %, and never under 32 in 240 runs, which differ since BBR draws lots. While ngtcp2 took a sender that waits for the
+// peer's window for one with nothing to send, it was 14, and in all but one of 240 runs under 21. See beside-line.json.
 test "one of our BBR that joins another gets its part of a deep queue, with the default window" {
     provide { quic.Native } {
         let (first, second, _) = beside(.Bbr, .Bbr, 9_000, 50_000, iroh.Config { alpns: [] }.max_stream_window, 2_500_000)?
