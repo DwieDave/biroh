@@ -31,6 +31,8 @@ What a program written for 0.2 has to change:
 - `iroh.Event` has more cases: `OpenedOneWay`, `Delivered`, `Datagram` and `DatagramWritable`. A `match` without `_` has to name them.
 - A layer of your own for `iroh.Endpoint` has to have the new calls.
 
+Known fault: somebody on the way who sees the packets can end a connection within about a second after one of its paths closes. bquic 0.1.0 takes a stateless reset with that path's token as the end of the whole connection. This costs the connection, no data and no keys. 0.3.1 mends it, with bquic 0.1.1.
+
 ## 0.2.2
 
 Nothing to do for whoever uses it, except on Linux arm64: whoever has built the C libraries there has to run `vendor/quic/native.sh` again, since ngtcp2 has changed.
