@@ -1,6 +1,54 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bquic"
+      url: "https://github.com/DwieDave/bquic.git"
+      version: "0.1.0"
+      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      hash: "blake3:a43850df0e16135178e483489a15025b4f7e03c6c6cf1e412b0b1f08b90bc71b"
+      path: "pkg/bquic"
+      deps: ["bquic.native", "bquic.recovery", "bquic.wire"]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "bquic.live"
+      url: "https://github.com/DwieDave/bquic.git"
+      version: "0.1.0"
+      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      hash: "blake3:73ce92b472bb46aa5bb4bd8e2847de76b2d868776a308c4b2c9964fad81e7956"
+      path: "pkg/bquic/live"
+      deps: ["bquic", "bquic.native", "bquic.recovery", "bquic.wire"]
+      caps: [.Clock, .Net]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "bquic.native"
+      url: "https://github.com/DwieDave/bquic.git"
+      version: "0.1.0"
+      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      hash: "blake3:bcd796eee901fb31585a5545f9420a0f6c908cdae2895d849fdcfebb6f4f9e40"
+      path: "pkg/bquic/native"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "bquic.recovery"
+      url: "https://github.com/DwieDave/bquic.git"
+      version: "0.1.0"
+      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      hash: "blake3:13d82230b9fbca5cf1d5b25466814c6cc607553f5486c8100c9c233c3ede8dc3"
+      path: "pkg/bquic/recovery"
+    }
+    LockedDep {
+      name: "bquic.wire"
+      url: "https://github.com/DwieDave/bquic.git"
+      version: "0.1.0"
+      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      hash: "blake3:b2562bea1ecd422029637d7282e8918d2454a8037deeda8c0c785a9945734586"
+      path: "pkg/bquic/wire"
+      deps: ["bquic.native"]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

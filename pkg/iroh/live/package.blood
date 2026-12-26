@@ -1,15 +1,15 @@
-/// `iroh.Endpoint` over the network. Links ngtcp2 and OpenSSL through `quic`.
+/// `iroh.Endpoint` over the network. Links OpenSSL through `bquic`.
 Package {
     name: "iroh.live"
     version: "0.2.2"
-    // No symbols of its own: it only passes on `quic`'s.
+    // No symbols of its own: it only passes on `bquic`'s.
     ffi: Ffi {}
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
-        Dep { name: "bquic", allow_ffi: true }
-        Dep { name: "bquic.wire", allow_ffi: true }
-        Dep { name: "bquic.live", caps: [.Clock, .Net], allow_ffi: true }
-        Dep { name: "bquic.native", allow_ffi: true }
+        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "efe873d8deb0927bcfadd32856157fbc75b88bd4", path: "pkg/bquic" }, allow_ffi: true }
+        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "efe873d8deb0927bcfadd32856157fbc75b88bd4", path: "pkg/bquic/wire" }, allow_ffi: true }
+        Dep { name: "bquic.live", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "efe873d8deb0927bcfadd32856157fbc75b88bd4", path: "pkg/bquic/live" }, caps: [.Clock, .Net], allow_ffi: true }
+        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "efe873d8deb0927bcfadd32856157fbc75b88bd4", path: "pkg/bquic/native" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "iroh.wait", caps: [.Clock, .Net, .Random] }]

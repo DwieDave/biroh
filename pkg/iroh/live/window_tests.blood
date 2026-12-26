@@ -168,8 +168,7 @@ priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { bquic.n
 test "a key does not wait a whole round trip for a stream that has just begun" {
     provide { bquic.native.Native } {
         // 50 ms are the way itself, and with what waits before it a key takes up to 60. With bursts of ten from the start it
-        // is 67 and more, and without ngtcp2.patch 145: the stream fills its window at once, and the next key waits for the
-        // answer to that.
+        // is 67 and more, and 145 with a stream that fills its window at once: the next key waits for the answer to that.
         assert keys_beside(1_000, 60_000)?.0 < 64
     }
 }

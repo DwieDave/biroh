@@ -737,7 +737,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
 /// slept for, after a burst and after an ack: meanwhile more comes together, to send or to read. Once a round, so that a
 /// timer that is always due keeps nobody from reading. How many it handled.
 ///
-/// Nothing after it in the round may give QUIC the time from the round's beginning: ngtcp2 aborts when time goes back.
+/// Nothing after it in the round may give QUIC the time from the round's beginning, which is over by then.
 fn End.overtake(mut e: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let handled: u64 = 0
     let i: u64 = 0
@@ -1040,7 +1040,7 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
     if state.peer_reset is .Some(code) { fail iroh.Error.Reset { code } }
     let r = s.ends[e].lines[i].quic.stream_read(id, mut into, max) catch { q => fail of_quic(q) }
     // The peer may send more now, and has to hear of it: not of each read, but long before it runs out of room.
-    // ngtcp2, with our patch, has it say so once it is more than an eighth, so that is when to look.
+    // Once it is more than an eighth is soon enough to look.
     s.ends[e].lines[i].read += r.bytes_read
     if r.fin || s.ends[e].lines[i].read > STREAM_ROOM / 8 {
         s.ends[e].lines[i].read = 0
