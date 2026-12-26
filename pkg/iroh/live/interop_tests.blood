@@ -313,3 +313,47 @@ priv fn early() -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malf
 test "iroh sends iroh data before the handshake is over" {
     provide { std.sys.Host } { assert early()? }
 }
+
+/// Echoes what iroh says on two connections, the second made as soon as the first is closed. How many came, and how many of
+/// them iroh closed: the second can be here before we hear of the first one's end, and from the same address.
+priv fn called_twice(at: iroh.Binding) -> (u64, u64) needs { iroh.Endpoint } fails { iroh.Error } {
+    let (came, ended): (u64, u64) = (0, 0)
+    let texts: Map<u64, std.bytes.Bytes> = Map.new()
+    for _ in 0..100 {
+        let e = iroh.Endpoint.next(at, 100)?
+        if e is .Some(.Connected { incoming: true, .. }) { came += 1 }
+        if e is .Some(.Closed { why: .ByPeer { code: 0, reason: "done" }, .. }) { ended += 1 }
+        let stream: Option<iroh.Stream> = match e { .Some(.Opened { stream: s }) => .Some(s), .Some(.Readable { stream: s }) => .Some(s), _ => .None }
+        if stream is .Some(s) {
+            let got = texts.remove(s.raw) ?? std.bytes.Bytes.new()
+            let r = iroh.Endpoint.read(s, mut got, 65_536) ?? iroh.Read { len: 0, fin: false }
+            // An event from before the end was read can still come, and has nothing more.
+            if r.fin && !got.is_empty() {
+                let _ = iroh.Endpoint.write(s, got.view_of())?
+                iroh.Endpoint.finish(s)?
+            } else { texts.insert(s.raw, move got) }
+        }
+        if ended == 2 { break }
+    }
+    (came, ended)
+}
+
+/// Whether iroh gets through twice in a row, the second time without a ticket, since we give out none.
+priv fn answer_twice() -> bool needs { std.sys.Host, quic.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let .Some(path) = peer_path() else { return true }
+    provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        defer iroh.Endpoint.close(at) ?? ()
+        let here = iroh.Endpoint.address(at)?
+        let caller = spawn(path, ["connect", std.text.show(here.id), "--addr", here.direct[0].text(), "--early"])?
+        defer caller.abort()
+        let calls = called_twice(at)?
+        let printed = std.bytes.Bytes.new()
+        let how = said(mut caller, mut printed, "early")?
+        calls == (2, 2) && how == "none"
+    }
+}
+
+test "iroh calls again as soon as it has hung up, and finds no ticket of ours" {
+    provide { std.sys.Host, quic.Native } { assert answer_twice()? }
+}
