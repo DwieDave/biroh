@@ -4,8 +4,8 @@ Lock {
       name: "bquic"
       url: "https://github.com/DwieDave/bquic.git"
       version: "0.1.0"
-      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
-      hash: "blake3:a43850df0e16135178e483489a15025b4f7e03c6c6cf1e412b0b1f08b90bc71b"
+      commit: "3734e4b56bf2e492d58b20460ea2e625f31e9f38"
+      hash: "blake3:87640b5316e1f2ae58c238510e36f4ed6b37d42a47072e69d896a60993c44af2"
       path: "pkg/bquic"
       deps: ["bquic.native", "bquic.recovery", "bquic.wire"]
       allow_ffi: true
@@ -14,7 +14,7 @@ Lock {
       name: "bquic.live"
       url: "https://github.com/DwieDave/bquic.git"
       version: "0.1.0"
-      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      commit: "3734e4b56bf2e492d58b20460ea2e625f31e9f38"
       hash: "blake3:73ce92b472bb46aa5bb4bd8e2847de76b2d868776a308c4b2c9964fad81e7956"
       path: "pkg/bquic/live"
       deps: ["bquic", "bquic.native", "bquic.recovery", "bquic.wire"]
@@ -25,8 +25,8 @@ Lock {
       name: "bquic.native"
       url: "https://github.com/DwieDave/bquic.git"
       version: "0.1.0"
-      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
-      hash: "blake3:bcd796eee901fb31585a5545f9420a0f6c908cdae2895d849fdcfebb6f4f9e40"
+      commit: "3734e4b56bf2e492d58b20460ea2e625f31e9f38"
+      hash: "blake3:80deec04f52608a92fabbbd2893833a464bd4e935f6689f3d6600167cdffad44"
       path: "pkg/bquic/native"
       allow_ffi: true
     }
@@ -34,15 +34,15 @@ Lock {
       name: "bquic.recovery"
       url: "https://github.com/DwieDave/bquic.git"
       version: "0.1.0"
-      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
-      hash: "blake3:13d82230b9fbca5cf1d5b25466814c6cc607553f5486c8100c9c233c3ede8dc3"
+      commit: "3734e4b56bf2e492d58b20460ea2e625f31e9f38"
+      hash: "blake3:b283f16aa6f48078aaaa588f3feab5b2e6132ac0cef5f9820aee4c72240cd105"
       path: "pkg/bquic/recovery"
     }
     LockedDep {
       name: "bquic.wire"
       url: "https://github.com/DwieDave/bquic.git"
       version: "0.1.0"
-      commit: "efe873d8deb0927bcfadd32856157fbc75b88bd4"
+      commit: "3734e4b56bf2e492d58b20460ea2e625f31e9f38"
       hash: "blake3:b2562bea1ecd422029637d7282e8918d2454a8037deeda8c0c785a9945734586"
       path: "pkg/bquic/wire"
       deps: ["bquic.native"]
