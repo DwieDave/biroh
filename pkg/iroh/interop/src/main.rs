@@ -8,7 +8,7 @@
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take [--shaped] [--pauses]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
-//!   iroh-interop keys [--port N] [--long]         what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
+//!   iroh-interop keys [--port N] [--long | --longer]   what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
 //!
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
@@ -397,16 +397,20 @@ async fn keys(port: u16, beside: u64) -> Res<()> {
         }
         let start = Instant::now();
         let mut took = Vec::new();
+        let mut late = String::new();
         while start.elapsed() < Duration::from_secs(seconds) {
             let pressed = Instant::now();
             tx.write_all(b"k").await?;
             rx.read_exact(&mut [0]).await?;
-            took.push(pressed.elapsed().as_micros());
+            let t = pressed.elapsed().as_micros();
+            took.push(t);
+            if t > 105_000 { late += &format!(" {}:{}", (pressed - start).as_millis(), t / 1000); }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         took.sort();
         let speed = sent.load(Ordering::Relaxed) as u128 / start.elapsed().as_micros();
         println!("{} key presses {what} ({speed} MB/s): half within {} us, 99 % within {} us, the slowest {} us", took.len(), took[took.len() / 2], took[took.len() * 99 / 100], took[took.len() - 1]);
+        println!("over 105 ms, pressed at ms:took ms:{late}");
     }
     conn.close(0u32.into(), b"done");
     ep.close().await;
@@ -540,7 +544,7 @@ async fn main() -> Res<()> {
         #[cfg(feature = "lookup")]
         Some("lookup") => lookup().await?,
         Some("take") => take(flag("--shaped"), flag("--pauses")).await?,
-        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--long") { 12 } else { 5 }).await?,
+        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--longer") { 40 } else if flag("--long") { 12 } else { 5 }).await?,
         Some(what @ ("load" | "idle")) => {
             let number = |name: &str| -> Res<usize> { Ok(value(name).ok_or(format!("{name} is missing"))?.parse()?) };
             let url = value("--relay").ok_or("--relay is missing")?.parse()?;

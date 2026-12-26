@@ -156,6 +156,7 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { i
     let (block, got) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
     for beside in [false, true] {
         let took: Vec<u64> = []
+        let late = ""
         let (start, pressed, due, sent) = (std.perf.now_ns(), 0u64, 0u64, 0u64)
         let end = start + if beside { seconds * 1_000_000_000 } else { 2_000_000_000 }
         // To the last answer: two keys under way could arrive as one piece, which `take` would not know for keys.
@@ -172,7 +173,9 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { i
             if ears.next(at, 1)? is .Some(.Readable { stream }) && stream == key {
                 got.clear()
                 if iroh.Endpoint.read(key, mut got, 16)?.len > 0 {
-                    took.push(std.perf.now_ns() - pressed)
+                    let t = std.perf.now_ns() - pressed
+                    took.push(t)
+                    if t > 105_000_000 { late.push(" ${(pressed - start) / 1_000_000}:${t / 1_000_000}") }
                     pressed = 0
                     due = std.perf.now_ns() + 5_000_000
                 }
@@ -182,6 +185,7 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { i
         if took.is_empty() { fail .Io { why: "no key press came back" } }
         let what = if beside { "beside a stream of ${sent * 1_000 / (std.perf.now_ns() - start)} MB/s" } else { "alone" }
         std.sys.Stdio.eprintln("${took.len()} key presses $what: half within ${took[took.len() / 2] / 1_000} us, 99 % within ${took[took.len() * 99 / 100] / 1_000} us, the slowest ${took[took.len() - 1] / 1_000} us")
+        std.sys.Stdio.eprintln("over 105 ms, pressed at ms:took ms:$late")
     }
 }
 
@@ -191,7 +195,7 @@ priv fn listen(what: str, how: str, args: Vec<str>, config: iroh.Config) needs {
     let at = bound(if what == "take" { 2 } else { 1 }, how, config)?
     let ears = Ears { poller: [], events: [] }
     if by_work { ears.poller.push(iroh.Endpoint.lend(at)?) }
-    if what == "take" { take(at, mut ears, args.contains("pauses"))? } else { keys(at, how, mut ears, if args.contains("long") { 12 } else { 5 })? }
+    if what == "take" { take(at, mut ears, args.contains("pauses"))? } else { keys(at, how, mut ears, if args.contains("longer") { 40 } else if args.contains("long") { 12 } else { 5 })? }
     iroh.Endpoint.close(at)?
     if by_work { std.sys.Poll.close(mut ears.poller[0])? }
 }

@@ -2,9 +2,11 @@
 """Measures these packages beside iroh 1.7.0 on this machine and prints the tables of README.md, which says how to
 build what it needs.
 
-    pkg/iroh/speed/measure.py [ROUNDS]
+    pkg/iroh/speed/measure.py [ROUNDS [longer]]
 
-Every single value goes to target/measured.json, after each round. With 0 rounds it only prints the tables of that file, such as
+With "longer" it does only the line of 100 ms, for 40 seconds instead of 12, and also says when each late key was pressed.
+
+Every single value goes to target/measured.json, or target/measured-40s.json, after each round. With 0 rounds it only prints the tables of that file, such as
 after a run that stopped.
 
 Everything runs on this machine's loopback, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
@@ -18,9 +20,10 @@ IROH = os.path.join(ROOT, "pkg/iroh/interop/target/release/iroh-interop")
 IROH_RELAY = os.path.join(ROOT, "target/bin/iroh-relay")
 LINE = os.path.join(ROOT, "target/line")
 # Milliseconds one way, bytes a second, and bytes that may wait.
-LINES = {"long": ["50"], "narrow": ["20", "2500000", "1250000"], "short": ["20", "2500000", "250000"]}
+LINES = {"long": ["50"], "longer": ["50"], "narrow": ["20", "2500000", "1250000"], "short": ["20", "2500000", "250000"]}
 PEMS = os.path.join(ROOT, "pkg/iroh/live/testdata")
 KEYS = re.compile(r"(\d+) key presses (alone|beside a stream)(?: of (\d+) MB/s| \((\d+) MB/s\))?: half within (\d+) us, 99 % within (\d+) us, the slowest (\d+) us")
+LATE = "keys beside a stream above 105 ms, [pressed at, took], ms"
 LARGER = ", loopback only, larger packets"
 results = {}
 
@@ -109,11 +112,12 @@ def lost_in_kernel():
 
 
 def by_line(table, side, more, pauses=False, tries=3):
-    """A key beside a stream for 12 seconds, through line.c. With `pauses` only what memory that takes counts."""
+    """A key beside a stream for 12 seconds, or 40 for `longer`, through line.c. With `pauses` only what memory that takes counts."""
+    word = "longer" if table == "longer" else "long"
     if side == "iroh":
-        take, press = [IROH, "take", "--shaped"] + ["--pauses"] * pauses, [IROH, "keys", "--long", "--port", "45003"]
+        take, press = [IROH, "take", "--shaped"] + ["--pauses"] * pauses, [IROH, "keys", f"--{word}", "--port", "45003"]
     else:
-        take, press = [OURS, "take", "shaped", "1452", *more] + ["pauses"] * pauses, [OURS, "keys", "shaped", "long", "1452", *more]
+        take, press = [OURS, "take", "shaped", "1452", *more] + ["pauses"] * pauses, [OURS, "keys", "shaped", word, "1452", *more]
     lost = lost_in_kernel()
     with Running() as programs:
         between = programs.start(LINE, *LINES[table])
@@ -133,7 +137,7 @@ def by_line(table, side, more, pauses=False, tries=3):
         if sender.returncode != 0 or speed is None or passed.count(" 0 no room") != 2:
             sys.exit(f"{table}, {side}: {said}{passed}")
     lost = lost_in_kernel() - lost
-    if table == "long" and lost:
+    if table.startswith("long") and lost:
         # It counts for the whole Mac, so it may have been another program's.
         said = f"{table}, {side}: the line is to lose nothing, and macOS dropped {lost} packets"
         if tries == 1:
@@ -150,7 +154,10 @@ def by_line(table, side, more, pauses=False, tries=3):
     note(table, "a key beside a stream, the slowest, ms", side, int(beside[6]) / 1000)
     note(table, "how many keys that were", side, beside[0])
     note(table, "the stream beside it after its first 2 s, MB/s", side, int(speed.group(1)) / 1000)
-    if table != "long":
+    if table == "longer":
+        late = re.findall(r"over 105 ms, pressed at ms:took ms:(.*)", said)[1]
+        results[table].setdefault(LATE, {}).setdefault(side, []).append([[int(a), int(b)] for a, b in re.findall(r"(\d+):(\d+)", late)])
+    if not table.startswith("long"):
         note(table, "packets the full queue dropped", side, sum(int(n) for n in re.findall(r"dropped (\d+) queue full", passed)))
         note(table, "packets macOS dropped", side, lost)
     else:
@@ -234,6 +241,7 @@ def better(row):
 TITLES = {
     "direct": "A key press and its echo, direct",
     "long": "A line of 100 ms there and back",
+    "longer": "The same line for 40 seconds instead of 12",
     "narrow": "A line of 20 Mbit/s and 40 ms there and back, before which 1.25 MB can wait",
     "short": "The same line, before which 250 kB can wait",
     "relayed": "The same over an https relay: both ends are ours, only the relay changes",
@@ -255,7 +263,8 @@ NOTES = {
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-MEASURED = os.path.join(ROOT, "target/measured.json")
+longer = sys.argv[2:] == ["longer"]
+MEASURED = os.path.join(ROOT, "target/measured-40s.json" if longer else "target/measured.json")
 if rounds == 0:
     with open(MEASURED) as f:
         results = json.load(f)
@@ -265,12 +274,17 @@ with tempfile.TemporaryDirectory() as folder:
             with open(os.path.join(PEMS, name)) as pem:
                 chain.write(pem.read())
     for i in range(rounds):
-        one_round(i, folder)
+        if longer:
+            for side in ("ours", "iroh") if i % 2 == 0 else ("iroh", "ours"):
+                by_line("longer", side, [])
+        else:
+            one_round(i, folder)
         with open(MEASURED, "w") as f:
             json.dump(results, f, indent=1)
         print(f"round {i + 1} of {rounds}", file=sys.stderr)
 for table, rows in results.items():
-    print(f"\n**{TITLES[table]}** ({max(len(v) for got in rows.values() for v in got.values())} rounds)\n")
+    late = rows.pop(LATE, None)
+    print(f"\n**{TITLES.get(table, table)}** ({max(len(v) for got in rows.values() for v in got.values())} rounds)\n")
     if table in NOTES:
         print(NOTES[table] + "\n")
     if table == "stream":
@@ -282,6 +296,8 @@ for table, rows in results.items():
     relays = table.startswith("relay")
     names = ["our relay" if relays else "ours"] + ([other] if other else []) + ["iroh-relay 1.7.0" if relays else "iroh 1.7.0"]
     print(f"| | better | {' | '.join(names)} | ours ÷ iroh's |\n|---|---|{'--:|' * (len(names) + 1)}")
+    for side, runs in (late or {}).items():
+        print(f"late keys, {side}: {runs}", file=sys.stderr)
     for row, got in rows.items():
         cells = [cell(got[side]) if side in got else "–" for side in (["ours", "other", "iroh"] if other else ["ours", "iroh"])]
         print(f"| {row} | {better(row)} | {' | '.join(cells)} | {verdict(got['ours'], got['iroh']) if 'iroh' in got and better(row) else '–'} |")
