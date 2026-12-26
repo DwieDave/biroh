@@ -77,7 +77,7 @@ Zero bespoke cryptography and zero `std.Unsafe` in Blood code: TLS 1.3 handshake
 
 ## Building HTTP/3 on top
 
-[`pkg/http/h3`](../http/h3/README.md) is an HTTP/3 client and server built on this package. To write your own, build on either the sans-I/O `Connection` (for deterministic tests and custom reactors) or the live `Client` / `Server`:
+[`pkg/http/h3`](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/http/h3/README.md) is an HTTP/3 client and server built on this package. To write your own, build on either the sans-I/O `Connection` (for deterministic tests and custom reactors) or the live `Client` / `Server`:
 
 - **Manifest & capabilities:**
   ```blood
