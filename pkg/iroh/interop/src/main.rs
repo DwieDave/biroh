@@ -294,8 +294,9 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
         let conn = match ep.connect_with_opts(to, ALPN, Default::default()).await?.into_0rtt() {
             Ok(conn) => {
                 let (mut tx, mut rx) = conn.open_bi().await?;
-                tx.write_all(line).await?;
-                tx.finish()?;
+                // A quick refusal ends the stream under our hands. What came of it is asked for next.
+                let _ = tx.write_all(line).await;
+                let _ = tx.finish();
                 match conn.handshake_completed().await? {
                     ZeroRttStatus::Accepted(conn) => {
                         println!("early taken");

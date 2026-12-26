@@ -410,3 +410,53 @@ test "an app that reads more than it was told of finds no pile of old news" {
         assert got.len() > 100
     }
 }
+
+/// Two that are connected through somebody who, once they are, passes on to `b` what `a` says from another address. With `answers`
+/// what `b` says to that one gets to `a` as well. Whether `b` tells its app that the peer has moved there.
+priv fn moved_by_a_third(answers: bool) -> bool needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_paths: 1 }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (home, there) = (iroh.Endpoint.address(a)?.direct[0], iroh.Endpoint.address(b)?.direct[0])
+    let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move second)
+    std.sys.Net.set_nonblocking(first, true)?
+    std.sys.Net.set_nonblocking(second, true)?
+    let port = std.sys.Net.local_port(first)?
+    let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), direct: [std.sys.SocketAddr.localhost(port)] }, NET)?
+    let (up, moved) = (0u64, false)
+    let said: Option<iroh.Stream> = .None
+    let end = std.perf.now_ns() + 3 * SECOND
+    while std.perf.now_ns() < end && !moved {
+        for at in [a, b] {
+            let e = iroh.Endpoint.next(at, 1)?
+            if e is .Some(.Connected { .. }) { up += 1 }
+            if at == b && e is .Some(.Moved { .. }) { moved = true }
+        }
+        if up == 2 && said is .None { said = .Some(iroh.Endpoint.open(conn)?) }
+        if said is .Some(s) { say(s, "x")? }
+        let buf = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_from(first, mut buf, 65_536)) is .Ok(from) {
+            if from.addr == home {
+                if up == 2 { let _ = std.sys.Net.send_to(second, there, buf.view_of()) ?? 0 } else { let _ = std.sys.Net.send_to(first, there, buf.view_of()) ?? 0 }
+            } else { let _ = std.sys.Net.send_to(first, home, buf.view_of()) ?? 0 }
+            buf.clear()
+        }
+        buf.clear()
+        while (try std.sys.Net.recv_from(second, mut buf, 65_536)) is .Ok(_) {
+            if answers { let _ = std.sys.Net.send_to(first, home, buf.view_of()) ?? 0 }
+            buf.clear()
+        }
+    }
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    moved
+}
+
+test "a peer has moved once it answers at the new address, and not before" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        assert moved_by_a_third(true)?
+        assert !moved_by_a_third(false)?
+    }
+}
