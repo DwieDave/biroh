@@ -22,7 +22,7 @@ This is Blood's `pkg/quic` from v0.0.23, unchanged there since v0.0.22 (MIT, see
 ```
 a80c3159e1388c56a844dad120701d49ebf4e53b5ea0336b502897f31591e79f  native/macos/lib/libcrypto.a
 537e88d83015304fb0c8bb38a7b67618432f067c52b935007fbe34b9dd05e83b  native/macos/lib/libngtcp2_crypto_ossl.a
-4ebfea670217b36e1b298241bb6363d3ed437c76d59b089c3c80fbe930b5f99e  native/macos/lib/libngtcp2.a
+29ebea9e43af0b0ca9587eb35100a84a28bdcc0e34afce56d0efa2ba67dbaf09  native/macos/lib/libngtcp2.a
 082bc844a67f6f08694efa70a4705910aef5891e690d3e762581e377dabb7478  native/macos/lib/libssl.a
 885f1bb997408bd5e549534e1de079f083289a34f41050b7fd055248225bce95  native/linux/lib/libcrypto.a
 9f8cc9e158569a9b001a96edefd0462afe97b051115956d7e2d170cda265b55f  native/linux/lib/libngtcp2_crypto_ossl.a
