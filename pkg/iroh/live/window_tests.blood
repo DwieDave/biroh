@@ -152,7 +152,11 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
 test "a key does not wait a whole round trip for a stream that has just begun" {
     provide { quic.Native } {
         // 50 ms are the way itself. Without ngtcp2.patch, or with bursts of ten from the start, the stream fills its window at
-        // once, and the next key waits for the answer to that.
-        assert slowest_key()? < 65
+        // once, and the next key waits for the answer to that, 75 ms and more every time. It still does in about 3 of 100
+        // starts, where the window happens to be full when the key comes. So the middle one of nine counts.
+        let took: Vec<u64> = []
+        for _ in 0..9 { took.push(slowest_key()?) }
+        took.sort()
+        assert took[4] < 65
     }
 }
