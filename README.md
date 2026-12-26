@@ -67,7 +67,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 |---|---|
 | Connect to iroh, and let iroh connect | yes |
 | Directly over UDP, or through a relay | yes |
-| Move from the relay to a direct path | only between two biroh programs |
+| Move from the relay to a direct address that nobody named | only between two biroh programs |
 | Find a program by its key | yes, through a lookup server you name |
 | Run your own relay | yes |
 | Direct paths through real home routers | not tried yet |
@@ -76,13 +76,14 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 ## Speed
 | | biroh | iroh 1.7.0 |
 |---|--:|--:|
-| Short message and its echo | 0.09 ms | 0.14 ms |
-| The same during a large transfer, 20 Mbit/s line | 47 ms | 470 ms |
-| The slowest echo in 40 s of transfer, 100 ms line | 122 ms | 114 ms |
-| Large transfer, 100 ms line | 11.18 MB/s | 11.26 MB/s |
+| Short message and its echo, no line between | 0.09 ms | 0.14 ms |
+| The same during a large transfer, 20 Mbit/s line with a long queue | 47 ms | 470 ms |
+| The same with a short queue | 47 ms | 120 ms |
+| The slowest echo in 40 s of transfer, 100 ms line | 140 ms | 113 ms |
+| Large transfer, 12 s, 100 ms line | 11.18 MB/s | 11.26 MB/s |
 | Most memory the sender used in it | 8.1 MB | 15.2 MB |
 
-Medians from one Mac with simulated lines, 25 and 26 December 2026, commit `09278f8`, just before v0.2.0. [All results](docs/benchmarks.md) say how, and where biroh is slower or takes more than its share of a line.
+Medians of six runs on one Mac with simulated lines, 25 and 26 December 2026. Commit `09278f8`, shortly before v0.2.0; the 40 s row has v0.2.2's ngtcp2. The lead on the 20 Mbit/s line comes from [BBR](docs/connections.md#speed-settings), our default: with CUBIC, iroh's default, biroh's echo takes about as long as iroh's. [All results](docs/benchmarks.md) say how, and where biroh is slower or takes more than its share of a line.
 
 ## Platforms
 macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, the C libraries are in this repository.

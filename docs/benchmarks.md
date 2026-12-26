@@ -3,7 +3,7 @@
 biroh beside iroh 1.7.0, each with its defaults.
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, other work stopped. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
-- **When:** 25 December 2026, at commit `09278f8`, just before v0.2.0. No later commit up to v0.2.1 changes what these rows measure. v0.2.2 changed ngtcp2. BBR was no slower with that change on any of the three lines, in five runs or more on each.
+- **When:** 25 December 2026, at commit `09278f8`, shortly before v0.2.0. No later commit up to v0.2.1 changes what these rows measure. v0.2.2 changed ngtcp2. BBR was no slower with that change on any of the three lines, in five runs or more on each.
 - **How:** a cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as "level".
 - **iroh:** `pkg/iroh/interop` for the endpoints and `iroh-relay` 1.7.0 without its metrics for the relay, both built with fat LTO and one codegen unit.
 - **Libraries:** ngtcp2 1.27.0 with [`ngtcp2.patch`](../vendor/quic/ngtcp2.patch), OpenSSL 3.5.10 with [`openssl.patch`](../vendor/quic/openssl.patch).
@@ -128,7 +128,7 @@ Ours only, so a number and not a comparison. The first row is held to packets of
 - **It takes too much from others** where a line's queue is short, see [sharing a line](#sharing-a-line).
 - **A key is late now and then** on a long line, see the next part.
 
-`iroh.Config.congestion: .Cubic` has none of these problems. In exchange, keys wait behind a stream.
+`iroh.Config.congestion: .Cubic` has none of the last three, and less of the first. In exchange, keys wait behind a stream.
 
 The values with `.Cubic` at 100 ms are from six runs in turns with iroh, with the code of v0.2.1. They are in [`measured-cubic.json`](../pkg/iroh/speed/measured-cubic.json).
 
