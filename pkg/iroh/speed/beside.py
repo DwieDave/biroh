@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What one connection leaves another that joins it, over 250 starts for each case. The table in docs/benchmarks.md comes from this.
+"""What one connection leaves another that joins it, over 250 starts for each case. docs/benchmarks.md links to 0.2's table.
 It needs `blood build iroh_speed.main -o target/iroh_speed`, no network, and about 14 minutes on 12 cores.
 
     pkg/iroh/speed/beside.py [CORES | FILE]

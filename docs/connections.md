@@ -61,6 +61,7 @@ A plain `iroh.Config` has no relay.
 ## Streams and datagrams
 
 - `open` opens a stream that both sides write to, `open_one_way` one that only you write to.
+- Read every stream that a peer opens to its end, or end it with `stop`. From 0.3.1 on, one that is left lying takes one of the peer's `max_streams` places for as long as the connection lives.
 - `deliver` instead of `finish` lets you know when the peer has everything. Its QUIC has it then, which doesn't say that its app has read it.
 - `set_priority` lets one stream overtake the others, or keeps it from taking turns. `set_affinity` binds a stream to one path, or holds it back.
 - `send_datagram` sends a message that may get lost, up to `ConnStats.max_datagram` bytes, which depends on the path. When too many wait it takes no more until `Event.DatagramWritable`, or drops the oldest if you say so.
@@ -76,7 +77,7 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 ## Speed settings
 
-- **`congestion`** decides how fast a connection sends. The default is `.Cubic`, as in iroh. It sends more until something is lost, so it fills a line's queue, and short messages wait behind a large transfer. `.Bbr` (v3) hardly fills the queue and keeps them quick. In exchange the transfer is slower on a busy machine, and BBR takes more than its share of a line with a short queue. It has [other weak spots](benchmarks.md#where-bbr-is-weak) too.
+- **`congestion`** decides how fast a connection sends. The default is `.Cubic`, as in iroh. It sends more until something is lost, so it fills a line's queue, and short messages wait behind a large transfer. `.Bbr` (v3) hardly fills the queue and keeps them quick. In exchange the transfer was slower than iroh's on a busy machine, by 1 to 7 % in [our runs](benchmarks.md#a-message-during-a-large-transfer), except where the queue is very short: there it is much faster. 0.2's BBR also took [more than its share](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md#sharing-a-line) of a line with a short queue. We haven't measured that again.
 - **`max_stream_window`** is how much a stream may hold that its reader hasn't taken yet. A stream carries at most that much per round trip. The default is 1.25 MB, as in iroh: less than 100 Mbit/s at 100 ms. A larger value lets it grow while the reader keeps up. It costs memory: a stream that grew and is then left unread can hold that much at each end, and a peer may have 128 streams open.
 - **`max_packet`** lowers the longest packet, in both directions. You rarely need it: biroh probes what the path carries, up to 8,940 bytes.
 

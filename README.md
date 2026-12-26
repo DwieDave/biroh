@@ -82,18 +82,16 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 | Search in the local network | no |
 
 ## Speed
-| | biroh 0.2, BBR | iroh 1.7.0 |
-|---|--:|--:|
-| Short message and its echo, no line between | 0.09 ms | 0.14 ms |
-| The same during a large transfer, 20 Mbit/s line with a long queue | 47 ms | 470 ms |
-| The same with a short queue | 47 ms | 120 ms |
-| The slowest echo in 40 s of transfer, 100 ms line | 140 ms | 113 ms |
-| Large transfer, 12 s, 100 ms line | 11.18 MB/s | 11.26 MB/s |
-| Most memory the sender used in it | 8.1 MB | 15.2 MB |
+| During a large transfer | biroh | with `.Bbr` | iroh 1.7.0 |
+|---|--:|--:|--:|
+| Short message and its echo, 20 Mbit/s line with a long queue | 456 ms | 95 ms | 477 ms |
+| The same with a short queue | 112 ms | 100 ms | 114 ms |
+| The slowest echo, 100 ms line | 288 ms | 281 ms | 288 ms |
+| The transfer itself, 100 ms line | 9.4 MB/s | 8.8 MB/s | 9.3 MB/s |
 
-Medians of six runs on one Mac with simulated lines, 25 and 26 December 2026. Commit `09278f8`, shortly before v0.2.0; the 40 s row has v0.2.2's ngtcp2. The lead on the 20 Mbit/s line comes from BBR, 0.2's default: with CUBIC biroh's echo takes about as long as iroh's. [All results](docs/benchmarks.md) say how, and where biroh is slower.
+Medians of 14 to 20 runs of 40 seconds on one busy Mac with simulated lines, 26 December 2026. [All results](docs/benchmarks.md) say how, and where biroh is slower.
 
-Since 0.3 the default is CUBIC, as in iroh. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the 20 Mbit/s line with a long queue. `congestion: .Bbr` in `iroh.Config` makes short messages quicker during a large transfer. In exchange the transfer is slower on a busy machine, and it takes more than its share of a line with a short queue.
+The default is CUBIC, as in iroh. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
 
 ## Platforms
 macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.
