@@ -327,6 +327,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         }
     }
     fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read(stream, mut into, max)? } }
+    fn set_priority(stream: Stream, _priority: i32, _in_turns: bool) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.check_half(stream, true)? } }
     fn reset(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.reset(stream, code)? } }
     fn stop(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.stop(stream, code)? } }
     fn send_datagram(conn: Conn, message: [u8]) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }

@@ -99,6 +99,7 @@ priv layer Broken: iroh.Endpoint {
     fn read_datagram(_conn: iroh.Conn, mut _into: std.bytes.Bytes) -> bool fails { iroh.Error } { fail .NotOpen }
     fn finish(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
     fn read(_stream: iroh.Stream, mut _into: std.bytes.Bytes, _max: u64) -> iroh.Read fails { iroh.Error } { fail .NotOpen }
+    fn set_priority(_stream: iroh.Stream, _priority: i32, _in_turns: bool) fails { iroh.Error } { fail .NotOpen }
     fn reset(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn stop(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn close(_at: iroh.Binding) fails { iroh.Error } {}

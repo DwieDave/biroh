@@ -317,6 +317,9 @@ pub shareable service Endpoint {
     fn deliver(stream: Stream) fails { Error };
     /// Appends up to `max` bytes to `into`.
     fn read(stream: Stream, mut into: std.bytes.Bytes, max: u64) -> Read fails { Error };
+    /// Of what waits to be sent, a stream with a higher priority goes first. All begin with 0. Those with the same one take turns
+    /// packet by packet, unless `in_turns` is false: such a stream goes before them, and as a whole.
+    fn set_priority(stream: Stream, priority: i32, in_turns: bool) fails { Error };
     /// Gives up sending.
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.

@@ -287,3 +287,45 @@ test "a peer without our protocol is told apart from one that is not there" {
         assert end == .Some(iroh.Event.Closed { conn, why: .NoProtocol })
     }
 }
+
+/// Two streams of a megabyte wait to be sent. How much of the one opened first has come when all of the other is there.
+priv fn overtaken(priority: i32, in_turns: bool) -> u64 needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+    let (first, second) = (iroh.Endpoint.open(conn)?, iroh.Endpoint.open(conn)?)
+    iroh.Endpoint.set_priority(second, priority, in_turns)?
+    let long: Vec<u8> = Vec.filled(1_000_000, 7u8)
+    for s in [first, second] {
+        assert iroh.Endpoint.write(s, long)? == long.len()
+        iroh.Endpoint.finish(s)?
+    }
+    let (came, end) = (0u64, a_minute_from_now())
+    while std.perf.now_ns() < end {
+        let _ = iroh.Endpoint.next(a, 0)?
+        if iroh.Endpoint.next(b, 1)? is .Some(.Readable { stream }) {
+            let got = std.bytes.Bytes.new()
+            loop {
+                let r = iroh.Endpoint.read(stream, mut got, 65_536)?
+                if r.fin && stream.raw == second.raw {
+                    iroh.Endpoint.close(a)?
+                    iroh.Endpoint.close(b)?
+                    return came
+                }
+                if stream.raw == first.raw { came += r.len }
+                if r.len == 0 || r.fin { break }
+            }
+        }
+    }
+    fail Missing { what: "the end of the second stream", instead: "${came} bytes of the first" }
+}
+
+test "a stream goes before another by its priority, or because it takes no turns" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        assert overtaken(0, true)? > 500_000
+        assert overtaken(1, true)? < 100_000
+        assert overtaken(0, false)? < 100_000
+        assert overtaken(-1, true)? == 1_000_000
+    }
+}

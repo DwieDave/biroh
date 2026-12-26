@@ -1226,6 +1226,15 @@ priv fn State.read_datagram(mut s: State, conn: iroh.Conn, mut into: std.bytes.B
     false
 }
 
+priv fn State.set_priority(mut s: State, stream: iroh.Stream, priority: i32, in_turns: bool) fails { iroh.Error } {
+    let (e, i) = s.line(stream.conn)?
+    let id = stream_id(stream)?
+    try {
+        s.ends[e].lines[i].quic.set_stream_priority(id, priority)?
+        s.ends[e].lines[i].quic.set_stream_incremental(id, in_turns)?
+    } catch { q => fail of_quic(q) }
+}
+
 priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
@@ -1270,6 +1279,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn finish(stream: iroh.Stream) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => let _ = s.write(stream, b"", true)? } }
     fn deliver(stream: iroh.Stream) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.deliver(stream)? } }
     fn read(stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read(stream, mut into, max)? } }
+    fn set_priority(stream: iroh.Stream, priority: i32, in_turns: bool) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_priority(stream, priority, in_turns)? } }
     fn reset(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.reset(stream, code)? } }
     fn stop(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stop(stream, code)? } }
     fn send_datagram(conn: iroh.Conn, message: [u8]) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.send_datagram(conn, message)? } }
