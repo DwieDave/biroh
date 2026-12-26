@@ -576,6 +576,7 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bqu
 
 /// Tells the app to look at a stream, once until it hears of it. `next` hands out one event a round, and a stream that never ends
 /// makes one a round: a second one of it would have everybody behind it wait for good.
+// note: walks all that waits, at most two for each stream, as taking the oldest does. With thousands of streams both want a queue with a set.
 fn End.hint(mut e: End, event: iroh.Event) { if !e.events.contains(event) { e.events.push(event.clone()) } }
 
 /// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or

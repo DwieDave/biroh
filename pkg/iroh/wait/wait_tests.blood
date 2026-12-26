@@ -7,8 +7,9 @@ priv fn bound() -> Node needs { iroh.Endpoint, std.sys.Random } fails { Error } 
 }
 
 /// Answers each stream of the first peer with what came, until the peer is gone.
-priv fn echo(node: Node) -> iroh.Close needs { iroh.Endpoint, Board } fails { Error } {
-    let peer = node.accept()?
+priv fn echo(node: Node) -> iroh.Close needs { iroh.Endpoint, Board } fails { Error } { answer_all(node, node.accept()?)? }
+
+priv fn answer_all(node: Node, peer: Peer) -> iroh.Close needs { iroh.Endpoint, Board } fails { Error } {
     loop {
         match try node.accept_stream(peer.conn) {
             .Ok(s) => {
@@ -56,6 +57,64 @@ priv fn talk() needs { iroh.Endpoint, Board, std.tasks.Tasks, std.sys.Random, st
 }
 
 test "a question, a long answer, and why it ended" { provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } { talk()? } }
+
+/// Dials and waits until that is over. It may be before `connect` is back.
+priv fn come_and_be_gone(a: Node, to: iroh.EndpointAddr) -> iroh.Close needs { iroh.Endpoint, Board } fails { Error } {
+    match try a.connect(to, "other/1") {
+        .Ok(p) => a.closed(p.conn)?,
+        .Err(.Closed(why)) => why.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Is inside `b` with one protocol when `b` leaves, and tries the other before and after it. What `b` answered, and how it sent the late one away.
+priv fn visit(a: Node, b: Node) -> (str, iroh.Close) needs { iroh.Endpoint, Board } fails { Error } {
+    let to = b.address()?
+    let _ = come_and_be_gone(a, to)?
+    let inside = a.connect(to, ALPN)?
+    defer a.close(inside.conn, 0, "")
+    // It is inside once it is answered.
+    let hello = a.open(inside.conn)?
+    a.finish(hello)?
+    let _ = a.read_to_end(hello, 0)?
+    let s = a.open(inside.conn)?
+    a.write_all(s, b"half ")?
+    b.leave()
+    let late = come_and_be_gone(a, to)?
+    a.write_all(s, b"and whole")?
+    a.finish(s)?
+    (a.read_to_end(s, 100)?.to_str() ?? "", late)
+}
+
+priv fn leave_in_order() needs { iroh.Endpoint, Board, std.tasks.Tasks, std.sys.Random, std.test.Asserts } fails { Error } {
+    let (a, b) = (bound()?, bound()?)
+    iroh.Endpoint.set_alpns(b.at, [ALPN.clone(), "other/1"]) catch { e => fail .Endpoint(e.clone()) }
+    let others = std.sync.Atomic.new(0u64)
+    scope {
+        let a_work = fork { a.work()? }
+        defer { let _ = a_work.join() }
+        defer a.shut()
+        let b_work = fork { b.work()? }
+        defer { let _ = b_work.join() }
+        defer b.shut()
+        let served = fork {
+            std.tasks.for_n_unordered(4, 4) { _ => b.serve() { peer =>
+                if peer.alpn == "other/1" { let _ = others.fetch_add(1, .AcqRel) } else { let _ = try answer_all(b, peer) }
+            } }
+        }
+        let seen = try visit(a, b)
+        if seen is .Err(_) { b.shut() }
+        // Ends without `shut`: everybody inside is done.
+        let _ = served.join()
+        let (said, late) = seen?
+        assert said == "half and whole"
+        assert late == .ByPeer { code: 0, reason: "leaving" }
+        assert others.load(.Acquire) == 1
+        assert (try b.accept()) == .Err(.Ended) && (try b.accept_early()) == .Err(.Ended)
+    }
+}
+
+test "a node that leaves takes nobody new and lets everybody inside finish" { provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } { leave_in_order()? } }
 
 test "what comes for a connection that nobody wants any more is not kept, nor is anything of a node that was shut" {
     provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } {

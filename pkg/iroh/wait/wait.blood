@@ -59,6 +59,8 @@ priv struct Book {
     over: Vec<(u64, iroh.Close)>
     /// Every node that was shut, 8 bytes each: whoever still asks for one has to hear it.
     ended: Set<u64>
+    /// Nodes that take nobody new.
+    leaving: Set<u64>
     /// Which node a connection that is up belongs to.
     of: Map<u64, u64>
     /// Streams somebody waits to see delivered, and what `Delivered` said.
@@ -76,6 +78,8 @@ priv linear struct Desk {
 pub shareable service Board {
     fn tell(at: iroh.Binding, event: iroh.Event);
     fn end(at: iroh.Binding);
+    fn leave(at: iroh.Binding);
+    fn is_leaving(at: iroh.Binding) -> bool;
     fn forget(conn: iroh.Conn, why: iroh.Close);
     /// Set with the next news, whatever it is, and whether the node is closed.
     fn news(at: iroh.Binding) -> (std.sync.Shared<std.sync.WaitFlag>, bool);
@@ -95,10 +99,12 @@ pub shareable service Board {
 }
 
 pub layer Board.Live: Board {
-    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { book: Book { up: Map.new(), waiting: [], early: Set.new(), callers: [], given: Set.new(), taken: Map.new(), opened: [], over: [], ended: Set.new(), of: Map.new(), awaited: Map.new() }, news: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { book: Book { up: Map.new(), waiting: [], early: Set.new(), callers: [], given: Set.new(), taken: Map.new(), opened: [], over: [], ended: Set.new(), leaving: Set.new(), of: Map.new(), awaited: Map.new() }, news: std.sync.Shared.new(std.sync.WaitFlag.new()) })
     defer drop_desk(move desk)
     fn tell(at: iroh.Binding, event: iroh.Event) { change(desk) { mut b => b.tell(at, event) } }
     fn end(at: iroh.Binding) { change(desk) { mut b => b.shut(at) } }
+    fn leave(at: iroh.Binding) { change(desk) { mut b => if !b.ended.contains(at.raw) { let _ = b.leaving.insert(at.raw) } } }
+    fn is_leaving(at: iroh.Binding) -> bool { std.sync.Shared.with_mutex(desk) { mut d => d.book.leaving.contains(at.raw) } }
     fn forget(conn: iroh.Conn, why: iroh.Close) { change(desk) { mut b => b.end(conn, why) } }
     fn news(at: iroh.Binding) -> (std.sync.Shared<std.sync.WaitFlag>, bool) { std.sync.Shared.with_mutex(desk) { mut d => (d.news.share(), d.book.ended.contains(at.raw)) } }
     fn peer(conn: iroh.Conn) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.up.get_cloned(conn.raw) } }
@@ -198,6 +204,7 @@ priv fn Book.leave_early(mut b: Book, conn: u64) {
 /// Keeps nothing of the node but that it is shut.
 priv fn Book.shut(mut b: Book, at: iroh.Binding) {
     let _ = b.ended.insert(at.raw)
+    let _ = b.leaving.remove(at.raw)
     let conns: Vec<u64> = []
     b.of.for_each() { conn, node => if node == at.raw { conns.push(conn) } }
     for c in conns {
@@ -259,7 +266,10 @@ pub fn Node.bind_new(move config: iroh.Config) -> Node needs { iroh.Endpoint, st
 pub fn Node.work(node: Node) needs { iroh.Endpoint, Board, std.tasks.Tasks } fails { iroh.Error } {
     loop {
         match try iroh.Endpoint.next(node.at, 10_000) {
-            .Ok(.Some(event)) => Board.tell(node.at, event),
+            .Ok(.Some(event)) => {
+                Board.tell(node.at, event)
+                if Board.is_leaving(node.at) { node.send_away() }
+            },
             // `Endpoint.Test` never waits.
             .Ok(.None) => std.tasks.sleep(std.time.millis(1)) ?? (),
             .Err(.NotOpen) => { return Board.end(node.at) },
@@ -270,6 +280,16 @@ pub fn Node.work(node: Node) needs { iroh.Endpoint, Board, std.tasks.Tasks } fai
         }
     }
 }
+
+/// Takes nobody new: `accept` and `serve` end, and whoever still comes is closed with "leaving". Who was accepted stays, and so do our
+/// own dials. For an end in order: `leave`, wait until `serve` is over, then `shut`.
+pub fn Node.leave(node: Node) needs { iroh.Endpoint, Board } {
+    Board.leave(node.at)
+    node.send_away()
+}
+
+/// Closes whoever dialled us and was not accepted.
+priv fn Node.send_away(node: Node) needs { iroh.Endpoint, Board } { while Board.next_caller(node.at) is .Some(c) { node.close(c.conn, 0, "leaving") } }
 
 /// Closes the node and all its connections. What was not delivered by then is lost, and whoever waits gets `Ended`.
 pub fn Node.shut(node: Node) needs { iroh.Endpoint, Board } {
@@ -351,7 +371,7 @@ pub fn Node.connected(node: Node, conn: iroh.Conn) -> Peer needs { iroh.Endpoint
 
 /// The next peer that dialled us, longest waiting first. It may know our addresses from then on, see `iroh.Endpoint.trust`.
 pub fn Node.accept(node: Node) -> Peer needs { iroh.Endpoint, Board } fails { Error } {
-    let who = node.until(.None) { if Board.next_peer(node.at) is .Some(p) { .Some(.Ok(p.clone())) } else { .None } }?
+    let who = node.until(.None) { if Board.next_peer(node.at) is .Some(p) { .Some(.Ok(p.clone())) } else { node.nobody() } }?
     iroh.Endpoint.trust(who.conn)
     who
 }
@@ -359,10 +379,13 @@ pub fn Node.accept(node: Node) -> Peer needs { iroh.Endpoint, Board } fails { Er
 /// The same, but hands out a peer that knows us from before as soon as its first bytes are there. `connected` waits for the rest: until
 /// then nobody has proved who it is, and it may all be a copy. Trust it only then, see `iroh.Endpoint.trust`. Needs `Config.take_early`.
 pub fn Node.accept_early(node: Node) -> Caller needs { iroh.Endpoint, Board } fails { Error } {
-    node.until(.None) { if Board.next_caller(node.at) is .Some(c) { .Some(.Ok(c.clone())) } else { .None } }?
+    node.until(.None) { if Board.next_caller(node.at) is .Some(c) { .Some(.Ok(c.clone())) } else { node.nobody() } }?
 }
 
-/// Accepts one peer after another and hands each to `handle`, until the node is shut. `peer.alpn` says which protocol it wants.
+/// Nobody dialled yet, or nobody will be taken any more.
+priv fn Node.nobody<R>(node: Node) -> Option<std.Result<R, Error>> needs { Board } { if Board.is_leaving(node.at) { .Some(.Err(.Ended)) } else { .None } }
+
+/// Accepts one peer after another and hands each to `handle`, until the node leaves or is shut. `peer.alpn` says which protocol it wants.
 /// The connection is closed when `handle` returns, with what was not delivered. For sixteen peers at once:
 ///
 /// ```blood
