@@ -10,6 +10,7 @@ New:
 - **Datagrams and one-way streams,** both ways with iroh.
 - `deliver` ends a stream and `Event.Delivered` says when the peer has all of it.
 - `set_priority` and `set_affinity`: which stream goes first, and on which path.
+- **A relay on several threads:** `RelayServer.run(threads)`, see [running your own](relays.md#running-your-own). `step` works as before.
 - `iroh.wait`: calls that return when what they ask for is there, for tasks.
 - `stats`, `paths` and `relays` tell how a connection, each of its paths and each relay is doing.
 - More to set, for all connections or for one that is up: see [settings](connections.md#settings).
