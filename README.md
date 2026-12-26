@@ -91,7 +91,7 @@ Medians of six runs on one Mac with simulated lines, 25 and 26 December 2026. Co
 
 ## Platforms
 macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.
-Linux on arm64: see [how bquic is built there](https://github.com/DwieDave/bquic/blob/main/docs/building.md). Windows isn't supported.
+Linux on arm64: passes the tests, but OpenSSL has to be built first, in a clone or fork of this repository. `tools/bquic-here.sh` begins with that. Windows isn't supported.
 
 ## More
 - [Connections](docs/connections.md): addresses, settings and limits
