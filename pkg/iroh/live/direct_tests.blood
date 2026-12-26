@@ -78,6 +78,14 @@ priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) ->
     Pair { a, b, ours: stream, theirs }
 }
 
+/// Where `conn` can go, and which of it is in use: relay first.
+priv fn ways(conn: iroh.Conn) -> Vec<(Option<std.sys.SocketAddr>, bool)> needs { iroh.Endpoint } fails { iroh.Error } {
+    let all: Vec<(Option<std.sys.SocketAddr>, bool)> = []
+    for p in iroh.Endpoint.paths(conn)? { if p.direct == .None { all.push((.None, p.in_use)) } }
+    for p in iroh.Endpoint.paths(conn)? { if p.direct != .None { all.push((p.direct, p.in_use)) } }
+    all
+}
+
 /// Both move, in either order. The addresses they moved to.
 priv fn both_move(p: Pair, ms: u64) -> (Option<std.sys.SocketAddr>, Option<std.sys.SocketAddr>) needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
     let first = both(p.a, p.b, ms, { _, e => e is .Moved { .. } })?
@@ -96,6 +104,7 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
         assert hear(p.a, p.b, p.ours, 3, 5_000)? == "two"
         assert both(p.a, p.b, 2_000, { _, e => e is .Moved { .. } })? == .None
         assert !Cable.has_been_at(iroh.Endpoint.address(p.a)?.direct[0])
+        assert ways(p.ours.conn)? == [(.None, true)] && ways(p.theirs.conn)? == [(.None, true)]
         iroh.Endpoint.trust(p.theirs.conn)
         let (to_b, to_a) = both_move(p, 5_000)?
         assert to_b == .Some(iroh.Endpoint.address(p.b)?.direct[0]) && to_a == .Some(iroh.Endpoint.address(p.a)?.direct[0])
@@ -103,6 +112,8 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
         say(p.theirs, "four")?
         assert hear(p.a, p.b, p.theirs, 5, 5_000)? == "three"
         assert hear(p.a, p.b, p.ours, 4, 5_000)? == "four"
+        // Both know the same, each from its side.
+        for (conn, to) in [(p.ours.conn, to_b), (p.theirs.conn, to_a)] { assert ways(conn)? == (if paths == 1 { [(to, true)] } else { [(.None, false), (to, true)] }) }
 
         // Cut with data under way. It arrives through the relay.
         Cable.cut(true)

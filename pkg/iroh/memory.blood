@@ -287,6 +287,10 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
         ConnStats { rtt_ns: 0, least_rtt_ns: 0, window: 0, under_way: 0, sent: 0, sent_bytes: 0, received: 0, received_bytes: 0, lost: 0, lost_bytes: 0, direct: .None, max_datagram: TEST_DATAGRAM }
     }
+    fn paths(conn: Conn) -> Vec<PathStatus> fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+        [PathStatus { direct: .None, rtt_ns: 0, in_use: true }]
+    }
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n =>
             let .Some(url) = n.ends[n.end(at)?].addr.relay else { return [] }

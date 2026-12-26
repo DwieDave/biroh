@@ -295,6 +295,8 @@ pub shareable service Endpoint {
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
     /// How a connection that is up is doing.
     fn stats(conn: Conn) -> ConnStats fails { Error };
+    /// Every path there is to the peer now.
+    fn paths(conn: Conn) -> Vec<PathStatus> fails { Error };
     /// How each relay is doing, ours first.
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error };
     /// The peer may know our addresses now, so that a connection it made through the relay finds a direct

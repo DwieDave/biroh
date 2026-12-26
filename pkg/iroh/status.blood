@@ -24,6 +24,17 @@ pub struct ConnStats {
     pub max_datagram: u64
 }
 
+/// One way to the peer that works.
+@derive(Copy, Eq, Show)
+pub struct PathStatus {
+    /// The peer's address there, or none for the relay.
+    pub direct: Option<std.sys.SocketAddr>
+    /// How long a packet and its answer take there, smoothed over the last ones.
+    pub rtt_ns: u64
+    /// What we send goes here. The others are kept in case it dies.
+    pub in_use: bool
+}
+
 /// A relay this endpoint has to do with: its own, those it could choose instead, and those its peers are on.
 @derive(Eq, Show)
 pub struct RelayStatus {

@@ -88,6 +88,7 @@ priv layer Broken: iroh.Endpoint {
     fn found(_at: iroh.Binding, _host: str, _addrs: Vec<str>) fails { iroh.Error } { fail .NotOpen }
     fn connect(_at: iroh.Binding, _to: iroh.EndpointAddr, _alpn: str) -> iroh.Conn fails { iroh.Error } { fail .NotOpen }
     fn stats(_conn: iroh.Conn) -> iroh.ConnStats fails { iroh.Error } { fail .NotOpen }
+    fn paths(_conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { iroh.Error } { fail .NotOpen }
     fn relays(_at: iroh.Binding) -> Vec<iroh.RelayStatus> fails { iroh.Error } { fail .NotOpen }
     fn close_conn(_conn: iroh.Conn, _code: u64, _reason: str) fails { iroh.Error } { fail .NotOpen }
     fn open(_conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { fail .NotOpen }
