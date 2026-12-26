@@ -30,7 +30,7 @@ test "an HTTP answer counts once it is all there" {
 }
 
 /// Runs `e` until `done`, for five seconds at most.
-priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 0
     for _ in 0..500 {
         if done(e) { return true }
@@ -40,7 +40,7 @@ priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { quic.Native, std.
 }
 
 /// `two` and `three` end the relays at these places.
-priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let start = std.sys.Clock.now()
     let up = go_on(mut e, { e => e.relay_up })?
     // Long before the dead ones are given up.
@@ -65,7 +65,7 @@ priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<b
 }
 
 test "one of several relays becomes ours at once, and another when that goes away" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
         let (up_two, up_three) = (std.sync.Channel.new<Up>(1), std.sync.Channel.new<Up>(1))
         defer std.sync.Channel.release(move up_two)
         defer std.sync.Channel.release(move up_three)
@@ -95,7 +95,7 @@ test "one of several relays becomes ours at once, and another when that goes awa
 }
 
 test "a relay and a list of relays do not go together, and a bad one in the list is refused" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let good = iroh.Relay { url: "http://127.0.0.1:1" }
         assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(good.clone()), relays: [good.clone()] })) == .Err(iroh.Error.Invalid { why: "either one relay or several to choose from" })
         assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relays: [good, iroh.Relay { url: "nonsense" }] })) is .Err(.Invalid { .. })

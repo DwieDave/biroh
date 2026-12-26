@@ -156,7 +156,7 @@ priv fn Link.blame(l: Link, fault: iroh.TunnelError, move broken: Broken) -> Bro
 }
 
 /// Closes the socket; the next step may dial again.
-priv fn Link.hang_up(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn Link.hang_up(mut l: Link, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let old = std.mem.replace(mut l.fd, .None)
     if move old is .Some(fd) {
         std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
@@ -167,7 +167,7 @@ priv fn Link.hang_up(mut l: Link, mut poller: std.sys.Poller) needs { quic.Nativ
     l.stage = .Waiting
 }
 
-priv fn Link.end_wire(mut l: Link) needs { quic.Native } {
+priv fn Link.end_wire(mut l: Link) needs { bquic.native.Native } {
     let old = try l.wire.pop_linear()
     if move old is .Ok(w) { w.close() }
     l.sealed.clear()
@@ -177,13 +177,13 @@ priv fn Link.end_wire(mut l: Link) needs { quic.Native } {
 /// Ends our side of every relay connection and waits until the relays have hung up too, for a second at most, however many
 /// there are. Hanging up at once would lose what they have not read yet: when packets for us are still unread, or come
 /// later, the system sends a reset, and the relay throws away what came before that, such as the goodbye of a connection.
-fn links_leave(mut links: Vec<Link>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn links_leave(mut links: Vec<Link>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { return } }
     links_gone(mut links, mut poller) ?? ()
     std.sys.Poll.close(mut poller) ?? ()
 }
 
-priv fn links_gone(mut links: Vec<Link>, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn links_gone(mut links: Vec<Link>, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let left: Vec<u64> = []
     for i in 0..links.len_linear() { if links[i].stage == .Ready && !links[i].is_page && (links[i].end_side(mut poller, i) ?? false) { left.push(i) } }
     let end = std.sys.Clock.now() + SECOND
@@ -203,7 +203,7 @@ priv fn links_gone(mut links: Vec<Link>, mut poller: std.sys.Poller) needs { qui
 }
 
 /// Sends what is left and then our end. Whether there is something to wait for.
-priv fn Link.end_side(mut l: Link, mut poller: std.sys.Poller, i: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
+priv fn Link.end_side(mut l: Link, mut poller: std.sys.Poller, i: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
     let more = link_push(mut l)?
     let .Some(fd) = l.fd else { return false }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
@@ -212,7 +212,7 @@ priv fn Link.end_side(mut l: Link, mut poller: std.sys.Poller, i: u64) -> bool n
 }
 
 /// After the poller named it: whether the relay is still there.
-priv fn Link.is_leaving(mut l: Link, mut poller: std.sys.Poller, token: std.sys.Token) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
+priv fn Link.is_leaving(mut l: Link, mut poller: std.sys.Poller, token: std.sys.Token) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { Broken, std.sys.IoError } {
     let sent = l.has_unsent() && !link_push(mut l)?
     let .Some(fd) = l.fd else { return false }
     if sent {
@@ -224,7 +224,7 @@ priv fn Link.is_leaving(mut l: Link, mut poller: std.sys.Poller, token: std.sys.
     n > 0
 }
 
-priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     l.hang_up(mut poller)
     let Link { fd, wire, .. } = move l
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
@@ -232,8 +232,8 @@ priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { quic.Native
 }
 
 /// Does what can be done now.
-priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [quic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random }
+priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [bquic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random }
 {
     let r = try l.try_step(mut poller, key, trusted, now, mut notes)
     if r is .Err(broken) {
@@ -259,8 +259,8 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
     }
 }
 
-priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [quic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
+priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [bquic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
 {
     if l.stage == .Waiting {
         if now < l.due { return }
@@ -329,8 +329,8 @@ priv fn link_found(mut l: Link, host: str, addrs: Vec<str>) {
     l.due = 0
 }
 
-priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [quic.ClientTlsCtx], now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
+priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.ClientTlsCtx], now: u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Broken }
 {
     l.named = false
     if l.homes.is_empty() { fail l.blame(.Unreachable { detail: "no address for its name" }, Broken { why: "no address for the relay ${l.url.host}" }) }
@@ -362,7 +362,7 @@ priv fn Link.has_unsent(l: Link) -> bool { l.sealed_at < l.sealed.len() }
 
 /// Moves what the WebSocket has to say into the wire, once the last of it is sent, so that a slow relay
 /// fills `ws`, whose backlog is limited.
-priv fn Link.seal(mut l: Link) needs { quic.Native } fails { Broken } {
+priv fn Link.seal(mut l: Link) needs { bquic.native.Native } fails { Broken } {
     if l.has_unsent() || l.wire.is_empty_linear() { return }
     l.sealed.clear()
     l.sealed_at = 0
@@ -376,7 +376,7 @@ priv fn Link.seal(mut l: Link) needs { quic.Native } fails { Broken } {
 }
 
 /// Sends what goes without waiting. Whether some is left, which has to wait for room.
-fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Broken } {
+fn link_push(mut l: Link) -> bool needs { bquic.native.Native, std.sys.Net } fails { Broken } {
     // Writing to a socket that is still connecting would end the process with SIGPIPE.
     if l.stage != .Upgrading && l.stage != .Ready { return false }
     l.seal()?
@@ -392,7 +392,7 @@ fn link_push(mut l: Link) -> bool needs { quic.Native, std.sys.Net } fails { Bro
     l.has_unsent()
 }
 
-priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Broken } {
+priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { Broken } {
     // While it connects, room is what says that it did.
     if l.stage != .Upgrading && l.stage != .Ready { return }
     let wants = link_push(mut l)?
@@ -404,7 +404,7 @@ priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { quic.Native,
     }
 }
 
-priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>) needs { quic.Native, std.sys.Net, std.sys.Random } fails { Broken } {
+priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { Broken } {
     let (raw, bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let events: Vec<http.WsEvent> = []
     for _ in 0..16 {

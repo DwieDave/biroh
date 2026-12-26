@@ -50,7 +50,7 @@ priv fn until_quiet(events: std.sync.Channel<iroh.Event>) {
 }
 
 test "what another task asks for is done while one waits" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live } {
         for by_work in [false, true] { asked_by_others(by_work)? }
     }
 }
@@ -93,7 +93,7 @@ priv fn asked_by_others(by_work: bool) needs { iroh.Endpoint, std.sys.Poll, std.
 }
 
 test "an app's socket and the endpoint end the same wait" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
         let a = bind_as(0x33, config)?
         let b = bind_as(0x77, config)?
@@ -142,7 +142,7 @@ test "an app's socket and the endpoint end the same wait" {
 
 /// Runs both until the relay has `count` guests, and `a` said whether it is there.
 priv fn until_guests(mut relay: RelayServer, a: iroh.Binding, mut poller: std.sys.Poller, count: u64) -> bool
-    needs { iroh.Endpoint, quic.Native, Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error }
+    needs { iroh.Endpoint, bquic.native.Native, Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error }
 {
     let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
     let told = false
@@ -156,7 +156,7 @@ priv fn until_guests(mut relay: RelayServer, a: iroh.Binding, mut poller: std.sy
 }
 
 test "whoever drives the endpoint hangs up a relay that was changed, and comes back to it" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
         let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) })?
         defer relay.close()
         let to = iroh.Relay { url: "http://${relay.addr.text()}" }
@@ -182,7 +182,7 @@ priv fn work_once(at: iroh.Binding, mut poller: std.sys.Poller, mut told: Vec<ir
 }
 
 test "a direct connection lives while the relay's name is being looked up, and the answer brings the relay" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None), Live } {
         let probe = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) })?
         let port = probe.addr.port()
         probe.close()
@@ -222,7 +222,7 @@ test "a direct connection lives while the relay's name is being looked up, and t
 }
 
 test "streams nobody reads do not hold up the others" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
         let a = bind_as(0x33, config)?
         let b = bind_as(0x77, config)?
@@ -248,7 +248,7 @@ test "streams nobody reads do not hold up the others" {
 }
 
 test "a stream that was read fast holds no more than another once nobody reads it" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
         let a = bind_as(0x33, config)?
         let b = bind_as(0x77, config)?
@@ -279,7 +279,7 @@ test "a stream that was read fast holds no more than another once nobody reads i
 }
 
 test "a peer without our protocol is told apart from one that is not there" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
         let b = bind_as(0x77, iroh.Config { alpns: ["other/1"], listen: [std.sys.SocketAddr.localhost(0)] })?
         let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?

@@ -22,7 +22,7 @@ priv fn status_seen(a: iroh.wait.Node, b: iroh.wait.Node) -> (Vec<iroh.RelayStat
 }
 
 test "an endpoint says how its relays and its connections are doing" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -52,7 +52,7 @@ test "an endpoint says how its relays and its connections are doing" {
 }
 
 test "why a relay does not take us stands there until it does" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1" }) })?
         let _ = wait_for(at, { e => e is .RelayFailed { .. } })?
         let relays = iroh.Endpoint.relays(at)?

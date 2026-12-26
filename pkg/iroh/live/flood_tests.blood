@@ -1,16 +1,16 @@
 /// What strangers can do to an endpoint with first packets alone.
 namespace iroh.live
 
-priv struct Stranger { id: quic.ConnectionId, packet: std.bytes.Bytes }
+priv struct Stranger { id: bquic.wire.ConnectionId, packet: std.bytes.Bytes }
 
 /// `count` strangers each send `b` a first packet, and again until it is answered: a busy machine loses packets
 /// even to itself. How many of them were asked to prove their address.
 priv fn flood(b: iroh.Binding, count: u64) -> u64
-    needs { std.sys.Host, quic.Native, iroh.Endpoint } fails { iroh.Error, quic.Error, std.sys.IoError }
+    needs { std.sys.Host, bquic.native.Native, iroh.Endpoint } fails { iroh.Error, bquic.Error, std.sys.IoError }
 {
     let to = iroh.Endpoint.address(b)?
     let far = to.direct[0]
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), to.id.to_bytes())?
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), to.id.to_bytes())?
     defer tls.close()
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
@@ -20,7 +20,7 @@ priv fn flood(b: iroh.Binding, count: u64) -> u64
     let got = std.bytes.Bytes.new()
     let waiting: Vec<Stranger> = []
     for i in 0..count {
-        let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), near, far, std.sys.Clock.now())?
+        let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), near, far, std.sys.Clock.now())?
         let packet = std.bytes.Bytes.new()
         let wrote = try c.write_packet(mut packet, std.sys.Clock.now())
         let ids = c.local_scids()
@@ -40,7 +40,7 @@ priv fn flood(b: iroh.Binding, count: u64) -> u64
             loop {
                 got.clear()
                 if (try std.sys.Net.recv_from(fd, mut got, 2_048)) is .Err(_) { break }
-                let .Ok(head) = try quic.parse_packet_header(got.view_of(), 16) else { continue() }
+                let .Ok(head) = try bquic.wire.parse_packet_header(got.view_of(), bquic.CID_LEN) else { continue() }
                 let .Some(k) = waiting.find_index({ s => s.id == head.dcid }) else { continue() }
                 if head.kind is .Retry { asked += 1 }
                 let _ = waiting.try_remove(k)
@@ -87,14 +87,14 @@ priv layer QuietNet: std.sys.Net needs { std.sys.Net, Quiet } {
 }
 
 test "of many first packets at once every one is answered, and the first time it comes" {
-    provide { std.sys.Host, quic.Native, Quiet.Kept } { provide { QuietNet } { provide { Live } {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } { provide { Live } {
         let at = bind_as(0x77, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
         let to = iroh.Endpoint.address(at)?
-        let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), to.id.to_bytes())?
+        let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), to.id.to_bytes())?
         defer tls.close()
-        let waiting: Vec<quic.ConnectionId> = []
+        let waiting: Vec<bquic.wire.ConnectionId> = []
         for _ in 0..64 {
-            let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6000), to.direct[0], std.sys.Clock.now())?
+            let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6000), to.direct[0], std.sys.Clock.now())?
             defer c.destroy()
             let packet = std.bytes.Bytes.new()
             let _ = c.write_packet(mut packet, std.sys.Clock.now())?
@@ -105,7 +105,7 @@ test "of many first packets at once every one is answered, and the first time it
         let _ = iroh.Endpoint.next(at, 0)?
         let asked: u64 = 0
         for packet in Quiet.all_sent() {
-            let head = quic.parse_packet_header(packet.view_of(), 16)?
+            let head = bquic.wire.parse_packet_header(packet.view_of(), bquic.CID_LEN)?
             if waiting.find_index({ id => id == head.dcid }) is .Some(k) {
                 let _ = waiting.try_remove(k)
                 if head.kind is .Retry { asked += 1 }
@@ -117,7 +117,7 @@ test "of many first packets at once every one is answered, and the first time it
 }
 
 /// Whether a dial comes up after such a flood.
-priv fn is_reached_after(count: u64) -> bool needs { std.sys.Host, quic.Native, iroh.Endpoint } fails { iroh.Error, quic.Error, std.sys.IoError } {
+priv fn is_reached_after(count: u64) -> bool needs { std.sys.Host, bquic.native.Native, iroh.Endpoint } fails { iroh.Error, bquic.Error, std.sys.IoError } {
     let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
     let a = bind_as(0x33, config)?
     let b = bind_as(0x77, config)?
@@ -130,14 +130,14 @@ priv fn is_reached_after(count: u64) -> bool needs { std.sys.Host, quic.Native, 
 }
 
 test "first packets alone do not keep a device from being reached" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         assert is_reached_after(100)?
         assert is_reached_after(MAX_LINES)?
     }
 }
 
 test "iroh reaches us while strangers hold the places for first packets" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
         defer iroh.Endpoint.close(at) ?? ()
         // All but those with a place, so iroh, from the same host and just as unknown, is asked as well.
@@ -151,10 +151,10 @@ test "this machine is known in every dress" {
 }
 
 /// Fills `e` with first packets of `hosts` senders that proved their address and then say nothing.
-priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, quic.Native } fails { quic.Error, std.Malformed } {
+priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
     let near = std.sys.SocketAddr.localhost(4000)
     let seed: [u8; 32] = [5u8; 32]
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [NET.clone()]), e.key.id().to_bytes())?
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, [NET.clone()]), e.key.id().to_bytes())?
     defer tls.close()
     let raw: u64 = 1000
     for h in 0..hosts {
@@ -163,13 +163,13 @@ priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, quic.Native } fails {
             let far = std.sys.SocketAddr.parse("[2001:db8:0:$h::1]:${5000 + k}")?
             if !End.has_room(e, .None, far, true) { continue }
             let now = std.sys.Clock.now()
-            let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+            let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
             let packet = std.bytes.Bytes.new()
             let wrote = try c.write_packet(mut packet, now)
             c.destroy()
             let _ = wrote?
-            let head = quic.parse_packet_header(packet, CID_LEN)?
-            let s = quic.Connection.server_with_tls(e.tls, packet, transport(iroh.Config { alpns: [] }), near, far, now)?
+            let head = bquic.wire.parse_packet_header(packet, CID_LEN) catch { _ => fail bquic.Error.ProtocolError { detail: "" } }
+            let s = bquic.Connection.server_with_tls(e.tls, packet, transport(iroh.Config { alpns: [] }), near, far, now)?
             raw += 1
             End.accept(mut e, move s, head.dcid, .None, 0, near, far, true, raw, now)
         }
@@ -177,7 +177,7 @@ priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, quic.Native } fails {
 }
 
 /// Whether a stranger with an address of its own, and one on the relay, may still begin.
-priv fn is_open(mut e: End) -> (bool, bool) needs { std.sys.Host, quic.Native } fails { quic.Error, std.Malformed } {
+priv fn is_open(mut e: End) -> (bool, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
     fill(mut e, 9)?
     let few = End.has_room(e, .None, std.sys.SocketAddr.parse("192.0.2.1:7")?, true)
     fill(mut e, 16)?
@@ -186,14 +186,14 @@ priv fn is_open(mut e: End) -> (bool, bool) needs { std.sys.Host, quic.Native } 
     (few && direct, relayed)
 }
 
-priv fn measure(move e: End) -> Option<(bool, bool)> needs { std.sys.Host, quic.Native } {
+priv fn measure(move e: End) -> Option<(bool, bool)> needs { std.sys.Host, bquic.native.Native } {
     let r: Option<(bool, bool)> = try is_open(mut e)
     end_close(move e, std.sys.Clock.now())
     r
 }
 
 test "one home with ipv6 does not keep everybody out" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
@@ -203,14 +203,14 @@ test "one home with ipv6 does not keep everybody out" {
 }
 
 /// Whether a peer that finishes its handshake has a connection before anything else is looked at.
-priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, quic.Native } fails { quic.Error, std.sys.IoError } {
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
     defer tls.close()
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     let (near, far) = (std.sys.SocketAddr.localhost(4000), std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?))
-    let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, std.sys.Clock.now())?
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, std.sys.Clock.now())?
     defer c.destroy()
     let (count, until) = (0u64, std.sys.Clock.now() + 5_000_000_000)
     let packet = std.bytes.Bytes.new()
@@ -227,7 +227,7 @@ priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, quic.Native } fa
 }
 
 test "who finished a handshake has its place before the next packet is looked at" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -239,11 +239,11 @@ test "who finished a handshake has its place before the next packet is looked at
 
 /// Through which relay a peer is answered when its first packet came by the first, then its second broken by another, and
 /// then whole by that one.
-priv fn answered_by(mut e: End) -> Vec<u64> needs { std.sys.Host, quic.Native } fails { quic.Error } {
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+priv fn answered_by(mut e: End) -> Vec<u64> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
     defer tls.close()
     let now = std.sys.Clock.now() - 100 * MILLI
-    let c = quic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), made_up(9), made_up(0), now)?
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), made_up(9), made_up(0), now)?
     defer c.destroy()
     let (first, second) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let _ = c.write_packet(mut first, now)?
@@ -260,7 +260,7 @@ priv fn answered_by(mut e: End) -> Vec<u64> needs { std.sys.Host, quic.Native } 
 }
 
 test "a relay cannot draw a connection to itself with a packet that is not the peer's" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()] }, 1)?

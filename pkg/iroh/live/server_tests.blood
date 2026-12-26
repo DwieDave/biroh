@@ -32,12 +32,12 @@ priv linear struct Raw { fd: std.os.Fd, wire: Wire, out: std.bytes.Bytes, ws: ht
 /// Where these clients find `relay`.
 priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { "http" } else { "https" }}://${relay.addr.text()}" }
 
-priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { quic.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
+priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
     let at = relay.addr
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
     let url = iroh.RelayUrl.parse(url_of(relay))?
-    let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    let none: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     defer distrust(move none)
     let wire = Wire.new(url, .Some(pin), .None, none.view_linear()) catch { Broken { why } => fail iroh.Error.Invalid { why: why.clone() } }
     errdefer wire.close()
@@ -50,14 +50,14 @@ priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { quic.Nat
     Raw { fd: move fd, wire: move wire, out: std.bytes.Bytes.new(), ws, heard: [], packets: [], bytes: 0, asked: false, owed: 0, deaf: false, over: false }
 }
 
-priv fn raw_close(move r: Raw) needs { quic.Native, std.sys.Net } {
+priv fn raw_close(move r: Raw) needs { bquic.native.Native, std.sys.Net } {
     let Raw { fd, wire, .. } = move r
     wire.close()
     std.sys.Net.close_quiet(move fd)
 }
 
 /// Sends what is queued, and with `listen` takes in what is there.
-priv fn Raw.turn(mut r: Raw, listen: bool) needs { quic.Native, std.sys.Net } {
+priv fn Raw.turn(mut r: Raw, listen: bool) needs { bquic.native.Native, std.sys.Net } {
     loop {
         if r.out.is_empty() {
             r.ws.consume_tx(r.wire.write(r.ws.tx_view()) ?? 0)
@@ -91,7 +91,7 @@ priv fn Raw.mark(mut r: Raw) { if !r.deaf && !r.over && (try r.ws.send_ping(b"",
 
 /// Runs the relay and these clients until `done`. False when that takes ten seconds, which only a failure does.
 priv fn until(mut relay: RelayServer, mut all: Vec<Raw>, done: |RelayServer, Vec<Raw>| -> bool) -> bool
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
     let end = std.sys.Clock.now() + 10 * SECOND
     while std.sys.Clock.now() < end {
@@ -122,7 +122,7 @@ priv fn inside(relay: RelayServer, seed: u8) -> u64 {
 
 /// Runs the relay and these clients until all that was said is handled and has arrived. After the first round the
 /// relay has read everything; the second brings what it then sent to others.
-priv fn run(mut relay: RelayServer, mut all: Vec<Raw>) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error } {
+priv fn run(mut relay: RelayServer, mut all: Vec<Raw>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error } {
     for _ in 0..2 {
         for i in 0..all.len_linear() { all[i].mark() }
         assert until(mut relay, mut all) { _, all => is_settled(all) }?
@@ -148,11 +148,11 @@ priv fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Er
     r.put(message)?
 }
 
-priv fn raw_close_all(move all: Vec<Raw>) needs { quic.Native, std.sys.Net } { std.Vec.drain_with(move all) { move r => raw_close(move r) } }
+priv fn raw_close_all(move all: Vec<Raw>) needs { bquic.native.Native, std.sys.Net } { std.Vec.drain_with(move all) { move r => raw_close(move r) } }
 
 /// Clients of these seeds, all logged in.
 priv fn guests(mut relay: RelayServer, seeds: Vec<u8>, token: Option<str>) -> Vec<Raw>
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound }
 {
     let all: Vec<Raw> = Vec.new_linear()
     errdefer raw_close_all(move all)
@@ -179,7 +179,7 @@ priv fn is_packet_from(f: iroh.RelayFrame, seed: u8) -> bool { f is .Packets { f
 /// What an HTTP client that sends `request` gets back, up to the first frame when it is an upgrade. The `rest` goes
 /// out once the relay has the request, and has not answered it.
 priv fn ask(mut relay: RelayServer, request: str, rest: str) -> str
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.Malformed }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.Malformed }
 {
     let fd = std.sys.Net.connect(relay.addr, .None)?
     defer std.sys.Net.close_quiet(move fd)
@@ -205,7 +205,7 @@ priv fn ask(mut relay: RelayServer, request: str, rest: str) -> str
 }
 
 test "nobody gets in unless they are listed or bring the token" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19)], .Some("secret")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19)], .Some("secret")) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -222,7 +222,7 @@ test "nobody gets in unless they are listed or bring the token" {
         let yes: Vec<iroh.RelayFrame> = [.Confirmed]
         assert all[2].news() == yes && all[3].news() == yes
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -236,7 +236,7 @@ test "nobody gets in unless they are listed or bring the token" {
 }
 
 test "a login for another relay, or with somebody else's signature, is turned away" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x33)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19), id_of(0x33)], .None) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -265,7 +265,7 @@ test "a login for another relay, or with somebody else's signature, is turned aw
 }
 
 test "packets go to the newest connection of an id, and who leaves is announced" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         // Two connections of 0x33.
@@ -301,7 +301,7 @@ test "packets go to the newest connection of an id, and who leaves is announced"
 }
 
 test "a client that stops reading loses packets and holds up nobody" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all = guests(mut relay, [0x19, 0x33, 0x42], .Some("t"))?
@@ -335,7 +335,7 @@ test "a client that stops reading loses packets and holds up nobody" {
 }
 
 test "a relay lets go of clients that do not log in or fell silent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
@@ -362,7 +362,7 @@ test "a relay lets go of clients that do not log in or fell silent" {
 }
 
 test "a relay takes only so many clients" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let config = plain()
         config.max_clients = 2
         let relay = RelayServer.bind(config)?
@@ -387,7 +387,7 @@ test "a relay takes only so many clients" {
 }
 
 test "one endpoint cannot take all the places at a relay" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
         let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
         defer relay.close()
         let all = guests(mut relay, [0x19, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19, 0x19], .None)?
@@ -401,7 +401,7 @@ test "one endpoint cannot take all the places at a relay" {
 }
 
 test "those who do not log in keep nobody out" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19)], .None) } {
         let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
         defer relay.close()
         let all = guests(mut relay, [0x19], .None)?
@@ -428,7 +428,7 @@ test "those who do not log in keep nobody out" {
 }
 
 test "a relay answers what is not a client in plain HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let tail = " HTTP/1.1\r\nHost: x\r\n"
@@ -462,7 +462,7 @@ priv layer Moody: Admission {
 }
 
 test "requests for other pages are answered by who admits, and who may not stay is let go at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Moody } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Moody } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let all = guests(mut relay, [1], .None)?
@@ -483,7 +483,7 @@ test "requests for other pages are answered by who admits, and who may not stay 
 }
 
 test "only a relay with a certificate serves other machines" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let open = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.unspecified(0) })
         match move open {
             .Ok(relay) => {
@@ -500,7 +500,7 @@ priv struct Up { relay: std.sys.SocketAddr, reflector: Option<std.sys.SocketAddr
 
 /// Serves until `stop`. Closes `up` when it cannot.
 priv fn serve(tls: bool, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Admission }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Admission }
 {
     defer std.sync.Channel.close(up)
     let config = if tls { https() } else { plain() }
@@ -520,7 +520,7 @@ priv fn https() -> RelayServerConfig needs { std.sys.Fs } {
 }
 
 /// Our endpoint and iroh's talk through the relay at `url`, whose CA is in the file `ca`.
-priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { Missing, std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
     let relay = iroh.Relay { url: url.clone(), ca_sha256: .Some(pin) }
@@ -562,7 +562,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, quic.Native,
 }
 
 test "our endpoints and iroh's talk through our https relay, in every combination" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
         let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
@@ -583,7 +583,7 @@ priv layer Homes(all: Vec<str>): std.sys.Dns {
 
 /// Serves on `port` of this machine as `http://localhost` until `stop`.
 priv fn serve_named(port: u16, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission }
 {
     defer std.sync.Channel.close(up)
     let bound = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(port), urls: ["http://localhost:$port"] })
@@ -594,7 +594,7 @@ priv fn serve_named(port: u16, up: std.sync.Channel<Up>, stop: std.sync.Atomic<b
 }
 
 /// How long it takes to get in at a relay on 127.0.0.1 whose name has these addresses.
-priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, quic.Native, std.tasks.Tasks, Admission } fails { Missing, iroh.Error, std.sync.ChannelClosed } {
+priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { Missing, iroh.Error, std.sync.ChannelClosed } {
     let probe = RelayServer.bind(plain())?
     let port = probe.addr.port()
     probe.close()
@@ -619,7 +619,7 @@ priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, quic.Native, 
 }
 
 test "a relay whose name has several addresses is found at the one that answers" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
         // Nobody listens at ::1, which refuses at once.
         for names in ["127.0.0.1", "::1 127.0.0.1", "::1 ::1 127.0.0.1", "127.0.0.1 ::1"] { assert time_to_get_in(names.split(" "))? < SECOND }
         // On a Mac nothing at all comes back from 127.0.0.2.
@@ -628,7 +628,7 @@ test "a relay whose name has several addresses is found at the one that answers"
 }
 
 test "an id that logs in many times at once still has four places" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19), id_of(0x20)], .None) } {
         let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 8 })?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -652,7 +652,7 @@ test "an id that logs in many times at once still has four places" {
 }
 
 test "waves of logins of one id leave the others where they are" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([id_of(0x19), id_of(0x20), id_of(0x21)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19), id_of(0x20), id_of(0x21)], .None) } {
         let relay = RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.localhost(0), max_clients: 6 })?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -675,7 +675,7 @@ test "waves of logins of one id leave the others where they are" {
 }
 
 test "a connection is in one job at a time, and one that failed comes back whole for the relay to end" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
         let relay = RelayServer.bind(https())?
         defer relay.close()
         let all: Vec<Raw> = Vec.new_linear()
@@ -720,7 +720,7 @@ test "a connection is in one job at a time, and one that failed comes back whole
 }
 
 test "with TLS packets arrive whole and in order, whichever threads carry them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let relay = RelayServer.bind(https())?
         defer relay.close()
         let all = guests(mut relay, [1, 2, 3, 4, 5, 6], .Some("t"))?
@@ -751,7 +751,7 @@ test "with TLS packets arrive whole and in order, whichever threads carry them" 
 }
 
 test "who asks for new keys again and again has to go, logged in or not" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Admission.Listed([], .Some("t")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let relay = RelayServer.bind(https())?
         defer relay.close()
         for member in [false, true] {
@@ -774,7 +774,7 @@ test "who asks for new keys again and again has to go, logged in or not" {
 /// Has the relay and these endpoints work, a second of the test's clock each time, and counts how often each
 /// heard that another has its key.
 priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) -> Vec<u64>
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint } fails { iroh.Error }
 {
     let times: Vec<u64> = []
     for _ in ends { times.push(0) }
@@ -789,7 +789,7 @@ priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) ->
 }
 
 test "two endpoints with one key take turns at the relay ever more slowly, and one that comes back is not taken for two" {
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
         provide { WarpClock } {
             provide { Live } {
                 let relay = RelayServer.bind(plain())?

@@ -3,7 +3,7 @@ namespace iroh.live
 priv const ORIGIN: str = "irohdns.example"
 
 /// Both sides with iroh, by the id alone, over HTTP or a name server. True as for `dial` with the Rust peer.
-priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let .Some(path) = peer_path() else { return true }
     let server = spawn(path, ["lookup"])?
     defer server.abort()
@@ -62,11 +62,11 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, quic.Native, std
 }
 
 test "finds an iroh endpoint by its id, and is found, through iroh's own server over HTTP" {
-    provide { std.sys.Host, quic.Native } { assert iroh_found(false)? }
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_found(false)? }
 }
 
 test "finds an iroh endpoint by its id, and is found, through iroh's own name server" {
-    provide { std.sys.Host, quic.Native } { assert iroh_found(true)? }
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_found(true)? }
 }
 
 priv fn reply_of(status: u16, body: Vec<u8>) -> http.Reply { http.Reply { status, headers: "", body: body.clone() } }
@@ -74,7 +74,7 @@ priv fn reply_of(status: u16, body: Vec<u8>) -> http.Reply { http.Reply { status
 priv fn found_by(url: str) -> iroh.Config { iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: url.clone(), direct: true }) } }
 
 test "a server that takes no records is told once, and asked again later each time" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
@@ -114,7 +114,7 @@ test "a server that takes no records is told once, and asked again later each ti
 priv enum Change { GivenUp, Away, SeenAt(std.sys.SocketAddr), Network }
 
 /// Whether an endpoint has something to tell its lookup server at once, and what, after its relay was up and `change` happened.
-priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointAddr>) needs { std.sys.Host, quic.Native } fails { iroh.Error } {
+priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointAddr>) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let config = found_by("http://127.0.0.1:1/pkarr")
@@ -143,7 +143,7 @@ priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointA
 }
 
 test "the lookup server hears at once that a relay was given up, or that somebody sees us elsewhere" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let none = iroh.EndpointAddr { id: id_of(0x33) }
         // Without anything left, too: what it has would name the old relay.
         assert told_after(false, .GivenUp)? == (true, .Some(none))
@@ -160,7 +160,7 @@ test "the lookup server hears at once that a relay was given up, or that somebod
 }
 
 /// What the app hears when a lookup server gives `reply` for the endpoint with seed 0x77.
-priv fn told_of(reply: Result<http.Reply, str>) -> (Vec<iroh.Event>, u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn told_of(reply: Result<http.Reply, str>) -> (Vec<iroh.Event>, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let e = end_bind(key, found_by("http://127.0.0.1:1/pkarr"), 1)?
@@ -185,7 +185,7 @@ priv fn record(seed: u8) -> Vec<u8> fails { std.Malformed } {
 }
 
 test "a dial by id ends when nobody knows the peer, and believes only what the peer signed" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         assert told_of(.Ok(reply_of(404, [])))? == (lost("nobody knows where it is"), 0)
         assert told_of(.Err("refused"))? == (lost("refused"), 0)
 

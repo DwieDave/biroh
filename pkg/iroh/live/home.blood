@@ -41,7 +41,7 @@ priv fn nearest(took: Vec<u64>, before: Vec<u64>, at: Option<u64>) -> Option<u64
 }
 
 /// Does what is due. Whoever has one relay measures nothing.
-fn End.survey_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
+fn End.survey_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net } {
     if e.ours.len() < 2 { return }
     if !e.survey.asking.is_empty() {
         if now >= e.survey.due { e.end_survey(now) }
@@ -60,7 +60,7 @@ fn End.survey_tick(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
 }
 
 /// The relay behind link `via` answered, or did not. False when nobody asked it for the survey.
-fn End.take_survey(mut e: End, via: u64, took: Result<u64, str>, now: u64) -> bool needs { quic.Native, std.sys.Net } {
+fn End.take_survey(mut e: End, via: u64, took: Result<u64, str>, now: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
     let .Some(k) = e.survey.asking.find_index({ a => a.0 == via }) else { return false }
     let i = e.survey.asking[k].1
     e.survey.asking.retain() { a => a.0 != via }
@@ -76,7 +76,7 @@ fn End.take_survey(mut e: End, via: u64, took: Result<u64, str>, now: u64) -> bo
     true
 }
 
-priv fn End.end_survey(mut e: End, now: u64) needs { quic.Native, std.sys.Net } {
+priv fn End.end_survey(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net } {
     e.survey.asking = []
     e.survey.due = e.survey.began + SURVEY_NS
     let next = nearest(e.survey.took, e.survey.before, e.survey.at)
@@ -93,7 +93,7 @@ priv fn End.end_survey(mut e: End, now: u64) needs { quic.Native, std.sys.Net } 
 fn End.look_around(mut e: End) { if e.survey.asking.is_empty() { e.survey.due = std.num.min(e.survey.due, e.survey.began + REST_NS) } }
 
 /// Relay `i` is ours now. The one before stays as long as a connection goes through it.
-priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net } {
+priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
     e.survey.at = .Some(i)
     let had = try e.link_to(e.ours[i].url, now)
     let .Ok(raw) = had else { return }

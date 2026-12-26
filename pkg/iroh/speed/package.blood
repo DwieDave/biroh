@@ -6,6 +6,8 @@ Package {
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
         Dep { name: "iroh.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
+        Dep { name: "bquic", allow_ffi: true }
+        Dep { name: "bquic.wire", allow_ffi: true }
+        Dep { name: "bquic.native", allow_ffi: true }
     ]
 }

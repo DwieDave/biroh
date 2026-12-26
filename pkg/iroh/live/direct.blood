@@ -70,7 +70,7 @@ priv fn own_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.owns.view_lin
 /// Opens a socket for each address that lines are on directly, and closes those no line needs any more: two lines may be
 /// on one address, and the system gives that socket the packets of both. Only where probes watch the path, and only for
 /// a peer our app trusts. Without one the socket for everyone does it all.
-priv fn plug(mut e: End, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn plug(mut e: End, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let old = std.mem.replace(mut e.owns, Vec.new_linear())
     std.Vec.drain_with(move old) { move o =>
         let Own { to, fd, broken, stale } = move o
@@ -92,7 +92,7 @@ priv fn plug(mut e: End, mut poller: std.sys.Poller) needs { quic.Native, std.sy
         let .Some(s) = sock_for(e, to) else { continue }
         let own = Own { to, fd: Vec.new_linear(), broken: false, stale: false }
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
-            let made = quic.beside(e.socks.view_linear()[s].fd, to)
+            let made = bquic.beside(e.socks.view_linear()[s].fd, to)
             if move made is .Some(fd) {
                 let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: OWN }, std.sys.Interest.of(.Readable))
                 if watched.is_ok() { own.fd.push_linear(move fd) } else { std.sys.Net.close_quiet(move fd) }
@@ -122,7 +122,7 @@ fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     addrs
 }
 
-priv fn send_offer(mut e: End, i: u64) needs { quic.Native, std.sys.Net } {
+priv fn send_offer(mut e: End, i: u64) needs { bquic.native.Native, std.sys.Net } {
     let message = iroh.Offer { key: e.lines[i].punch.key, addrs: all_addrs(e) }.encode()
     e.lines[i].quic.send_datagram(message.view_of()) ?? ()
 }
@@ -165,7 +165,7 @@ priv fn probe_all(mut e: End, i: u64) needs { std.sys.Net } {
 }
 
 /// Takes a probe that came from `from`. False when the packet is none.
-priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64) -> bool needs { quic.Native, std.sys.Net } {
+priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
     let .Some(tag) = iroh.Probe.tag(packet) else { return false }
     let .Some(i) = e.lines.view_linear().find_index({ l => l.punch.key.tag == tag }) else { return true }
     let read = try iroh.Probe.decode(packet, e.lines[i].punch.key)
@@ -190,7 +190,7 @@ priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64)
 }
 
 /// Has line `i` move from the relay to `to`, if it is ours to move. QUIC tests that path first.
-priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { quic.Native } {
+priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
     if e.lines[i].incoming || e.lines[i].route != .Relayed || e.lines[i].punch.moving { return }
     let .Some(s) = sock_for(e, to) else { return }
     let near = e.socks.view_linear()[s].near
@@ -202,7 +202,7 @@ priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { 
 }
 
 /// Does what is due for line `i`, which is up.
-priv fn punch_tick(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net } {
+priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
     if now < e.lines[i].punch.at { return }
     if e.socks.is_empty_linear() || e.lines[i].quic.max_datagram_size() == 0 {
         e.lines[i].punch.at = NEVER
@@ -255,7 +255,7 @@ priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
 }
 
 /// Notices that QUIC has moved line `i`, on whichever side.
-priv fn settle(mut e: End, i: u64, now: u64) needs { quic.Native } {
+priv fn settle(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     let .Some(far) = e.lines[i].quic.remote_addr() else { return }
     let route: Route = if far == made_up(e.lines[i].raw) { .Relayed } else { .Direct(far) }
     if route == e.lines[i].route { return }

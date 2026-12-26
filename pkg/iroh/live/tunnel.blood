@@ -7,7 +7,7 @@ pub const TUNNEL_HEAD_MAX: u64 = 32_768
 
 pub linear struct Tunnel {
     /// Empty, or the one TLS connection with the proxy.
-    priv tls: Vec<quic.TlsPipe>,
+    priv tls: Vec<bquic.TlsPipe>,
     /// Plain bytes the socket has not been given yet: the request, later what `send` took.
     priv tx: std.bytes.Bytes,
     /// The proxy's answer as far as it came; empty again once the tunnel is open.
@@ -15,15 +15,15 @@ pub linear struct Tunnel {
     priv open: bool,
 }
 
-pub fn Tunnel.new(first: str, move tls: Vec<quic.TlsPipe>) -> Tunnel {
+pub fn Tunnel.new(first: str, move tls: Vec<bquic.TlsPipe>) -> Tunnel {
     let tx = std.bytes.Bytes.new()
     tx.push_str(first)
     Tunnel { tls, tx, head: std.bytes.Bytes.new(), open: false }
 }
 
-pub fn Tunnel.close(move t: Tunnel) needs { quic.Native } {
+pub fn Tunnel.close(move t: Tunnel) needs { bquic.native.Native } {
     let Tunnel { tls, .. } = move t
-    Vec.drain_with(move tls) { move p => quic.TlsPipe.close(move p) }
+    Vec.drain_with(move tls) { move p => bquic.TlsPipe.close(move p) }
 }
 
 pub fn Tunnel.is_open(t: Tunnel) -> bool { t.open }
@@ -34,7 +34,7 @@ pub fn Tunnel.send(mut t: Tunnel, bytes: [u8]) -> u64 {
     bytes.len()
 }
 
-pub fn Tunnel.outgoing(mut t: Tunnel, mut out: std.bytes.Bytes) needs { quic.Native } fails { iroh.TunnelError } {
+pub fn Tunnel.outgoing(mut t: Tunnel, mut out: std.bytes.Bytes) needs { bquic.native.Native } fails { iroh.TunnelError } {
     let took = if t.tls.is_empty_linear() {
         out.push_bytes(t.tx)
         t.tx.len()
@@ -44,7 +44,7 @@ pub fn Tunnel.outgoing(mut t: Tunnel, mut out: std.bytes.Bytes) needs { quic.Nat
     t.tx.consume(took)
 }
 
-pub fn Tunnel.incoming(mut t: Tunnel, raw: [u8], mut got: std.bytes.Bytes) -> bool needs { quic.Native } fails { iroh.TunnelError } {
+pub fn Tunnel.incoming(mut t: Tunnel, raw: [u8], mut got: std.bytes.Bytes) -> bool needs { bquic.native.Native } fails { iroh.TunnelError } {
     if t.tls.is_empty_linear() {
         t.take(raw, mut got)?
         return false
@@ -106,9 +106,9 @@ priv fn status_of(line: [u8]) -> u16 fails { iroh.TunnelError } {
     status
 }
 
-priv fn tls_error(e: quic.Error) -> iroh.TunnelError {
+priv fn tls_error(e: bquic.Error) -> iroh.TunnelError {
     match e {
-        quic.Error.TlsError { detail } => iroh.TunnelError.Tls { detail: detail.clone() },
+        bquic.Error.TlsError { detail } => iroh.TunnelError.Tls { detail: detail.clone() },
         _ => iroh.TunnelError.Tls { detail: "$e" },
     }
 }

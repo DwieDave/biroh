@@ -1,7 +1,7 @@
 namespace iroh.live
 
 test "the preset names the servers that iroh's has, and is taken" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let c = iroh.Config.n0(["x"])
         let urls: Vec<str> = []
         for r in c.relays { urls.push(iroh.RelayUrl.parse(r.url)?.text()) }
@@ -18,7 +18,7 @@ test "the preset names the servers that iroh's has, and is taken" {
 }
 
 /// Two endpoints with keys made for this meet through number zero's servers, by id.
-priv fn meets_at_n0() -> str needs { std.sys.Host, quic.Native } fails { iroh.Error, std.os.Errno, Missing } {
+priv fn meets_at_n0() -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.os.Errno, Missing } {
     provide { Live } {
         let (near, far) = (iroh.SecretKey.generate()?, iroh.SecretKey.generate()?)
         defer near.wipe()
@@ -45,7 +45,7 @@ priv fn meets_at_n0() -> str needs { std.sys.Host, quic.Native } fails { iroh.Er
 }
 
 test "two endpoints meet through number zero's servers, if IROH_N0 asks for it" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let asked = std.sys.Env.var("IROH_N0") == .Some("1")
         let said = if asked { meets_at_n0()? } else { "met" }
         assert said == "met"

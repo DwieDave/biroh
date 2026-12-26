@@ -16,55 +16,55 @@ pub linear struct Wire {
     /// Lists, because an Option's payload cannot be changed in place.
     priv tunnel: Vec<Tunnel>,
     /// TLS with the relay.
-    priv tls: Vec<quic.TlsPipe>,
+    priv tls: Vec<bquic.TlsPipe>,
     /// What goes out next.
     priv tx: std.bytes.Bytes,
 }
 
-priv fn tls_broken(who: str, e: quic.Error) -> Broken {
+priv fn tls_broken(who: str, e: bquic.Error) -> Broken {
     match e { .TlsError { detail } => Broken { why: "TLS with $who failed: $detail" }, other => Broken { why: "TLS with $who failed: $other" } }
 }
 
 /// A context that trusts these authorities, in PEM, and nobody else. Reading a long list takes milliseconds, so an endpoint
 /// does that once for what it speaks.
-fn trust_only(pem: str, alpn: str) -> quic.ClientTlsCtx needs { quic.Native } fails { iroh.Error } {
-    quic.ClientTlsCtx.new(quic.ClientConfig { alpn: [alpn.clone()], ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }) catch { _ => fail .Invalid { why: "the roots have to be certificates in PEM, each of them" } }
+fn trust_only(pem: str, alpn: str) -> bquic.ClientTlsCtx needs { bquic.native.Native } fails { iroh.Error } {
+    bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: [alpn.clone()], ca_pem: .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(pem))) }) catch { _ => fail .Invalid { why: "the roots have to be certificates in PEM, each of them" } }
 }
 
-fn distrust(move trusted: Vec<quic.ClientTlsCtx>) needs { quic.Native } { std.Vec.drain_with(move trusted) { move t => t.close() } }
+fn distrust(move trusted: Vec<bquic.ClientTlsCtx>) needs { bquic.native.Native } { std.Vec.drain_with(move trusted) { move t => t.close() } }
 
 /// The system's roots have to vouch for `host`, or the pinned CA.
 // note: OpenSSL's roots, /etc/ssl or SSL_CERT_FILE, and on Linux the places other distributions have
 // them in. A Mac's Keychain needs std.sys.TlsRoots.
-priv fn pipe_to(mut into: Vec<quic.TlsPipe>, host: str, ca: Option<[u8; 32]>) needs { quic.Native } fails { quic.Error } {
-    let ctx = quic.ClientTlsCtx.new(quic.ClientConfig { alpn: ["http/1.1"] })?
+priv fn pipe_to(mut into: Vec<bquic.TlsPipe>, host: str, ca: Option<[u8; 32]>) needs { bquic.native.Native } fails { bquic.Error } {
+    let ctx = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: ["http/1.1"] })?
     defer ctx.close()
     if ca is .Some(sha256) { ctx.pin_ca(sha256)? }
-    into.push_linear(quic.TlsPipe.client(ctx, host)?)
+    into.push_linear(bquic.TlsPipe.client(ctx, host)?)
 }
 
-priv fn close_pipes(move pipes: Vec<quic.TlsPipe>) needs { quic.Native } { Vec.drain_with(move pipes) { move p => p.close() } }
+priv fn close_pipes(move pipes: Vec<bquic.TlsPipe>) needs { bquic.native.Native } { Vec.drain_with(move pipes) { move p => p.close() } }
 
 /// `ca_sha256` and `trusted`, one from `trust_only` or none, are for the relay. A proxy always needs one of the system's roots.
-pub fn Wire.new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, trusted: [quic.ClientTlsCtx]) -> Wire needs { quic.Native } fails { Broken } { wire_new(url, ca_sha256, proxy, .None, trusted)? }
+pub fn Wire.new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, trusted: [bquic.ClientTlsCtx]) -> Wire needs { bquic.native.Native } fails { Broken } { wire_new(url, ca_sha256, proxy, .None, trusted)? }
 
-priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, proxy_ca: Option<[u8; 32]>, trusted: [quic.ClientTlsCtx]) -> Wire needs { quic.Native } fails { Broken } {
+priv fn wire_new(url: iroh.RelayUrl, ca_sha256: Option<[u8; 32]>, proxy: Option<iroh.Proxy>, proxy_ca: Option<[u8; 32]>, trusted: [bquic.ClientTlsCtx]) -> Wire needs { bquic.native.Native } fails { Broken } {
     let w = Wire { url: url.clone(), proxy: "", tunnel: Vec.new_linear(), tls: Vec.new_linear(), tx: std.bytes.Bytes.new() }
     errdefer w.close()
     if proxy is .Some(p) {
         w.proxy = "${p.host}:${p.port}"
-        let pipes: Vec<quic.TlsPipe> = Vec.new_linear()
+        let pipes: Vec<bquic.TlsPipe> = Vec.new_linear()
         errdefer close_pipes(move pipes)
         if p.tls { pipe_to(mut pipes, p.host, proxy_ca) catch { e => fail w.blame(tls_error(e)) } }
         w.tunnel.push_linear(Tunnel.new(p.hello, move pipes))
     }
     if url.tls {
-        try { if ca_sha256 == .None && !trusted.is_empty() { w.tls.push_linear(quic.TlsPipe.client(trusted[0], url.name())?) } else { pipe_to(mut w.tls, url.name(), ca_sha256)? } } catch { e => fail tls_broken(url.authority(), e) }
+        try { if ca_sha256 == .None && !trusted.is_empty() { w.tls.push_linear(bquic.TlsPipe.client(trusted[0], url.name())?) } else { pipe_to(mut w.tls, url.name(), ca_sha256)? } } catch { e => fail tls_broken(url.authority(), e) }
     }
     w
 }
 
-pub fn Wire.close(move w: Wire) needs { quic.Native } {
+pub fn Wire.close(move w: Wire) needs { bquic.native.Native } {
     let Wire { tunnel, tls, .. } = move w
     Vec.drain_with(move tunnel) { move t => t.close() }
     close_pipes(move tls)
@@ -96,7 +96,7 @@ priv fn proxy_broken(who: str, e: iroh.TunnelError) -> Broken {
 }
 
 /// Takes what is to be said to the relay, and answers how much of it: nothing before the way is free.
-pub fn Wire.write(mut w: Wire, plain: [u8]) -> u64 needs { quic.Native } fails { Broken } {
+pub fn Wire.write(mut w: Wire, plain: [u8]) -> u64 needs { bquic.native.Native } fails { Broken } {
     if !w.is_open() { return 0 }
     if w.tls.is_empty_linear() {
         w.tx.push_bytes(plain)
@@ -106,7 +106,7 @@ pub fn Wire.write(mut w: Wire, plain: [u8]) -> u64 needs { quic.Native } fails {
 }
 
 /// Appends what the socket has to send now.
-pub fn Wire.take(mut w: Wire, mut out: std.bytes.Bytes) needs { quic.Native } fails { Broken } {
+pub fn Wire.take(mut w: Wire, mut out: std.bytes.Bytes) needs { bquic.native.Native } fails { Broken } {
     if w.is_open() && !w.tls.is_empty_linear() { let _ = w.tls[0].seal(b"", mut w.tx) catch { e => fail tls_broken(w.url.authority(), e) } }
     if w.tunnel.is_empty_linear() {
         out.push_bytes(w.tx.view_of())
@@ -119,14 +119,14 @@ pub fn Wire.take(mut w: Wire, mut out: std.bytes.Bytes) needs { quic.Native } fa
 }
 
 /// Takes in what the socket got and appends what the relay said. True when the other side is done.
-pub fn Wire.feed(mut w: Wire, raw: [u8], mut said: std.bytes.Bytes) -> bool needs { quic.Native } fails { Broken } {
+pub fn Wire.feed(mut w: Wire, raw: [u8], mut said: std.bytes.Bytes) -> bool needs { bquic.native.Native } fails { Broken } {
     if w.tunnel.is_empty_linear() { return w.feed_relay(raw, mut said)? }
     let got = std.bytes.Bytes.new()
     let over = w.tunnel[0].incoming(raw, mut got) catch { e => fail w.blame(e) }
     w.feed_relay(got.view_of(), mut said)? || over
 }
 
-priv fn Wire.feed_relay(mut w: Wire, raw: [u8], mut said: std.bytes.Bytes) -> bool needs { quic.Native } fails { Broken } {
+priv fn Wire.feed_relay(mut w: Wire, raw: [u8], mut said: std.bytes.Bytes) -> bool needs { bquic.native.Native } fails { Broken } {
     if w.tls.is_empty_linear() {
         said.push_bytes(raw)
         return false

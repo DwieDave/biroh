@@ -26,12 +26,12 @@ priv fn Ring.next(r: Ring) -> u64 { if r.head < r.tail { r.due[r.head % SLOTS] }
 /// The queue both go through. It holds `room` bytes; what does not fit is dropped.
 priv struct Neck { room: u64, free: u64 = 0, dropped: u64 = 0 }
 
-priv struct Way { up: Ring, down: Ring, id: Option<quic.StreamId> = .None, arrived: u64 = 0, sent: u64 = 0, answered: u64 = 0, near: std.sys.SocketAddr, far: std.sys.SocketAddr }
+priv struct Way { up: Ring, down: Ring, id: Option<bquic.wire.StreamId> = .None, arrived: u64 = 0, sent: u64 = 0, answered: u64 = 0, near: std.sys.SocketAddr, far: std.sys.SocketAddr }
 
 priv fn way(port: u16) -> Way { Way { up: Ring.new(), down: Ring.new(), near: std.sys.SocketAddr.localhost(port), far: std.sys.SocketAddr.localhost(port + 1) } }
 
 /// Puts into the queue what `c` may send now.
-priv fn leave_by(mut c: quic.Connection, mut w: Way, mut neck: Neck, mut burst: quic.Burst, now: u64) needs { quic.Native } fails { quic.Error } {
+priv fn leave_by(mut c: bquic.Connection, mut w: Way, mut neck: Neck, mut burst: bquic.Burst, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
     loop {
         let full = c.write_burst(mut burst, now)?
         for i in 0..burst.len() {
@@ -49,8 +49,8 @@ priv fn leave_by(mut c: quic.Connection, mut w: Way, mut neck: Neck, mut burst: 
 }
 
 /// All that `c`, which sends without end, and `s`, which reads it, have to do at `now`.
-priv fn step(mut c: quic.Connection, mut s: quic.Connection, mut w: Way, mut neck: Neck, mut burst: quic.Burst, block: [u8], mut got: std.bytes.Bytes, now: u64)
-    needs { quic.Native } fails { quic.Error }
+priv fn step(mut c: bquic.Connection, mut s: bquic.Connection, mut w: Way, mut neck: Neck, mut burst: bquic.Burst, block: [u8], mut got: std.bytes.Bytes, now: u64)
+    needs { bquic.native.Native } fails { bquic.Error }
 {
     while w.up.next() <= now {
         let i = w.up.head % SLOTS
@@ -82,14 +82,14 @@ priv fn step(mut c: quic.Connection, mut s: quic.Connection, mut w: Way, mut nec
     }
 }
 
-priv fn next(c: quic.Connection, s: quic.Connection, w: Way) -> u64 needs { quic.Native } {
+priv fn next(c: bquic.Connection, s: bquic.Connection, w: Way) -> u64 needs { bquic.native.Native } {
     let n = std.num.min(w.up.next(), w.down.next())
     for t in [c.next_expiry_ns(), s.next_expiry_ns()] { if t is .Some(at) { n = std.num.min(n, at) } }
     n
 }
 
-priv fn settings(kind: iroh.Congestion, window: u64) -> quic.TransportConfig {
-    quic.TransportConfig {
+priv fn settings(kind: iroh.Congestion, window: u64) -> bquic.TransportConfig {
+    bquic.TransportConfig {
         congestion_control: match kind { .Bbr => .Bbr, .Cubic => .Cubic }, max_udp_payload_size: 1_452, max_stream_window: window, max_idle_timeout_ms: 600_000,
         initial_max_data: 1_000 * window, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000, allow_migration: true,
     }
@@ -98,29 +98,29 @@ priv fn settings(kind: iroh.Congestion, window: u64) -> quic.TransportConfig {
 /// `first` sends from 0 on, `second` from `join_ms` on. The bytes of either that arrived, in thousandths of what the line carries, from
 /// 15 s after that, but not before second 20, to `end_ms`; and what the second got in its first 15 s. `window`: how far a stream's
 /// may grow. `room`: bytes that the queue holds.
-fn beside(first_kind: iroh.Congestion, second_kind: iroh.Congestion, join_ms: u64, end_ms: u64, window: u64, room: u64) -> (u64, u64, u64) needs { quic.Native } fails { quic.Error } {
+fn beside(first_kind: iroh.Congestion, second_kind: iroh.Congestion, join_ms: u64, end_ms: u64, window: u64, room: u64) -> (u64, u64, u64) needs { bquic.native.Native } fails { bquic.Error } {
     let (join, end) = (join_ms * 1_000_000, end_ms * 1_000_000)
     let zero: u64 = 1_000_000_000
     let key: [u8; 32] = [0x77; 32]
     let secret = iroh.SecretKey.from_bytes(key)
     defer secret.wipe()
-    let theirs = quic.ServerTlsCtx.with_raw_key(quic.RawKeyConfig { seed: key, alpn: ["x"], groups: "X25519" })?
+    let theirs = bquic.ServerTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: key, alpn: ["x"], groups: "X25519" })?
     defer theirs.close()
-    let ours = quic.ClientTlsCtx.with_raw_key(quic.RawKeyConfig { seed: [0x33; 32], alpn: ["x"], groups: "X25519" }, secret.id().to_bytes())?
+    let ours = bquic.ClientTlsCtx.with_raw_key(bquic.RawKeyConfig { seed: [0x33; 32], alpn: ["x"], groups: "X25519" }, secret.id().to_bytes())?
     defer ours.close()
-    let (neck, burst, got, block) = (Neck { room }, quic.Burst.new(), std.bytes.Bytes.new(), std.bytes.Bytes.zeroed(1_048_576))
+    let (neck, burst, got, block) = (Neck { room }, bquic.Burst.new(), std.bytes.Bytes.new(), std.bytes.Bytes.zeroed(1_048_576))
     let (now, w1, w2) = (zero, way(4000), way(5000))
-    let c1 = quic.Connection.client_with_tls(ours, "", settings(first_kind, window), w1.near, w1.far, now)?
+    let c1 = bquic.Connection.client_with_tls(ours, "", settings(first_kind, window), w1.near, w1.far, now)?
     defer c1.destroy()
     leave_by(mut c1, mut w1, mut neck, mut burst, now)?
     now = w1.up.next()
-    let s1 = quic.Connection.server_with_tls(theirs, w1.up.packets[0], settings(first_kind, window), w1.far, w1.near, now)?
+    let s1 = bquic.Connection.server_with_tls(theirs, w1.up.packets[0], settings(first_kind, window), w1.far, w1.near, now)?
     defer s1.destroy()
     while now < zero + join {
         step(mut c1, mut s1, mut w1, mut neck, mut burst, block, mut got, now)?
         now = std.num.min(zero + join, std.num.max(now + 1_000, next(c1, s1, w1)))
     }
-    let c2 = quic.Connection.client_with_tls(ours, "", settings(second_kind, window), w2.near, w2.far, now)?
+    let c2 = bquic.Connection.client_with_tls(ours, "", settings(second_kind, window), w2.near, w2.far, now)?
     defer c2.destroy()
     // Its first packet waits in the queue like any other, and comes again if it was dropped there.
     leave_by(mut c2, mut w2, mut neck, mut burst, now)?
@@ -131,7 +131,7 @@ fn beside(first_kind: iroh.Congestion, second_kind: iroh.Congestion, join_ms: u6
         let then = std.num.min(next(c1, s1, w1), std.num.min(w2.up.next(), c2.next_expiry_ns() ?? std.u64.MAX))
         now = std.num.max(now + 1_000, then)
     }
-    let s2 = quic.Connection.server_with_tls(theirs, w2.up.packets[0], settings(second_kind, window), w2.far, w2.near, now)?
+    let s2 = bquic.Connection.server_with_tls(theirs, w2.up.packets[0], settings(second_kind, window), w2.far, w2.near, now)?
     defer s2.destroy()
     let from = zero + std.num.max(join + 15_000_000_000, 20_000_000_000)
     let (b1, b2, started, early) = (0u64, 0u64, false, 0u64)

@@ -126,7 +126,7 @@ priv linear struct Guest {
     fd: std.os.Fd,
     host: Option<std.sys.SocketAddr>,
     /// None for http, one for https.
-    tls: Vec<quic.TlsPipe>,
+    tls: Vec<bquic.TlsPipe>,
     phase: Phase,
     /// When it has to be in, or gone. Never once it is in, unless its id has too many connections.
     due: u64,
@@ -164,7 +164,7 @@ pub linear struct RelayServer {
     priv listening: bool,
     priv poller: std.sys.Poller,
     /// One with a certificate.
-    priv tls: Vec<quic.ServerTlsCtx>,
+    priv tls: Vec<bquic.ServerTlsCtx>,
     priv reflectors: Vec<Reflector>,
     priv guests: Vec<Guest>,
     /// Where in `guests` a token's guest is.
@@ -180,14 +180,14 @@ pub linear struct RelayServer {
 }
 
 pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
 {
     let here = config.listen.text()
     if config.cert is .None && !here.starts_with("127.") && !here.starts_with("[::1]") { fail iroh.Error.Invalid { why: "a relay without a certificate serves this machine only" } }
-    let tls: Vec<quic.ServerTlsCtx> = Vec.new_linear()
+    let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
     errdefer std.Vec.drain_with(move tls) { move t => t.close() }
     if config.cert is .Some(c) {
-        tls.push_linear(quic.ServerTlsCtx.new(quic.ServerConfig { cert_pem: c.chain.clone(), key_pem: c.key.clone(), alpn: ["http/1.1"] }) catch { e => fail of_quic(e) })
+        tls.push_linear(bquic.ServerTlsCtx.new(bquic.ServerConfig { cert_pem: c.chain.clone(), key_pem: c.key.clone(), alpn: ["http/1.1"] }) catch { e => fail of_quic(e) })
     }
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
@@ -222,7 +222,7 @@ pub fn RelayServer.reflector(s: RelayServer) -> Option<std.sys.SocketAddr> {
 
 /// Serves what has come, after waiting up to `timeout_ms` for something. Call it in a loop.
 pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
     let ready: Vec<std.sys.PollEvent> = []
     // Deadlines are looked at once a second.
@@ -253,13 +253,13 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
 }
 
 /// Ends every connection of an endpoint that may no longer be here.
-pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     for n in s.who.get_cloned(key_of(id.to_bytes())) ?? [] {
         if s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
     }
 }
 
-pub fn RelayServer.close(move s: RelayServer) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let RelayServer { listener, poller, tls, reflectors, guests, .. } = move s
     std.Vec.drain_with(move guests) { move g => let_go(move g) }
     std.Vec.drain_with(move reflectors) { move r => r.close() }
@@ -278,13 +278,13 @@ priv fn key_of(id: [u8; 32]) -> Vec<u8> {
     out
 }
 
-priv fn let_go(move g: Guest) needs { quic.Native, std.sys.Net } {
+priv fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net } {
     let Guest { fd, tls, .. } = move g
     std.Vec.drain_with(move tls) { move pipe => pipe.close() }
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     for _ in 0..64 {
         let got = try std.sys.Net.accept_nonblocking(s.listener)
         match move got {
@@ -301,7 +301,7 @@ priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { quic.Native
 }
 
 /// Whether `host` may have one more that is not logged in. Makes room when nobody may.
-fn RelayServer.has_place(mut s: RelayServer, host: Option<std.sys.SocketAddr>) -> bool needs { quic.Native, std.sys.Net, std.sys.Poll } {
+fn RelayServer.has_place(mut s: RelayServer, host: Option<std.sys.SocketAddr>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let waiting: u64 = 0
     let same: u64 = 0
     let first: Option<u64> = .None
@@ -321,13 +321,13 @@ priv fn is_this_machine(a: std.sys.SocketAddr) -> bool {
     text.starts_with("127.") || text.starts_with("[::1]") || text.starts_with("[::ffff:127.")
 }
 
-priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let n = s.next
-    let tls: Vec<quic.TlsPipe> = Vec.new_linear()
-    let host = quic.peer_of(fd)
+    let tls: Vec<bquic.TlsPipe> = Vec.new_linear()
+    let host = bquic.peer_of(fd)
     let ok = s.has_place(host)
     if ok && !s.tls.is_empty_linear() {
-        let made = try quic.TlsPipe.server(s.tls[0])
+        let made = try bquic.TlsPipe.server(s.tls[0])
         match move made { .Ok(pipe) => tls.push_linear(move pipe), .Err(_) => ok = false }
     }
     if ok { ok = (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))) is .Ok(_) }
@@ -345,7 +345,7 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) ne
     s.guests.push_linear(move g)
 }
 
-priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let n = s.guests[i].n
     let id = s.guests[i].id
     let was_in = s.guests[i].phase == .In
@@ -400,7 +400,7 @@ priv fn RelayServer.queue_frame(mut s: RelayServer, i: u64, opcode: u8, payload:
 priv fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
 
 /// Deadlines, pings, who has to go, and a listener that had to pause.
-priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, Admission } {
+priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     if !s.listening {
         s.listening = (try std.sys.Poll.register_fd(mut s.poller, s.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))) is .Ok(_)
     }
@@ -429,7 +429,7 @@ linear struct Work {
     n: u64,
     /// Where its guest is, for as long as nobody leaves.
     i: u64,
-    tls: Vec<quic.TlsPipe>,
+    tls: Vec<bquic.TlsPipe>,
     /// Reading: nothing, and `Guest.rx`. Writing: `Guest.tx` and `Guest.sealed`.
     from: std.bytes.Bytes,
     to: std.bytes.Bytes,
@@ -458,7 +458,7 @@ fn RelayServer.lend(mut s: RelayServer, who: [u64], writing: bool) -> Vec<std.sy
 }
 
 /// Gives a guest its connection back: which one, where it is, `Work.at`, and whether it has to go.
-fn RelayServer.take_back(mut s: RelayServer, move m: std.sync.Mutex<Work>) -> (u64, u64, u64, bool) needs { quic.Native } {
+fn RelayServer.take_back(mut s: RelayServer, move m: std.sync.Mutex<Work>) -> (u64, u64, u64, bool) needs { bquic.native.Native } {
     let Work { n, i, tls, from, to, at, writing, over, .. } = std.sync.Mutex.into_inner(move m)
     // Nothing is in its place meanwhile.
     std.Vec.drain_with(std.mem.replace(mut s.guests[i].tls, move tls)) { move none => none.close() }
@@ -478,7 +478,7 @@ fn RelayServer.hands(s: RelayServer, bytes: u64, works: u64) -> u64 {
 
 /// Reads what these clients said, and does it.
 priv fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Admission }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Admission }
 {
     let works = s.lend(who, false)
     each(works.view_linear(), s.guests.view_linear(), s.hands(s.came, works.len_linear()))
@@ -504,7 +504,7 @@ priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { std.sys.R
 }
 
 /// Sends what waits for these clients, as far as their sockets take it.
-fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { quic.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let bytes: u64 = 0
     for n in who { if s.at.lookup(n) is .Some(i) { bytes += s.guests[i].tx.len() + s.guests[i].sealed.len() - s.guests[i].sealed_at } }
     let works = s.lend(who, true)
@@ -527,13 +527,13 @@ priv fn RelayServer.wait_for_room(mut s: RelayServer, i: u64, wants: bool) -> bo
 }
 
 /// Has `threads` do these.
-fn each(works: [std.sync.Mutex<Work>], guests: [Guest], threads: u64) needs { quic.Native, std.sys.Net, std.tasks.Tasks } {
+fn each(works: [std.sync.Mutex<Work>], guests: [Guest], threads: u64) needs { bquic.native.Native, std.sys.Net, std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     std.tasks.parallel_for(threads) { _ => take_works(works, guests, next) }
 }
 
 /// Does the next that nobody has, until there is none.
-priv fn take_works(works: [std.sync.Mutex<Work>], guests: [Guest], next: std.sync.Atomic<u64>) needs { quic.Native, std.sys.Net } {
+priv fn take_works(works: [std.sync.Mutex<Work>], guests: [Guest], next: std.sync.Atomic<u64>) needs { bquic.native.Native, std.sys.Net } {
     loop {
         let k = next.fetch_add(1, .Relaxed)
         if k >= works.len() { return }
@@ -541,7 +541,7 @@ priv fn take_works(works: [std.sync.Mutex<Work>], guests: [Guest], next: std.syn
     }
 }
 
-priv fn Work.read(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net } {
+priv fn Work.read(mut w: Work, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } {
     let raw = std.bytes.Bytes.new()
     let got = try std.sys.Net.recv_upto(fd, mut raw, 65_536)
     match got {
@@ -555,7 +555,7 @@ priv fn Work.read(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net }
     if w.tls.is_empty_linear() { w.to.push_bytes(raw) } else { w.over = (try w.tls[0].open(raw, mut w.to)) != .Ok(false) }
 }
 
-priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net } {
+priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } {
     loop {
         if w.at == w.to.len() {
             w.at = 0
@@ -575,7 +575,7 @@ priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { quic.Native, std.sys.Net 
 }
 
 /// Moves all that waits into `to`, which is empty.
-priv fn Work.seal(mut w: Work) -> bool needs { quic.Native } {
+priv fn Work.seal(mut w: Work) -> bool needs { bquic.native.Native } {
     if w.tls.is_empty_linear() {
         w.to = std.mem.replace(mut w.from, std.bytes.Bytes.new())
         return true

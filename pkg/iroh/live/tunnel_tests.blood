@@ -6,7 +6,7 @@ priv const ASK: str = "CONNECT far.example:443 HTTP/1.1\r\nHost: far.example:443
 priv fn plain_tunnel() -> Tunnel { Tunnel.new(ASK, Vec.new_linear()) }
 
 /// What came through after the proxy said `answer` in pieces of `bit` bytes, or why there is no tunnel.
-priv fn through(answer: [u8], bit: u64) -> Vec<u8> needs { quic.Native } fails { iroh.TunnelError } {
+priv fn through(answer: [u8], bit: u64) -> Vec<u8> needs { bquic.native.Native } fails { iroh.TunnelError } {
     let t = plain_tunnel()
     defer t.close()
     let got = std.bytes.Bytes.new()
@@ -20,10 +20,10 @@ priv fn through(answer: [u8], bit: u64) -> Vec<u8> needs { quic.Native } fails {
     got.into_vec()
 }
 
-priv fn why_not(answer: [u8], bit: u64) -> Option<iroh.TunnelError> needs { quic.Native } { (try through(answer, bit)).err() }
+priv fn why_not(answer: [u8], bit: u64) -> Option<iroh.TunnelError> needs { bquic.native.Native } { (try through(answer, bit)).err() }
 
 test "the request goes out once, then both ways are free" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         let t = plain_tunnel()
         defer t.close()
         let (out, got) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
@@ -43,7 +43,7 @@ test "the request goes out once, then both ways are free" {
 }
 
 test "every 2xx is a tunnel, wherever the answer is cut and whatever it says of a body" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         for head in [
             "HTTP/1.1 200 Connection Established\r\nVia: x\r\n\r\n", "HTTP/1.0 200 OK\r\n\r\n", "HTTP/1.1 204 No Content\r\nContent-Length: 7\r\n\r\n", "HTTP/1.1 299 \r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
@@ -56,7 +56,7 @@ test "every 2xx is a tunnel, wherever the answer is cut and whatever it says of 
 }
 
 test "any other status is refused, with its line" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         for (status, line) in [(407u16, "HTTP/1.1 407 Who are you"), (503, "HTTP/1.1 503 Busy"), (302, "HTTP/1.0 302 There"), (100, "HTTP/1.1 100 Continue")] {
             for bit in [1u64, 5, 65_536] { assert why_not(std.bytes.of_str("$line\r\nX: y\r\n\r\nbody"), bit) == .Some(.Refused { status, line: line.clone() }) }
         }
@@ -64,7 +64,7 @@ test "any other status is refused, with its line" {
 }
 
 test "a head has a limit, what comes after it has none" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         for (over, fits) in [(0u64, true), (1, false)] {
             let head = std.bytes.of_str("HTTP/1.1 200 OK\r\nX: ")
             while head.len() < TUNNEL_HEAD_MAX + over - 4 { head.push('x') }
@@ -86,7 +86,7 @@ test "a head has a limit, what comes after it has none" {
 }
 
 test "what is not HTTP, and an end that comes too early, are no tunnel" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         for text in ["SSH-2.0-x\r\n\r\n", "\r\n\r\n", "HTTP/1.1 20\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/2 200\r\n\r\n", "200 OK\r\n\r\n"] {
             for bit in [1u64, 65_536] { assert why_not(std.bytes.of_str(text), bit) == .Some(.NotHttp) }
         }
@@ -95,7 +95,7 @@ test "what is not HTTP, and an end that comes too early, are no tunnel" {
 }
 
 test "a refusal counts from the end of its first line, also when the proxy hangs up before its empty line" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         for rest in ["", "Proxy-Authe", "Proxy-Authenticate: Basic\r\n"] {
             for bit in [1u64, 65_536] {
                 assert why_not(std.bytes.of_str("HTTP/1.1 407 Who\r\n$rest"), bit) == .Some(.Refused { status: 407, line: "HTTP/1.1 407 Who" })

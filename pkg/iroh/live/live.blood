@@ -24,7 +24,7 @@ const QUIET_ROOM_NS: u64 = 5_000_000_000
 /// both ends more than the data. About as long as a packet takes there and back on the fastest networks.
 priv const PAUSE_NS: u64 = 15_000
 /// The length of the connection ids `quic` makes.
-priv const CID_LEN: u64 = 16
+priv const CID_LEN: u64 = bquic.CID_LEN
 /// In the poller: the sockets for one address. Those for everyone have 1.
 priv const OWN: u64 = 2
 
@@ -35,7 +35,7 @@ priv enum Route { Direct(std.sys.SocketAddr), Relayed }
 priv linear struct Line {
     /// The connection's number. The ways of one dial share it, and one of them at most is `up`.
     raw: u64,
-    quic: quic.Connection,
+    quic: bquic.Connection,
     /// Who we dialled, or who the relay says is calling. The handshake has to prove it.
     peer: Option<iroh.EndpointId>,
     route: Route,
@@ -51,7 +51,7 @@ priv linear struct Line {
     /// When it is given up, unless it is `up`.
     until: u64,
     /// What its packets are addressed to, as far as `line_for` has asked.
-    cids: Vec<quic.ConnectionId>,
+    cids: Vec<bquic.wire.ConnectionId>,
     /// Has sent since, so QUIC may have given it other ones.
     sent: bool = false,
     /// One packet was all it sent last, and it takes in no stream either: a key, say, or the ack for one.
@@ -63,7 +63,7 @@ priv linear struct Line {
     /// Bytes read that the peer may not have heard of, so that it still counts them as waiting.
     read: u64,
     /// What a caller addressed its first packets to.
-    first: Option<quic.ConnectionId>,
+    first: Option<bquic.wire.ConnectionId>,
     punch: Punch,
 }
 
@@ -81,7 +81,7 @@ priv struct Sock {
     open: u64,
     ask_at: u64,
     /// The connection to whoever tells it by QUIC, or none, and how many there were.
-    scout: Vec<quic.Connection>,
+    scout: Vec<bquic.Connection>,
     scouted: u64,
 }
 
@@ -89,9 +89,9 @@ linear struct End {
     raw: u64,
     key: iroh.SecretKey,
     alpns: Vec<str>,
-    transport: quic.TransportConfig,
+    transport: bquic.TransportConfig,
     exchange: iroh.KeyExchange,
-    tls: quic.ServerTlsCtx,
+    tls: bquic.ServerTlsCtx,
     /// What our Retry packets are made with.
     retry: [u8; 32],
     /// Whoever waits holds this and not the state. Others wake them first, so nobody holds it for long.
@@ -105,7 +105,7 @@ linear struct End {
     ours: Vec<iroh.Relay>,
     survey: Survey,
     /// From `trust_only`, for https and for discovery, or none: then the system's roots count.
-    trusted: Vec<quic.ClientTlsCtx>,
+    trusted: Vec<bquic.ClientTlsCtx>,
     lookup: Option<iroh.Lookup>,
     told: Told,
     seeks: Vec<Seek>,
@@ -128,7 +128,7 @@ linear struct End {
     dials: Vec<Dial>,
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
-    burst: Vec<quic.Burst>,
+    burst: Vec<bquic.Burst>,
     /// When there last was a packet of a connection in it.
     used: u64,
     /// A connection has more to send at once.
@@ -148,8 +148,8 @@ priv const MAX_STREAMS: u64 = 128
 /// stream's room: whoever types beside a file waits for all of that, 0.4 s at 20 Mbit/s. Its price: where the round
 /// trip grows while the address stays, as when a VPN comes up or a peer behind the relay changes networks, BBR is slow
 /// for about 10 s: it takes the shortest one of the last 10 s as the path's. From 2 to 40 ms: a thirtieth of the speed.
-priv fn transport(config: iroh.Config) -> quic.TransportConfig {
-    quic.TransportConfig {
+priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
+    bquic.TransportConfig {
         congestion_control: match config.congestion { .Bbr => .Bbr, .Cubic => .Cubic }
         max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' streams at once, so that those nobody reads never stop the others.
@@ -167,7 +167,7 @@ priv fn made_up(n: u64) -> std.sys.SocketAddr {
 
 priv fn io(e: std.sys.IoError) -> iroh.Error { .Io { why: "network error (${e.kind})" } }
 
-priv fn of_quic(e: quic.Error) -> iroh.Error {
+priv fn of_quic(e: bquic.Error) -> iroh.Error {
     match e {
         .StreamLimit => .StreamLimit,
         .StreamNotFound { .. } | .StreamState { .. } | .Closed { .. } | .Draining | .InvalidState { .. } => .NotOpen,
@@ -175,7 +175,7 @@ priv fn of_quic(e: quic.Error) -> iroh.Error {
     }
 }
 
-priv fn broken_by(r: Result<(), quic.Error>) -> Option<str> {
+priv fn broken_by(r: Result<(), bquic.Error>) -> Option<str> {
     match r {
         .Ok(_) => .None,
         .Err(.Timeout) => .Some("timed out"),
@@ -186,15 +186,15 @@ priv fn broken_by(r: Result<(), quic.Error>) -> Option<str> {
 
 /// The key as the TLS library takes it. The copy is wiped by the caller. Of the groups, a client sends a share for each with
 /// `*`, so that neither costs a round trip. Whatever stands before `/` is taken if both ends have it.
-priv fn raw_config(seed: [u8; 32], alpns: Vec<str>, exchange: iroh.KeyExchange = .PreferPostQuantum) -> quic.RawKeyConfig {
-    quic.RawKeyConfig { seed, alpn: alpns.clone(), groups: match exchange { .PreferPostQuantum => "*X25519MLKEM768/*X25519", .PostQuantumOnly => "X25519MLKEM768" } }
+priv fn raw_config(seed: [u8; 32], alpns: Vec<str>, exchange: iroh.KeyExchange = .PreferPostQuantum) -> bquic.RawKeyConfig {
+    bquic.RawKeyConfig { seed, alpn: alpns.clone(), groups: match exchange { .PreferPostQuantum => "*X25519MLKEM768/*X25519", .PostQuantumOnly => "X25519MLKEM768" } }
 }
 
 priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
 {
     config.check()?
-    let trusted: Vec<quic.ClientTlsCtx> = Vec.new_linear()
+    let trusted: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     errdefer distrust(move trusted)
     if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY] { trusted.push_linear(trust_only(pem, alpn)?) } }
     let retry: [u8; 32] = [0u8; 32]
@@ -208,7 +208,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     errdefer drop_unopened(move links)
     let seed = key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ServerTlsCtx.with_raw_key(raw_config(seed, config.alpns, config.key_exchange)) catch { e => fail of_quic(e) }
+    let tls = bquic.ServerTlsCtx.with_raw_key(raw_config(seed, config.alpns, config.key_exchange)) catch { e => fail of_quic(e) }
     errdefer tls.close()
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
@@ -221,7 +221,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
         } }
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
-        if std.sys.Net.native_fd(fd) is .Some(_) { quic.tune(fd) }
+        if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd) }
         let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
         socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
@@ -237,7 +237,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
 }
 
 /// Asks the reflectors of `relay` from now on.
-fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { quic.Native } {
+fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { bquic.native.Native } {
     e.reflectors = []
     e.mirror = .None
     e.teller = .None
@@ -278,7 +278,7 @@ priv fn end_found(mut e: End, host: str, all_addrs: Vec<str>) {
 }
 
 /// The link to our relay, with the number 1, if there is one.
-priv fn links_to(relay: Option<iroh.Relay>) -> Vec<Link> needs { quic.Native } fails { iroh.Error } {
+priv fn links_to(relay: Option<iroh.Relay>) -> Vec<Link> needs { bquic.native.Native } fails { iroh.Error } {
     let links: Vec<Link> = Vec.new_linear()
     if relay is .Some(r) {
         // Fails before the list holds anything.
@@ -295,7 +295,7 @@ priv fn links_to(relay: Option<iroh.Relay>) -> Vec<Link> needs { quic.Native } f
 }
 
 /// Links that never stepped have no socket to close.
-priv fn drop_unopened(move links: Vec<Link>) needs { quic.Native } {
+priv fn drop_unopened(move links: Vec<Link>) needs { bquic.native.Native } {
     std.Vec.drain_with(move links) { move l =>
         let Link { fd, wire, .. } = move l
         if move fd is .Some(f) { let _ = std.os.into_raw(move f) }
@@ -303,7 +303,7 @@ priv fn drop_unopened(move links: Vec<Link>) needs { quic.Native } {
     }
 }
 
-priv fn drop_socks(move socks: Vec<Sock>) needs { quic.Native, std.sys.Net } {
+priv fn drop_socks(move socks: Vec<Sock>) needs { bquic.native.Native, std.sys.Net } {
     std.Vec.drain_with(move socks) { move s =>
         let Sock { fd, scout, .. } = move s
         drop_scouts(move scout)
@@ -338,9 +338,9 @@ fn End.send(mut e: End, i: u64, packet: [u8]) needs { std.sys.Net, std.sys.Rando
 }
 
 /// Sends what line `i` has to send, each packet on the path QUIC wants it on.
-fn End.flush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.flush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     e.lines[i].sent = true
-    let b = e.burst.pop() ?? quic.Burst.new()
+    let b = e.burst.pop() ?? bquic.Burst.new()
     // Not for ever, so that what comes in has its turn. Then there is no waiting before the rest.
     for turn in 0..TURNS {
         let full = e.lines[i].quic.write_burst(mut b, now) ?? false
@@ -362,7 +362,7 @@ fn End.flush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std
 }
 
 /// Sends packets `at` to `at + n` of line `i`, which all go the same way.
-priv fn End.send_alike(mut e: End, b: quic.Burst, at: u64, n: u64, i: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let .Some(to) = b.addr(at) else { return }
     if to == made_up(e.lines[i].raw) {
         let .Some(peer) = e.lines[i].peer else { return }
@@ -388,7 +388,7 @@ priv fn End.send_alike(mut e: End, b: quic.Burst, at: u64, n: u64, i: u64) needs
 }
 
 /// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
-fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { quic.Native } {
+fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { bquic.native.Native } {
     let last = e.lines.len_linear() - 1
     let popped = try e.lines.pop_linear()
     let .Ok(tail) = move popped else { return }
@@ -402,7 +402,7 @@ fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { quic.Nativ
 /// Whose packets are addressed to `id`. The peer hears of a new id only by what we send, so whoever has sent nothing since
 /// it was asked has none that we don't know. The others are asked only when nobody knows `id`: strangers' packets make us
 /// ask each line once at most for each time it sent. An id let go of stays until then, and QUIC drops what comes for it.
-priv fn End.line_for(mut e: End, id: quic.ConnectionId) -> Option<u64> needs { quic.Native } {
+priv fn End.line_for(mut e: End, id: bquic.wire.ConnectionId) -> Option<u64> needs { bquic.native.Native } {
     // note: a walk over all lines per packet; a map from id to line when there are hundreds.
     let known = e.lines.view_linear().find_index({ l => l.cids.contains(id) || l.first == .Some(id) })
     if known is .Some(_) { return known }
@@ -417,9 +417,9 @@ priv fn End.line_for(mut e: End, id: quic.ConnectionId) -> Option<u64> needs { q
 
 /// Takes in one QUIC packet. `from` is who the relay of link `via` says sent it, `.None` for one from a socket.
 fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Random }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
-    let parsed = try quic.parse_packet_header(packet, CID_LEN)
+    let parsed = try bquic.wire.parse_packet_header(packet, CID_LEN)
     let .Ok(head) = parsed else { return }
     let found = e.line_for(head.dcid)
     if found is .Some(i) {
@@ -439,22 +439,22 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if broken.is_some() || !e.lines[i].up { e.after(i, broken, now) } else { e.lines[i].heard = true }
         return
     }
-    if !(head.kind is .Initial) || head.version != quic.VERSION_1 || packet.len() < quic.MIN_INITIAL_UDP_PAYLOAD { return }
+    if !(head.kind is .Initial) || head.version != bquic.VERSION_1 || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     count += 1
     // The relay knows who sent it. Everyone else may have made up the address, until a Retry reached them there.
     let known = from != .None
     if !known && head.token_len > 0 {
         if !e.has_room(from, far, true) { return }
-        let back = try quic.Connection.server_after_retry(e.retry, e.tls, packet, e.transport, near, far, now)
+        let back = try bquic.Connection.server_after_retry(e.retry, e.tls, packet, e.transport, near, far, now)
         if move back is .Ok(c) { return e.accept(move c, head.dcid, from, via, near, far, true, count, now) }
     }
     if e.has_room(from, far, known) {
         let (a, b) = if known { (made_up(0), made_up(count)) } else { (near, far) }
-        let made = try quic.Connection.server_with_tls(e.tls, packet, e.transport, a, b, now)
+        let made = try bquic.Connection.server_with_tls(e.tls, packet, e.transport, a, b, now)
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, via, a, far, known, count, now) }
     } else if !known {
         let retry = std.bytes.Bytes.new()
-        if (try quic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { send_udp(e, far, retry.view_of()) }
+        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { send_udp(e, far, retry.view_of()) }
     }
 }
 
@@ -481,7 +481,7 @@ fn End.has_room(e: End, from: Option<iroh.EndpointId>, far: std.sys.SocketAddr, 
 }
 
 /// Has whoever waits longest go when all places for handshakes are taken, on the relay or directly.
-priv fn End.make_room(mut e: End, relayed: bool) needs { quic.Native } {
+priv fn End.make_room(mut e: End, relayed: bool) needs { bquic.native.Native } {
     let half: u64 = 0
     let first: u64 = 0
     for i in 0..e.lines.len_linear() {
@@ -498,8 +498,8 @@ priv fn is_one_host(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
     a.ip() == b.ip()
 }
 
-fn End.accept(mut e: End, move c: quic.Connection, first: quic.ConnectionId, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, proven: bool, raw: u64, now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Random }
+fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, proven: bool, raw: u64, now: u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
     let made = try punch_new(true)
     let .Ok(punch) = made else { return c.destroy() }
@@ -513,7 +513,7 @@ fn End.accept(mut e: End, move c: quic.Connection, first: quic.ConnectionId, fro
 
 /// After line `i` took a packet or a timer: passes its events on, sends its answers, drops it when over.
 /// `broken` is why QUIC gave up on it, if it did.
-priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if !e.pass_on(i, now) {
         // It proved to be someone else than the relay said. When it only came second, nobody hears of this.
         e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" }))
@@ -538,7 +538,7 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { qui
 
 /// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
 /// another way of the same dial was faster.
-priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let conn = iroh.Conn { raw: e.lines[i].raw }
     loop {
         let .Some(event) = e.lines[i].quic.next_event() else { return true }
@@ -568,13 +568,13 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { quic.Native, s
                 if got == .None { break }
                 take_offer(mut e, i, message.view_of(), now)
             },
-            .StreamClosed { .. } | .ConnectionClosed { .. } | .ScidsChanged => (),
+            _ => (),
         }
     }
 }
 
 /// Takes in what socket `s` got.
-fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if take_probe(mut e, packet, from, now) { return }
     if e.reflectors.contains(from) {
         if !e.socks[s].scout.is_empty_linear() { return e.hear_scout(s, packet, from, now) }
@@ -593,7 +593,7 @@ fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut 
 }
 
 /// Does everything that can be done without waiting.
-priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     // Of all lines together, so here and not where one of them says it.
     e.more = false
@@ -603,15 +603,15 @@ priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs {
 }
 
 /// Takes in what the sockets have.
-fn End.take_in(mut e: End, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     for s in 0..e.socks.len_linear() {
         // Nothing there, or an old packet's bad news, which its line's timers handle, ends both.
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
-            let b = e.burst.pop() ?? quic.Burst.new()
-            for _ in 0..256 / quic.BURST {
+            let b = e.burst.pop() ?? bquic.Burst.new()
+            for _ in 0..256 / bquic.BURST {
                 if (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
                 e.take_burst(b, s, mut count, now)
-                if b.len() < quic.BURST { break }
+                if b.len() < bquic.BURST { break }
             }
             e.burst = [move b]
             continue
@@ -627,32 +627,32 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { quic.Native, std.sy
 }
 
 /// Takes in what the sockets for one address have, as if it had come to the one for everyone.
-priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     for k in 0..e.owns.len_linear() {
         if e.owns[k].fd.is_empty_linear() { continue }
         let .Some(s) = sock_for(e, e.owns[k].to) else { continue }
-        let b = e.burst.pop() ?? quic.Burst.new()
-        for _ in 0..256 / quic.BURST {
+        let b = e.burst.pop() ?? bquic.Burst.new()
+        for _ in 0..256 / bquic.BURST {
             if (try b.receive(e.owns.view_linear()[k].fd.view_linear()[0])) is .Err(_) {
                 e.owns[k].broken = true
                 break
             }
             e.take_burst(b, s, mut count, now)
-            if b.len() < quic.BURST { break }
+            if b.len() < bquic.BURST { break }
         }
         e.burst = [move b]
     }
 }
 
 /// Takes in packets that came to our address `s`.
-priv fn End.take_burst(mut e: End, b: quic.Burst, s: u64, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.take_burst(mut e: End, b: bquic.Burst, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     // Two packets that are full. Only answers to what we send are shorter.
     if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 { e.flood = true }
     for k in 0..b.len() { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
 }
 
 /// Does what is due, and sends what there is to send.
-priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     e.survey_tick(now)
     e.tell_tick(now)
     e.seek_tick(mut poller, now)
@@ -693,7 +693,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
 /// timer that is always due keeps nobody from reading. How many it handled.
 ///
 /// Nothing after it in the round may give QUIC the time from the round's beginning: ngtcp2 aborts when time goes back.
-fn End.overtake(mut e: End) -> u64 needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn End.overtake(mut e: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let handled: u64 = 0
     let i: u64 = 0
     while i < e.lines.len_linear() {
@@ -718,7 +718,7 @@ fn sender(e: End, from: [u8; 32]) -> Option<iroh.EndpointId> {
     (try iroh.EndpointId.from_bytes(from)).ok()
 }
 
-priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
     for k in 0..e.links.len_linear() {
         let notes: Vec<Note> = []
         link_step(mut e.links[k], mut poller, e.key, e.trusted.view_linear(), now, mut notes)
@@ -728,7 +728,7 @@ priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, n
 }
 
 /// What link `via` has to tell.
-priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if e.link(via) is .Some(k) { if note is .Down { why, .. } { e.links[k].why = iroh.tidy(why) } else if note is .Up { e.links[k].why = "" } }
     match note {
         .Up => {
@@ -766,7 +766,7 @@ priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64
 }
 
 /// How long nothing will happen by itself, at most `limit`. Gives the room for packets back when that is due.
-fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { quic.Native } {
+fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Native } {
     if now >= e.used + QUIET_ROOM_NS { e.burst = [] }
     let next = now + limit
     if !e.burst.is_empty() { next = std.num.min(next, e.used + QUIET_ROOM_NS) }
@@ -804,7 +804,7 @@ priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
 
 /// One step. `ready`: what the wait before it found.
 priv fn end_turn(mut e: End, end: u64, ready: Vec<std.sys.PollEvent>, mut count: u64) -> Turn
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs }
 {
     e.waiting = false
     if e.flood {
@@ -825,7 +825,7 @@ priv fn end_turn(mut e: End, end: u64, ready: Vec<std.sys.PollEvent>, mut count:
 }
 
 priv fn State.turn(mut s: State, at: iroh.Binding, end: u64, ready: Vec<std.sys.PollEvent>) -> Turn
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let i = s.end(at.raw)?
     let count = s.count
@@ -836,7 +836,7 @@ priv fn State.turn(mut s: State, at: iroh.Binding, end: u64, ready: Vec<std.sys.
 
 /// The first half of `work`: does what is due, and says how long there is nothing to do.
 priv fn State.before(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller, limit: u64) -> u64
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let i = s.end(at.raw)?
     let count = s.count
@@ -852,7 +852,7 @@ priv fn State.before(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller,
 
 /// The second half: takes in what came. Answers go with what the app writes now, or with the next `before`.
 priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, mut events: Vec<iroh.Event>)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { iroh.Error }
 {
     let i = s.end(at.raw)?
     let count = s.count
@@ -880,7 +880,7 @@ priv fn State.lend(mut s: State, at: iroh.Binding) -> std.sys.Poller needs { std
 }
 
 priv fn work_for(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, mut poller: std.sys.Poller, mut events: Vec<iroh.Event>, mut ready: Vec<std.sys.PollEvent>, limit: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let ns = std.sync.Shared.with_mutex(state) { mut s => s.before(at, mut poller, limit)? }
     std.sys.Poll.wait(mut poller, mut ready, .Some(ns)) catch { e => fail io(e) }
@@ -899,7 +899,7 @@ priv fn wait_on(move poller: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, ns
 
 /// Waits without the state, so that other tasks can use the endpoint meanwhile.
 priv fn next_event(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, timeout_ms: u64) -> Option<iroh.Event>
-    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let end = std.sys.Clock.now() + timeout_ms * 1_000_000
     let ready: Vec<std.sys.PollEvent> = []
@@ -922,7 +922,7 @@ priv fn poller_release(move poller: std.sync.Shared<std.sync.Mutex<std.sys.Polle
     std.sync.Shared.release_mutex_with(move poller) { move p => std.sys.Poll.close(mut p) ?? () }
 }
 
-fn End.close_line(mut e: End, i: u64, code: u64, reason: str, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.close_line(mut e: End, i: u64, code: u64, reason: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     // note: the close is sent once; a peer that misses it notices by its idle timeout.
     let packet = std.bytes.Bytes.new()
     e.flush(i, now)
@@ -935,7 +935,7 @@ fn End.close_line(mut e: End, i: u64, code: u64, reason: str, now: u64) needs { 
     e.drop_line(i, .None)
 }
 
-priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     while links.len_linear() > 0 {
         let popped = try links.pop_linear()
         if move popped is .Ok(l) { link_close(move l, mut poller) }
@@ -943,7 +943,7 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { q
     drop_unopened(move links)
 }
 
-priv fn end_close(move e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
     let End { key, tls, poller, waker, socks, links, gone, lines, owns, questions, trusted, .. } = move e
@@ -986,9 +986,9 @@ priv fn State.line(s: State, conn: iroh.Conn) -> (u64, u64) fails { iroh.Error }
     fail iroh.Error.NotOpen
 }
 
-priv fn stream_id(s: iroh.Stream) -> quic.StreamId fails { iroh.Error } { quic.StreamId.from_raw(s.raw) catch { _ => fail iroh.Error.NotOpen } }
+priv fn stream_id(s: iroh.Stream) -> bquic.wire.StreamId fails { iroh.Error } { bquic.wire.StreamId.from_raw(s.raw) catch { _ => fail iroh.Error.NotOpen } }
 
-priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read needs { quic.Native } fails { iroh.Error } {
+priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     let state = s.ends[e].lines[i].quic.stream_state(id) catch { q => fail of_quic(q) }
@@ -1005,7 +1005,7 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
 }
 
 /// The system chose the way and our address when it made the sockets for one address. `plug` makes others.
-fn End.network_changed(mut e: End) needs { quic.Native, std.sys.Net } {
+fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     e.ask_anew()
     e.retell()
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
@@ -1013,7 +1013,7 @@ fn End.network_changed(mut e: End) needs { quic.Native, std.sys.Net } {
     e.wake()
 }
 
-priv fn State.network_changed(mut s: State, at: iroh.Binding) needs { quic.Native, std.sys.Net } { if (try s.end(at.raw)) is .Ok(i) { s.ends[i].network_changed() } }
+priv fn State.network_changed(mut s: State, at: iroh.Binding) needs { bquic.native.Native, std.sys.Net } { if (try s.end(at.raw)) is .Ok(i) { s.ends[i].network_changed() } }
 
 priv fn State.trust(mut s: State, conn: iroh.Conn) fails { iroh.Error } {
     let (e, i) = s.line(conn)?
@@ -1023,7 +1023,7 @@ priv fn State.trust(mut s: State, conn: iroh.Conn) fails { iroh.Error } {
     s.ends[e].wake()
 }
 
-priv fn State.write(mut s: State, stream: iroh.Stream, bytes: [u8], fin: bool) -> u64 needs { quic.Native } fails { iroh.Error } {
+priv fn State.write(mut s: State, stream: iroh.Stream, bytes: [u8], fin: bool) -> u64 needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     let state = s.ends[e].lines[i].quic.stream_state(id) catch { q => fail of_quic(q) }
@@ -1033,7 +1033,7 @@ priv fn State.write(mut s: State, stream: iroh.Stream, bytes: [u8], fin: bool) -
     n
 }
 
-fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) needs { quic.Native, std.sys.Net } fails { iroh.Error } {
+fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
     let e = s.end(at.raw)?
     s.ends[e].move_home(links_to(relay)?)
     s.ends[e].ours = if relay is .Some(r) { [r.clone()] } else { [] }
@@ -1046,7 +1046,7 @@ fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) ne
     }
 }
 
-priv fn State.stats(mut s: State, conn: iroh.Conn) -> iroh.ConnStats needs { quic.Native } fails { iroh.Error } {
+priv fn State.stats(mut s: State, conn: iroh.Conn) -> iroh.ConnStats needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(conn)?
     let q = s.ends[e].lines[i].quic.stats()
     let direct: Option<std.sys.SocketAddr> = match s.ends[e].lines[i].route { .Direct(to) => .Some(to), .Relayed => .None }
@@ -1075,12 +1075,12 @@ priv fn End.relays(e: End) -> Vec<iroh.RelayStatus> {
     all
 }
 
-priv fn State.set_alpns(mut s: State, at: iroh.Binding, alpns: Vec<str>) needs { quic.Native } fails { iroh.Error } {
+priv fn State.set_alpns(mut s: State, at: iroh.Binding, alpns: Vec<str>) needs { bquic.native.Native } fails { iroh.Error } {
     iroh.check_alpns(alpns)?
     let e = s.end(at.raw)?
     let seed = s.ends[e].key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ServerTlsCtx.with_raw_key(raw_config(seed, alpns, s.ends[e].exchange)) catch { q => fail of_quic(q) }
+    let tls = bquic.ServerTlsCtx.with_raw_key(raw_config(seed, alpns, s.ends[e].exchange)) catch { q => fail of_quic(q) }
     // Connections hold on to the one they began with.
     std.mem.replace(mut s.ends[e].tls, move tls).close()
     s.ends[e].alpns = alpns.clone()
@@ -1092,7 +1092,7 @@ priv fn State.found(mut s: State, at: iroh.Binding, host: str, addrs: Vec<str>) 
     s.ends[e].wake()
 }
 
-priv fn close_at(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+priv fn close_at(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
     // Outside the lock: it waits for the relay, and the other endpoints need not.
     let e = std.sync.Shared.with_mutex(state) { mut s => s.take(at)? }
     end_close(move e, std.sys.Clock.now())
@@ -1107,24 +1107,24 @@ priv fn State.take(mut s: State, at: iroh.Binding) -> End fails { iroh.Error } {
 }
 
 /// Closes every endpoint still open and lets go of the state.
-priv fn shut(move state: std.sync.Shared<std.sync.Mutex<State>>) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+priv fn shut(move state: std.sync.Shared<std.sync.Mutex<State>>) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     std.sync.Shared.release_mutex_with(move state) { move s => close_all(move s) }
 }
 
-priv fn close_all(move s: State) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+priv fn close_all(move s: State) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     let State { ends, .. } = move s
     let now = std.sys.Clock.now()
     std.Vec.drain_with(move ends) { move e => end_close(move e, now) }
 }
 
-priv fn State.bind(mut s: State, key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error } {
+priv fn State.bind(mut s: State, key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error } {
     s.count += 1
     let e = end_bind(key, config, s.count)?
     s.ends.push_linear(move e)
     iroh.Binding { raw: s.count }
 }
 
-priv fn State.connect(mut s: State, at: iroh.Binding, to: iroh.EndpointAddr, alpn: str) -> iroh.Conn needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn State.connect(mut s: State, at: iroh.Binding, to: iroh.EndpointAddr, alpn: str) -> iroh.Conn needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     let i = s.end(at.raw)?
     s.count += 1
     let conn = end_connect(mut s.ends[i], to, alpn, s.count, std.sys.Clock.now())?
@@ -1132,26 +1132,26 @@ priv fn State.connect(mut s: State, at: iroh.Binding, to: iroh.EndpointAddr, alp
     conn
 }
 
-priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     for e in 0..s.ends.len_linear() { if s.ends[e].end_dial(conn.raw, std.sys.Clock.now()) { return } }
     let (e, i) = s.line(conn)?
     s.ends[e].close_line(i, code, reason, std.sys.Clock.now())
 }
 
-priv fn State.open(mut s: State, conn: iroh.Conn) -> iroh.Stream needs { quic.Native } fails { iroh.Error } {
+priv fn State.open(mut s: State, conn: iroh.Conn) -> iroh.Stream needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(conn)?
     let id = s.ends[e].lines[i].quic.open_bidi_stream() catch { q => fail of_quic(q) }
     iroh.Stream { conn, raw: id.raw() }
 }
 
-priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { quic.Native } fails { iroh.Error } {
+priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     s.ends[e].lines[i].quic.stream_reset(id, code) catch { q => fail of_quic(q) }
     s.ends[e].wake()
 }
 
-priv fn State.stop(mut s: State, stream: iroh.Stream, code: u64) needs { quic.Native } fails { iroh.Error } {
+priv fn State.stop(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     s.ends[e].lines[i].quic.stream_stop_sending(id, code) catch { q => fail of_quic(q) }
@@ -1161,7 +1161,7 @@ priv fn State.stop(mut s: State, stream: iroh.Stream, code: u64) needs { quic.Na
 priv fn State.address(s: State, at: iroh.Binding) -> iroh.EndpointAddr needs { std.sys.Net } fails { iroh.Error } { s.ends[s.end(at.raw)?].address() }
 
 /// Direct paths go past the proxy that a relay may name.
-pub layer Live: iroh.Endpoint needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } {
+pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State { ends: Vec.new_linear(), count: 0 })
     defer shut(move state)
     fn bind(key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.bind(key, config)? } }

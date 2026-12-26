@@ -14,7 +14,7 @@ priv const MAX_WAYS: u64 = 16
 priv const KEEP_NS: u64 = 60 * SECOND
 
 priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now: u64) -> iroh.Conn
-    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
     if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
     if to.relay == .None && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
@@ -26,7 +26,7 @@ priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now:
 }
 
 /// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
-fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
     let ways: Vec<Route> = []
     let had: u64 = 0
     for l in e.lines.view_linear() { if l.raw == raw { had += 1 } }
@@ -44,25 +44,25 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
 
 /// Starts these ways of the dial `raw`.
 fn End.start(mut e: End, peer: iroh.EndpointId, ways: Vec<Route>, via: u64, alpn: str, raw: u64, now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
     let seed = e.key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = quic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()], e.exchange), peer.to_bytes()) catch { q => fail of_quic(q) }
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()], e.exchange), peer.to_bytes()) catch { q => fail of_quic(q) }
     defer tls.close()
     for way in ways { e.dial(tls, peer, way, via, alpn, raw, now)? }
 }
 
 /// Starts QUIC to `peer` over `way`, for the dial `raw`.
-priv fn End.dial(mut e: End, tls: quic.ClientTlsCtx, peer: iroh.EndpointId, way: Route, via: u64, alpn: str, raw: u64, now: u64)
-    needs { quic.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way: Route, via: u64, alpn: str, raw: u64, now: u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
     let (near, far) = match way {
         .Direct(to) => (if sock_for(e, to) is .Some(i) { e.socks.view_linear()[i].near } else { to }, to),
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?
-    let c = quic.Connection.client_with_tls(tls, "", e.transport, near, far, now) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_with_tls(tls, "", e.transport, near, far, now) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch,
@@ -73,20 +73,20 @@ priv fn End.dial(mut e: End, tls: quic.ClientTlsCtx, peer: iroh.EndpointId, way:
 }
 
 /// Way `i` got there after `first` did. The peer has proved its id there too, so a connection on the relay moves over.
-fn End.came_second(mut e: End, i: u64, first: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.came_second(mut e: End, i: u64, first: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if e.lines[i].route is .Direct(to) { go_direct(mut e, first, to, now) }
     e.hush(i, now)
 }
 
 /// Tells the peer that nothing comes of way `i`, so that it does not wait for the rest of the handshake.
-fn End.hush(mut e: End, i: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.hush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let packet = std.bytes.Bytes.new()
     let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
     if n > 0 { e.send(i, packet.view_of()) }
 }
 
 /// Ends the ways of dials that have their connection. While that is on the relay the direct ones go on.
-fn End.end_ways(mut e: End, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.end_ways(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let i: u64 = 0
     while i < e.lines.len_linear() {
         if !e.lines[i].up && !e.lines[i].incoming && e.find(e.lines[i].raw) is .Some(first) && (e.lines[first].route != .Relayed || e.lines[i].route == .Relayed) {
@@ -111,7 +111,7 @@ fn End.is_trying(e: End, raw: u64) -> bool { e.has_way(raw) || e.seeks.any({ s =
 fn End.lose_dial(mut e: End, raw: u64, why: str) { if !e.is_trying(raw) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: why.clone() } }) } }
 
 /// The link to the relay a peer names, which is opened if need be. 0 when that is not for us.
-fn End.link_to(mut e: End, relay: str, now: u64) -> u64 needs { quic.Native } fails { iroh.Error } {
+fn End.link_to(mut e: End, relay: str, now: u64) -> u64 needs { bquic.native.Native } fails { iroh.Error } {
     let url = iroh.RelayUrl.parse(relay)?
     // Whoever has no relay wants none.
     if e.ours.is_empty() { return 0 }
@@ -134,7 +134,7 @@ fn End.add_link(mut e: End, move l: Link, now: u64) -> u64 {
 }
 
 /// Link `via` is up: begins the ways that waited for it.
-fn End.start_by(mut e: End, via: u64, now: u64) needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.start_by(mut e: End, via: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     for d in e.take_dials(via) { e.start(d.peer, [.Relayed], via, d.alpn, d.raw, now) catch { x => e.lose_dial(d.raw, std.text.show(x)) } }
 }
 
@@ -191,7 +191,7 @@ fn End.move_home(mut e: End, move to: Vec<Link>) {
 }
 
 /// The app gives up the dial `raw`. False when there is none that is not a connection yet.
-fn End.end_dial(mut e: End, raw: u64, now: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Random } {
+fn End.end_dial(mut e: End, raw: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if e.find(raw) is .Some(_) || !e.is_trying(raw) { return false }
     for i in 0..e.lines.len_linear() {
         if e.lines[i].raw != raw { continue }
@@ -204,7 +204,7 @@ fn End.end_dial(mut e: End, raw: u64, now: u64) -> bool needs { quic.Native, std
 }
 
 /// Forgets the ways of the dial `raw` that are no connection.
-fn End.drop_ways(mut e: End, raw: u64) needs { quic.Native } {
+fn End.drop_ways(mut e: End, raw: u64) needs { bquic.native.Native } {
     e.dials.retain() { d => d.raw != raw }
     e.seeks.retain() { s => s.raw != raw }
     while e.lines.view_linear().find_index({ l => l.raw == raw && !l.up }) is .Some(i) { e.drop_line(i, .None) }

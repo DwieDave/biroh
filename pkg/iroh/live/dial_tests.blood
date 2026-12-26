@@ -12,7 +12,7 @@ priv fn on_udp(seed: u8) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Er
 }
 
 test "a dial finds the peer behind an address where nobody is and one where somebody else is" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, b, other) = (on_udp(0x33)?, on_udp(0x77)?, on_udp(0x19)?)
         let to = iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?, iroh.Endpoint.address(other)?.direct[0], iroh.Endpoint.address(b)?.direct[0]] }
         let conn = iroh.Endpoint.connect(a, to, NET)?
@@ -30,7 +30,7 @@ test "a dial finds the peer behind an address where nobody is and one where some
 }
 
 test "a dial that leads nowhere ends once" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, other) = (on_udp(0x33)?, on_udp(0x19)?)
         let wrong = iroh.Endpoint.address(other)?.direct[0]
         let there = iroh.EndpointAddr { id: id_of(0x77), direct: [wrong, wrong] }
@@ -46,7 +46,7 @@ test "a dial that leads nowhere ends once" {
 }
 
 test "a dial that is closed is over, and the peer never hears of a connection" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
         let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
         // The peer has answered, and we have not read that.
@@ -58,7 +58,7 @@ test "a dial that is closed is over, and the peer never hears of a connection" {
 }
 
 test "a stranger who refuses our protocol does not end the dial" {
-    provide { std.sys.Host, quic.Native, Live } {
+    provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
         let stranger = bind_as(0x19, iroh.Config { alpns: ["h3"], listen: [std.sys.SocketAddr.localhost(0)] })?
         let to = iroh.EndpointAddr { id: id_of(0x77), direct: [iroh.Endpoint.address(stranger)?.direct[0], iroh.Endpoint.address(b)?.direct[0]] }
@@ -72,7 +72,7 @@ test "a stranger who refuses our protocol does not end the dial" {
 
 /// UDP is cut until the relay has the connection. The direct way of the same dial then takes it over, and nobody had to
 /// trust anybody: whoever dials knew the address.
-priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+priv fn relay_then_direct(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
     provide { Plug } { provide { CutNet } { provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
         let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
@@ -96,7 +96,7 @@ priv fn relay_then_direct(url: str) needs { std.sys.Host, quic.Native, std.test.
 }
 
 /// True as for `dial` with the Rust peer.
-priv fn iroh_moves() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+priv fn iroh_moves() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let .Some(path) = peer_path() else { return true }
     provide { Plug } { provide { CutNet } { provide { Live } {
         let child = spawn(path, ["serve", "--relay", "--udp"])?
@@ -120,11 +120,11 @@ priv fn iroh_moves() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts
 }
 
 test "a connection to iroh that began on the relay moves to the address it was dialled at" {
-    provide { std.sys.Host, quic.Native } { assert iroh_moves()? }
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_moves()? }
 }
 
 test "a connection that began on the relay moves to the address it was dialled at" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -139,7 +139,7 @@ test "a connection that began on the relay moves to the address it was dialled a
 }
 
 /// Two endpoints on one relay each say something to each other over both, and nothing direct.
-priv fn across(one: str, two: str) needs { std.sys.Host, quic.Native, std.test.Asserts } fails { iroh.Error, std.NotFound } {
+priv fn across(one: str, two: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, std.NotFound } {
     provide { Live } {
         let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: one.clone() }) })?
         let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: two.clone() }) })?
@@ -172,7 +172,7 @@ priv fn across(one: str, two: str) needs { std.sys.Host, quic.Native, std.test.A
 }
 
 test "endpoints on two relays reach each other, each on the other's" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(2)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -188,7 +188,7 @@ test "endpoints on two relays reach each other, each on the other's" {
 }
 
 /// True as for `dial` with the Rust peer.
-priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+priv fn iroh_across() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let .Some(path) = peer_path() else { return true }
     let near = spawn(path, ["serve", "--relay"])?
     defer near.abort()
@@ -211,11 +211,11 @@ priv fn iroh_across() -> bool needs { std.sys.Host, quic.Native, std.test.Assert
 }
 
 test "reaches an iroh endpoint on a relay that is not ours" {
-    provide { std.sys.Host, quic.Native } { assert iroh_across()? }
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_across()? }
 }
 
 test "a relay that a peer names is dialled only for whoever has one, never past a proxy or less safely, and not kept" {
-    provide { std.sys.Host, quic.Native } {
+    provide { std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let there = iroh.EndpointAddr { id: id_of(0x77), relay: .Some("http://127.0.0.1:1") }

@@ -26,7 +26,7 @@ priv fn near() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4000) }
 priv fn far() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(4001) }
 
 /// Puts on the wire what may leave now, in bursts as an endpoint does: how large those are decides who waits.
-priv fn leave(mut c: quic.Connection, mut burst: quic.Burst, mut to: LongWire, now: u64) needs { quic.Native } fails { quic.Error } {
+priv fn leave(mut c: bquic.Connection, mut burst: bquic.Burst, mut to: LongWire, now: u64) needs { bquic.native.Native } fails { bquic.Error } {
     loop {
         let full = c.write_burst(mut burst, now)?
         for i in 0..burst.len() {
@@ -40,16 +40,16 @@ priv fn leave(mut c: quic.Connection, mut burst: quic.Burst, mut to: LongWire, n
 
 /// Whether all that either sent went over the line. A packet handed over beside it, such as the first, shows a round trip shorter
 /// than any that the line allows, and BBR goes by the shortest.
-priv fn all_carried(c: quic.Connection, s: quic.Connection, up: LongWire, down: LongWire) -> bool needs { quic.Native } {
+priv fn all_carried(c: bquic.Connection, s: bquic.Connection, up: LongWire, down: LongWire) -> bool needs { bquic.native.Native } {
     c.stats().bytes_sent == up.carried && s.stats().bytes_sent == down.carried
 }
 
 /// Until `c` has got `bytes` more across to `s`, or `ms` have passed.
-priv fn Run.go(mut r: Run, mut up: LongWire, mut down: LongWire, mut c: quic.Connection, mut s: quic.Connection, id: Option<quic.StreamId>, bytes: u64, ms: u64)
-    needs { quic.Native } fails { quic.Error }
+priv fn Run.go(mut r: Run, mut up: LongWire, mut down: LongWire, mut c: bquic.Connection, mut s: bquic.Connection, id: Option<bquic.wire.StreamId>, bytes: u64, ms: u64)
+    needs { bquic.native.Native } fails { bquic.Error }
 {
     let (until, goal) = (r.now + ms * 1_000_000, r.read + bytes)
-    let (block, got, burst) = (std.bytes.Bytes.zeroed(1_048_576), std.bytes.Bytes.new(), quic.Burst.new())
+    let (block, got, burst) = (std.bytes.Bytes.zeroed(1_048_576), std.bytes.Bytes.new(), bquic.Burst.new())
     while r.now < until && r.read < goal {
         if id is .Some(stream) {
             r.sent += c.stream_write(stream, block, false)?
@@ -72,23 +72,22 @@ priv fn Run.go(mut r: Run, mut up: LongWire, mut down: LongWire, mut c: quic.Con
 /// and in all that was written.
 priv struct Outcome { rate: u64, rtt_ms: u64, unread: u64, held: u64 }
 
-priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { quic.Native, std.test.Asserts } fails { quic.Error } {
+priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
-    let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
+    let theirs = bquic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
     defer theirs.close()
-    let ours = quic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
+    let ours = bquic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
     defer ours.close()
     let (r, up, down) = (Run {}, LongWire { rate }, LongWire {})
-    let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
+    let c = bquic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
     defer c.destroy()
-    let burst = quic.Burst.new()
+    let burst = bquic.Burst.new()
     leave(mut c, mut burst, mut up, r.now)?
     r.now = up.due()
     let first = up.take()
-    let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
+    let s = bquic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
-    s.read_packet(first, far(), near(), r.now) ?? ()
     r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
     let id = c.open_bidi_stream()?
     // The first half brings it up to speed.
@@ -104,7 +103,7 @@ priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { q
 }
 
 test "over 100 ms a stream is as fast as its window, and that grows only as far as it is told" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         let as_iroh = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 0, 40_000_000)?
         let larger = outcome(iroh.Config { alpns: [], max_packet: 1_452, max_stream_window: 10_000_000 }, 0, 100_000_000)?
         // Seven eighths of the window a round trip, as iroh: the peer hears of new room after each eighth.
@@ -116,7 +115,7 @@ test "over 100 ms a stream is as fast as its window, and that grows only as far 
 }
 
 test "CUBIC fills the queue before a slow line and BBR does not" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         // 20 Mbit/s.
         let bbr = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 2_500_000, 20_000_000)?
         let cubic = outcome(iroh.Config { alpns: [], max_packet: 1_452, congestion: .Cubic }, 2_500_000, 20_000_000)?
@@ -126,24 +125,23 @@ test "CUBIC fills the queue before a slow line and BBR does not" {
 
 /// Keys in the first `ms` of a stream, each pressed 5 ms after the answer to the one before could be there: the longest that
 /// one took one way, and when BBR first had the window halved to measure the line anew (0: never), both in ms.
-priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { quic.Native, std.test.Asserts } fails { quic.Error } {
+priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
     let config = iroh.Config { alpns: [], max_packet: 1_452 }
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
-    let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
+    let theirs = bquic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
     defer theirs.close()
-    let ours = quic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
+    let ours = bquic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
     defer ours.close()
     let (r, up, down) = (Run {}, LongWire {}, LongWire {})
-    let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
+    let c = bquic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
     defer c.destroy()
-    let burst = quic.Burst.new()
+    let burst = bquic.Burst.new()
     leave(mut c, mut burst, mut up, r.now)?
     r.now = up.due()
     let first = up.take()
-    let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
+    let s = bquic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
-    s.read_packet(first, far(), near(), r.now) ?? ()
     r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
     let (keys, bulk) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
     let (got, most, halved, widest, begin) = (std.bytes.Bytes.new(), 0u64, 0u64, 0u64, r.now)
@@ -168,7 +166,7 @@ priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { quic.Na
 }
 
 test "a key does not wait a whole round trip for a stream that has just begun" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         // 50 ms are the way itself, and with what waits before it a key takes up to 60. With bursts of ten from the start it
         // is 67 and more, and without ngtcp2.patch 145: the stream fills its window at once, and the next key waits for the
         // answer to that.
@@ -176,36 +174,36 @@ test "a key does not wait a whole round trip for a stream that has just begun" {
     }
 }
 
-test "BBR measures the line anew ten seconds after its shortest round trip, however little shorter that was" {
-    provide { quic.Native } {
-        // The stream begins about a second after the handshake. A key pressed when the window is halved waits, here up to 70 ms.
-        let (_, steady) = keys_beside(10_000, 60_000)?
-        let (_, later) = keys_beside(15_000, 3_600)?
-        assert steady > 8_800 && steady < 9_600
-        assert later > 13_500 && later < 14_200
+test "no key waits while BBR measures the line anew, since it does not while no queue stands" {
+    provide { bquic.native.Native } {
+        // The draft halves the window every ten seconds, and a key pressed then takes up to 70 ms. 50 are the way itself, and
+        // that is what the slowest took in each of 480 runs, half of them on a way that got shorter.
+        for quicker_from in [60_000u64, 3_600] {
+            let (slowest, halved) = keys_beside(15_000, quicker_from)?
+            assert slowest < 55 && halved == 0
+        }
     }
 }
 
 /// One stream runs, then nobody reads it any more, and keys are pressed for 20 s. Bytes that another stream gets across in the
 /// two seconds after that, and the slowest key, in ms.
-priv fn after_a_stuck_one() -> (u64, u64) needs { quic.Native, std.test.Asserts } fails { quic.Error } {
+priv fn after_a_stuck_one() -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
     let config = iroh.Config { alpns: [], max_packet: 1_452 }
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
-    let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
+    let theirs = bquic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
     defer theirs.close()
-    let ours = quic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
+    let ours = bquic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
     defer ours.close()
     let (r, up, down) = (Run {}, LongWire { rate: 12_500_000 }, LongWire {})
-    let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
+    let c = bquic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
     defer c.destroy()
-    let burst = quic.Burst.new()
+    let burst = bquic.Burst.new()
     leave(mut c, mut burst, mut up, r.now)?
     r.now = up.due()
     let first = up.take()
-    let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
+    let s = bquic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
-    s.read_packet(first, far(), near(), r.now) ?? ()
     r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
     let (stuck, keys) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
     r.go(mut up, mut down, mut c, mut s, .Some(stuck), std.u32.MAX.to_u64(), 3_000)?
@@ -233,7 +231,7 @@ priv fn after_a_stuck_one() -> (u64, u64) needs { quic.Native, std.test.Asserts 
 }
 
 test "a stream that nobody reads does not slow the next one" {
-    provide { quic.Native } {
+    provide { bquic.native.Native } {
         let (bytes, slowest) = after_a_stuck_one()?
         // About 21 MB and 51 ms. If BBR took the keys for the line's speed, it would be 2 kB and 110.
         assert bytes > 10_000_000 && slowest < 60

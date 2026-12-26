@@ -54,7 +54,7 @@ priv fn wait_talk() needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks, std
     }
 }
 
-test "a question, a long answer, and why it ended, over the network" { provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } { wait_talk()? } }
+test "a question, a long answer, and why it ended, over the network" { provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } { wait_talk()? } }
 
 priv fn wait_say(a: iroh.wait.Node, conn: iroh.Conn, what: str) -> bool needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
     let s = a.open(conn)?
@@ -64,7 +64,7 @@ priv fn wait_say(a: iroh.wait.Node, conn: iroh.Conn, what: str) -> bool needs { 
 }
 
 test "several tasks on one connection each get their own answer" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
             let a_work = fork { a.work()? }
@@ -84,7 +84,7 @@ test "several tasks on one connection each get their own answer" {
 }
 
 test "what cannot come any more ends the wait" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
             let a_work = fork { a.work()? }
@@ -144,7 +144,7 @@ priv fn wait_hear(a: iroh.wait.Node, to: iroh.EndpointAddr, alpn: str) -> str ne
 }
 
 test "each protocol has its handler, and they can change while bound" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         let to = b.address()?
         scope {
@@ -173,7 +173,7 @@ test "each protocol has its handler, and they can change while bound" {
 }
 
 test "a connect that is given up leaves no connection behind" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
             let a_work = fork { a.work()? }
@@ -197,7 +197,7 @@ test "a connect that is given up leaves no connection behind" {
 }
 
 test "a stream that is over is not a connection that is over, and no limit is one" {
-    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
             let a_work = fork { a.work()? }

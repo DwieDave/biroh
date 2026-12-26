@@ -2,16 +2,16 @@
 namespace iroh_speed
 
 /// Nanoseconds for one message of `size` bytes that a relay takes in and passes on, both ends counted.
-priv fn tls(size: u64, rounds: u64) -> u64 needs { quic.Native, std.sys.Fs } fails { quic.Error, std.sys.IoError } {
-    let srv_tls = quic.ServerTlsCtx.new(quic.ServerConfig {
+priv fn tls(size: u64, rounds: u64) -> u64 needs { bquic.native.Native, std.sys.Fs } fails { bquic.Error, std.sys.IoError } {
+    let srv_tls = bquic.ServerTlsCtx.new(bquic.ServerConfig {
         cert_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/cert.pem")?), key_pem: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/key.pem")?), alpn: ["http/1.1"],
     })?
     defer srv_tls.close()
-    let cli_tls = quic.ClientTlsCtx.new(quic.ClientConfig { alpn: ["http/1.1"], verify: .InsecureSkipVerify })?
+    let cli_tls = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: ["http/1.1"], verify: .InsecureSkipVerify })?
     defer cli_tls.close()
-    let srv = quic.TlsPipe.server(srv_tls)?
+    let srv = bquic.TlsPipe.server(srv_tls)?
     defer srv.close()
-    let cli = quic.TlsPipe.client(cli_tls, "localhost")?
+    let cli = bquic.TlsPipe.client(cli_tls, "localhost")?
     defer cli.close()
     let (wire, heard) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     for _ in 0..4 {
@@ -35,7 +35,7 @@ priv fn tls(size: u64, rounds: u64) -> u64 needs { quic.Native, std.sys.Fs } fai
         let _ = cli.open(wire, mut heard)?
         wire.clear()
     }
-    if heard.len() != size { fail quic.Error.InvalidState { detail: "nothing went through" } }
+    if heard.len() != size { fail bquic.Error.InvalidState { detail: "nothing went through" } }
     (std.perf.now_ns() - start) / rounds
 }
 
@@ -222,7 +222,7 @@ priv fn give(how: str, rounds: u64, config: iroh.Config) needs { iroh.Endpoint }
     iroh.Endpoint.close(at)?
 }
 
-priv fn relay(how: str) needs { std.sys.Fs, quic.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error } {
+priv fn relay(how: str) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error } {
     let config = iroh.live.RelayServerConfig { listen: std.sys.SocketAddr.localhost(45_000) }
     if how == "tls" {
         let chain = std.bytes.Bytes.new()
@@ -235,7 +235,7 @@ priv fn relay(how: str) needs { std.sys.Fs, quic.Native, iroh.live.Admission, st
     while true { r.step(1_000)? }
 }
 
-priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, quic.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, quic.Error, std.sys.IoError } {
+priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, bquic.native.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, bquic.Error, std.sys.IoError } {
     match what {
         "relay" => relay(how)?,
         "take" | "keys" => listen(what, how, args, config)?,
@@ -254,14 +254,14 @@ priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { st
 /// accept no packet longer than Ethernet carries, as iroh does; with `cubic` they use iroh's congestion control, and with
 /// `window=BYTES` a stream's window grows up to that. `keys` with `long` has 12 seconds beside the stream, and `take` with
 /// `pauses` stops reading for 3 of them.
-pub fn main() -> u8 fails { iroh.Error, quic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let ids: Vec<iroh.EndpointId> = []
     for byte in [1u8, 2u8] {
         let key = iroh.SecretKey.from_bytes([byte; 32])
         ids.push(key.id())
         key.wipe()
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
         let args = std.os.args()
         // beside FIRST SECOND JOIN_MS END_MS WINDOW QUEUE, for beside.py
         if args.len() == 7 && args[0] == "beside" {
