@@ -32,11 +32,11 @@ test "an endpoint says how its relays and its connections are doing" {
             defer stop.store(true, .Release)
             let url = "http://${up.recv()?.relay.text()}"
             let (a, b) = (relayed(0x33, url)?, relayed(0x77, url)?)
-            let a_work = fork { a.work() }
-            defer a_work.join_ok()
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
             defer a.shut()
-            let b_work = fork { b.work() }
-            defer b_work.join_ok()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
             defer b.shut()
             let served = fork { try wait_echo(b) }
             let seen: Option<(Vec<iroh.RelayStatus>, iroh.ConnStats)> = try status_seen(a, b)

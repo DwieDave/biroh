@@ -1133,6 +1133,7 @@ priv fn State.connect(mut s: State, at: iroh.Binding, to: iroh.EndpointAddr, alp
 }
 
 priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) needs { quic.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+    for e in 0..s.ends.len_linear() { if s.ends[e].end_dial(conn.raw, std.sys.Clock.now()) { return } }
     let (e, i) = s.line(conn)?
     s.ends[e].close_line(i, code, reason, std.sys.Clock.now())
 }

@@ -116,11 +116,11 @@ pub fn main() -> u8 fails { iroh.Error, iroh.wait.Error, std.Malformed } {
     provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.wait.Board.Live } {
         let (near, far) = (bound()?, bound()?)
         scope {
-            let work = fork { near.work() }
-            defer work.join_ok()
+            let work = fork { near.work()? }
+            defer { let _ = work.join() }
             defer near.shut()
-            let its_work = fork { far.work() }
-            defer its_work.join_ok()
+            let its_work = fork { far.work()? }
+            defer { let _ = its_work.join() }
             let served = fork { far.serve() { peer => let _ = try answer(far, peer) } }
             defer served.join_ok()
             defer far.shut()
@@ -137,6 +137,8 @@ pub fn main() -> u8 fails { iroh.Error, iroh.wait.Error, std.Malformed } {
 
 - **Every event wakes every task that waits.** That is nothing for a few dozen of them; whoever has hundreds of streams at once, or counts microseconds, is better off with `Endpoint.next` or `Endpoint.work`.
 - **`write_all` and `finish` don't say that the peer has it all.** Closing the connection right after them loses what is still on its way, so let the side that reads last close it.
+- **A call that is given up,** by `with_timeout` or a cancelled task, leaves nothing behind: a dial ends, and a connection that came up at that moment is closed. A peer that nobody accepts, though, waits until it goes, as with iroh.
+- **`work` fails when the network cannot go on,** and says why. All other calls then get `Ended`.
 - **`iroh.Endpoint.set_alpns`** changes the protocols of an endpoint that is bound, for connections that begin after it.
 
 ## What works

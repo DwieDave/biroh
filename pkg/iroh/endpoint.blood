@@ -288,7 +288,7 @@ pub shareable service Endpoint {
     fn trust(_conn: Conn) {}
     /// This machine's network is another now, or may be: what was set up for a path is made anew.
     fn network_changed(_at: Binding) {}
-    /// Closes at once: what was not delivered is lost, and no event follows on this side.
+    /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side.
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error };
     fn open(conn: Conn) -> Stream fails { Error };
     /// How many bytes were taken. Fewer than given means wait for `Writable`.

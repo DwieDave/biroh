@@ -45,6 +45,18 @@ test "a dial that leads nowhere ends once" {
     }
 }
 
+test "a dial that is closed is over, and the peer never hears of a connection" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        // The peer has answered, and we have not read that.
+        assert iroh.Endpoint.next(b, 50)? == .None
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        assert (try iroh.Endpoint.close_conn(conn, 0, "")) == .Err(.NotOpen)
+        assert both(a, b, 300, { _, _ => true })? == .None
+    }
+}
+
 test "a stranger who refuses our protocol does not end the dial" {
     provide { std.sys.Host, quic.Native, Live } {
         let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)

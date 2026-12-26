@@ -40,11 +40,11 @@ priv fn talk() needs { iroh.Endpoint, Board, std.tasks.Tasks, std.sys.Random, st
     let (a, b) = (bound()?, bound()?)
     let to = b.address()?
     scope {
-        let a_work = fork { a.work() }
-        defer a_work.join_ok()
+        let a_work = fork { a.work()? }
+        defer { let _ = a_work.join() }
         defer a.shut()
-        let b_work = fork { b.work() }
-        defer b_work.join_ok()
+        let b_work = fork { b.work()? }
+        defer { let _ = b_work.join() }
         defer b.shut()
         let served = fork { echo(b)? }
         let asked = try ask(a, to)
@@ -56,3 +56,53 @@ priv fn talk() needs { iroh.Endpoint, Board, std.tasks.Tasks, std.sys.Random, st
 }
 
 test "a question, a long answer, and why it ended" { provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } { talk()? } }
+
+test "what comes for a connection that nobody wants any more is not kept, nor is anything of a node that was shut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } {
+        let (a, b) = (bound()?, bound()?)
+        let to = b.address()?
+        let conn = iroh.Endpoint.connect(a.at, to, ALPN)?
+        let .Some(up) = iroh.Endpoint.next(a.at, 0)? else { fail std.NotFound {} }
+        a.close(conn, 0, "")
+        Board.tell(a.at, up)
+        assert Board.peer(conn) == .None
+
+        let _ = iroh.Endpoint.connect(a.at, to, ALPN)?
+        let .Some(called) = iroh.Endpoint.next(b.at, 0)? else { fail std.NotFound {} }
+        Board.tell(b.at, called)
+        b.shut()
+        assert (try b.accept()) == .Err(.Ended)
+        a.shut()
+    }
+}
+
+/// A network that breaks. Nothing but `work` is asked for here.
+priv layer Broken: iroh.Endpoint {
+    fn bind(_key: iroh.SecretKey, _config: iroh.Config) -> iroh.Binding fails { iroh.Error } { iroh.Binding { raw: 1 } }
+    fn address(_at: iroh.Binding) -> iroh.EndpointAddr fails { iroh.Error } { fail .NotOpen }
+    fn set_relay(_at: iroh.Binding, _relay: Option<iroh.Relay>) fails { iroh.Error } { fail .NotOpen }
+    fn set_alpns(_at: iroh.Binding, _alpns: Vec<str>) fails { iroh.Error } { fail .NotOpen }
+    fn next(_at: iroh.Binding, _timeout_ms: u64) -> Option<iroh.Event> fails { iroh.Error } { fail .Io { why: "the cable is cut" } }
+    fn lend(_at: iroh.Binding) -> std.sys.Poller fails { iroh.Error } { fail .NotOpen }
+    fn work(_at: iroh.Binding, mut _poller: std.sys.Poller, mut _events: Vec<iroh.Event>, mut _ready: Vec<std.sys.PollEvent>, _timeout_ns: u64) fails { iroh.Error } { fail .NotOpen }
+    fn found(_at: iroh.Binding, _host: str, _addrs: Vec<str>) fails { iroh.Error } { fail .NotOpen }
+    fn connect(_at: iroh.Binding, _to: iroh.EndpointAddr, _alpn: str) -> iroh.Conn fails { iroh.Error } { fail .NotOpen }
+    fn stats(_conn: iroh.Conn) -> iroh.ConnStats fails { iroh.Error } { fail .NotOpen }
+    fn relays(_at: iroh.Binding) -> Vec<iroh.RelayStatus> fails { iroh.Error } { fail .NotOpen }
+    fn close_conn(_conn: iroh.Conn, _code: u64, _reason: str) fails { iroh.Error } { fail .NotOpen }
+    fn open(_conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { fail .NotOpen }
+    fn write(_stream: iroh.Stream, _bytes: [u8]) -> u64 fails { iroh.Error } { fail .NotOpen }
+    fn finish(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
+    fn read(_stream: iroh.Stream, mut _into: std.bytes.Bytes, _max: u64) -> iroh.Read fails { iroh.Error } { fail .NotOpen }
+    fn reset(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
+    fn stop(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
+    fn close(_at: iroh.Binding) fails { iroh.Error } {}
+}
+
+test "why the network work ended is said, and whoever waits is told that it did" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Broken, Board.Live } {
+        let a = bound()?
+        assert (try a.work()) == .Err(.Io { why: "the cable is cut" })
+        assert (try a.accept()) == .Err(.Ended)
+    }
+}

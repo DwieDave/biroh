@@ -39,11 +39,11 @@ priv fn wait_talk() needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks, std
     let (a, b) = (wait_bound()?, wait_bound()?)
     let to = b.address()?
     scope {
-        let a_work = fork { a.work() }
-        defer a_work.join_ok()
+        let a_work = fork { a.work()? }
+        defer { let _ = a_work.join() }
         defer a.shut()
-        let b_work = fork { b.work() }
-        defer b_work.join_ok()
+        let b_work = fork { b.work()? }
+        defer { let _ = b_work.join() }
         defer b.shut()
         let served = fork { wait_echo(b)? }
         let asked = try wait_ask(a, to)
@@ -67,11 +67,11 @@ test "several tasks on one connection each get their own answer" {
     provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
-            let a_work = fork { a.work() }
-            defer a_work.join_ok()
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
             defer a.shut()
-            let b_work = fork { b.work() }
-            defer b_work.join_ok()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
             defer b.shut()
             let conn = a.connect(b.address()?, NET)?.conn
             let served = fork { try wait_echo(b) }
@@ -87,11 +87,11 @@ test "what cannot come any more ends the wait" {
     provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         let (a, b) = (wait_bound()?, wait_bound()?)
         scope {
-            let a_work = fork { a.work() }
-            defer a_work.join_ok()
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
             defer a.shut()
-            let b_work = fork { b.work() }
-            defer b_work.join_ok()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
             defer b.shut()
             let to = b.address()?
             assert (try a.connect(to, "other/1")) == .Err(.Closed(.NoProtocol))
@@ -148,11 +148,11 @@ test "each protocol has its handler, and they can change while bound" {
         let (a, b) = (wait_bound()?, wait_bound()?)
         let to = b.address()?
         scope {
-            let a_work = fork { a.work() }
-            defer a_work.join_ok()
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
             defer a.shut()
-            let b_work = fork { b.work() }
-            defer b_work.join_ok()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
             defer b.shut()
             let served = fork { std.tasks.for_n_unordered(2, 2) { _ => b.serve() { peer => let _ = try wait_greet(b, peer) } } }
             // One peer stays, and the next one is served beside it.
@@ -168,6 +168,59 @@ test "each protocol has its handler, and they can change while bound" {
             assert stays.is_ok() && first == .Ok("hello") && before == .Err(.Closed(.NoProtocol))
             assert after == .Ok("HELLO") && gone == .Err(.Closed(.NoProtocol))
             assert changed.is_ok() && empty is .Err(.Invalid { .. })
+        }
+    }
+}
+
+test "a connect that is given up leaves no connection behind" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        scope {
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
+            defer a.shut()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
+            defer b.shut()
+            let to = b.address()?
+            let (gave_up, left): (u64, u64) = (0, 0)
+            for _ in 0..20 {
+                let late = try { with_timeout(std.time.nanos(300_000)) { (try a.connect(to, NET)).is_err() } } catch { std.tasks.Timeout { .. } => true }
+                if late { gave_up += 1 }
+            }
+            std.tasks.sleep(std.time.millis(300)) ?? ()
+            while iroh.wait.Board.next_peer(b.at) is .Some(p) { if (try iroh.Endpoint.stats(p.conn)).is_ok() { left += 1 } }
+            // One that was up in time is none that was given up.
+            assert gave_up > 0 && left <= 20 - gave_up
+        }
+    }
+}
+
+test "a stream that is over is not a connection that is over, and no limit is one" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        scope {
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
+            defer a.shut()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
+            defer b.shut()
+            let conn = a.connect(b.address()?, NET)?.conn
+            let there = b.accept()?.conn
+            let s = a.open(conn)?
+            a.write_all(s, "ask")?
+            a.finish(s)?
+            let far = b.accept_stream(there)?
+            assert b.read_to_end(far, std.u64.MAX)?.view_of() == b"ask"
+            b.write_all(far, "answer")?
+            b.finish(far)?
+            assert a.read_to_end(s, 6)?.view_of() == b"answer"
+            assert (try a.write_all(s, "x")) == .Err(.Endpoint(.NotOpen)) && (try a.finish(s)) == .Err(.Endpoint(.NotOpen))
+            let _ = a.open(conn)?
+            b.close(there, 3, "enough")
+            assert a.closed(conn)? == .ByPeer { code: 3, reason: "enough" }
+            assert (try a.write_all(s, "x")) == .Err(.Closed(.ByPeer { code: 3, reason: "enough" }))
         }
     }
 }
