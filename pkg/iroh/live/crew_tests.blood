@@ -301,26 +301,30 @@ test "a relay with several threads ends when it is cancelled, and lets everybody
             for _ in 0..5 {
                 let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
                 defer there.release()
+                let at = std.sys.SocketAddr.localhost(1)
+                let begin: u64 = 0
+                let all: Vec<Raw> = Vec.new_linear()
+                defer raw_close_all(move all)
                 scope {
                     let work = fork { crew_at(3, tls, there)? }
                     let in_there: Option<std.sys.SocketAddr> = try there.recv()
-                    let at = in_there ?? std.sys.SocketAddr.localhost(1)
+                    at = in_there ?? at
                     let made: Option<Vec<Raw>> = try crew_guests(at, tls, [1, 2, 3, 4])
-                    let begin = std.sys.Clock.now()
-                    // Joins it, and it joins its workers.
+                    if move made is .Some(x) { raw_close_all(std.mem.replace(mut all, move x)) }
+                    begin = std.sys.Clock.now()
                     work.cancel()
-                    let .Some(all) = move made else { fail std.NotFound {} }
-                    defer raw_close_all(move all)
-                    assert std.sys.Clock.now() - begin < 5 * SECOND
-                    assert all_until(mut all) { all => all[0].over && all[1].over && all[2].over && all[3].over }
-                    let late = try std.sys.Net.connect(at, .None)
-                    match move late {
-                        .Ok(fd) => {
-                            std.sys.Net.close_quiet(move fd)
-                            assert false
-                        },
-                        .Err(_) => (),
-                    }
+                }
+                // The scope has waited for it, and it for its workers.
+                assert std.sys.Clock.now() - begin < 5 * SECOND
+                assert all.len_linear() == 4
+                assert all_until(mut all) { all => all[0].over && all[1].over && all[2].over && all[3].over }
+                let late = try std.sys.Net.connect(at, .None)
+                match move late {
+                    .Ok(fd) => {
+                        std.sys.Net.close_quiet(move fd)
+                        assert false
+                    },
+                    .Err(_) => (),
                 }
             }
         }
