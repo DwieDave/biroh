@@ -145,10 +145,8 @@ linear struct End {
 
 priv struct State { ends: Vec<End>, count: u64 }
 
-/// How much of one stream may wait to be read at first, as much as iroh allows: 100 Mbit/s over 100 ms. And how many
-/// streams a peer may have open.
+/// How much of one stream may wait to be read at first, as much as iroh allows: 100 Mbit/s over 100 ms.
 priv const STREAM_ROOM: u64 = 1_250_000
-priv const MAX_STREAMS: u64 = 128
 /// Messages that wait for the app.
 priv const MAIL_MOST: u64 = 256
 
@@ -159,11 +157,12 @@ priv const MAIL_MOST: u64 = 256
 priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
     bquic.TransportConfig {
         congestion_control: match config.congestion { .Bbr => .Bbr, .Cubic => .Cubic }
-        max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM,
+        max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, max_idle_timeout_ms: config.idle_ms, keep_alive_ms: config.keep_alive_ms, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM,
         // As in iroh.
         max_paths: config.max_paths, max_peer_addresses: 32, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' two-way streams and the peer's one-way ones at once, so that those nobody reads never stop the others.
-        initial_max_streams_bidi: MAX_STREAMS, initial_max_streams_uni: MAX_STREAMS, initial_max_stream_data_uni: STREAM_ROOM, initial_max_data: 3 * MAX_STREAMS * config.max_stream_window,
+        initial_max_streams_bidi: config.max_streams, initial_max_streams_uni: config.max_one_way_streams, initial_max_stream_data_uni: STREAM_ROOM,
+        initial_max_data: config.max_unread ?? std.num.max(1, 2 * config.max_streams + config.max_one_way_streams) * config.max_stream_window,
     }
 }
 

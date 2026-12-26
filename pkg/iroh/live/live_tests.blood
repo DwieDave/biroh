@@ -329,3 +329,29 @@ test "a stream goes before another by its priority, or because it takes no turns
         assert overtaken(-1, true)? == 1_000_000
     }
 }
+
+test "a peer opens as many streams as we allow, and a connection holds as much unread" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let small = config.clone()
+        small.max_streams = 3
+        small.max_one_way_streams = 0
+        small.max_unread = .Some(1_250_000)
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, small)?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let streams: Vec<iroh.Stream> = []
+        for _ in 0..3 { streams.push(iroh.Endpoint.open(conn)?) }
+        assert (try iroh.Endpoint.open(conn)) is .Err(_) && (try iroh.Endpoint.open_one_way(conn)) is .Err(_)
+        // Three megabytes that nobody reads. The rest waits at the sender.
+        let long: Vec<u8> = Vec.filled(1_000_000, 7u8)
+        for s in streams { let _ = iroh.Endpoint.write(s, long)? }
+        let theirs = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })?
+        let .Some(.Opened { stream }) = theirs else { fail Missing { what: "a stream", instead: "nothing" } }
+        let _ = both(a, b, 1_000, { _, _ => false })?
+        let came = iroh.Endpoint.stats(stream.conn)?.received_bytes
+        assert came > 1_250_000 && came < 1_500_000
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}

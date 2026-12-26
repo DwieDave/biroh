@@ -184,6 +184,10 @@ test "the test layer refuses what a real endpoint refuses" {
         }
         for max_packet in [1_199u64, 8_941] { assert (try bound(2, Config { alpns: [ALPN], max_packet })) is .Err(.Invalid { .. }) }
         for max_stream_window in [1_249_999u64, 1_000_000_001] { assert (try bound(2, Config { alpns: [ALPN], max_stream_window })) is .Err(.Invalid { .. }) }
+        for wrong in [
+            Config { alpns: [ALPN], max_streams: 65_537 }, Config { alpns: [ALPN], max_one_way_streams: 65_537 }, Config { alpns: [ALPN], max_unread: .Some(1_249_999) }
+            Config { alpns: [ALPN], idle_ms: 999 }, Config { alpns: [ALPN], idle_ms: 12_000 }, Config { alpns: [ALPN], keep_alive_ms: 30_000 }
+        ] { assert (try bound(2, wrong)) is .Err(.Invalid { .. }) }
         Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
     }
 }
