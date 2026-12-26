@@ -11,6 +11,7 @@ A relay passes packets between endpoints that can't reach each other directly. I
 - **A renewed certificate** needs a restart.
 - **It speaks version 3 of the relay protocol only,** which iroh has from 1.6 on.
 - **One thread or several.** `step` serves in the thread that calls it. Under load, up to three more help with reading, ciphers and writing. `run(threads)` serves with that many threads beside the calling one, until its task is cancelled. The calling thread takes logins and requests, and each client then belongs to one of the others. It takes 64 threads at most, and more count as 64. Choose one way from the start: `run` fails if somebody has already logged in through `step`.
+- **How many threads for `run`?** With one for each of the Mac's 18 cores our relay was ahead of iroh's in [every row](benchmarks.md#the-relay-under-load). They cost 1.5 to 3 times the CPU of `step` for the same traffic, and only one row was clearly faster for it: packets of 16,000 bytes over https, by 61 %. Packets of 1,200 bytes one or two threads pass on about as fast, for a third or half of the CPU. For few clients with small packets two are enough. With large packets over https two were 17 % slower than iroh's relay, though not in every run, and one was 44 % slower.
 - **With `run`, several threads ask `Admission` at once.** A layer of your own has to be ready for that.
 
 | Limit | |
