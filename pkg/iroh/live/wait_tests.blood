@@ -184,14 +184,20 @@ test "a connect that is given up leaves no connection behind" {
             defer b.shut()
             let to = b.address()?
             let (gave_up, left): (u64, u64) = (0, 0)
+            // It may come up just when time is up: then nobody gave up the call, and what it returned is thrown away here.
+            let came = std.sync.Atomic.new<u64>(0)
             for _ in 0..20 {
-                let late = try { with_timeout(std.time.nanos(300_000)) { (try a.connect(to, NET)).is_err() } } catch { std.tasks.Timeout { .. } => true }
+                let late = try { with_timeout(std.time.nanos(300_000)) {
+                    let failed = (try a.connect(to, NET)).is_err()
+                    if !failed { let _ = came.fetch_add(1, .Relaxed) }
+                    failed
+                } } catch { std.tasks.Timeout { .. } => true }
                 if late { gave_up += 1 }
             }
             std.tasks.sleep(std.time.millis(300)) ?? ()
             while iroh.wait.Board.next_peer(b.at) is .Some(p) { if (try iroh.Endpoint.stats(p.conn)).is_ok() { left += 1 } }
-            // One that was up in time is none that was given up.
-            assert gave_up > 0 && left <= 20 - gave_up
+            let kept: u64 = came.load(.Relaxed)
+            assert gave_up > 0 && left <= kept
         }
     }
 }

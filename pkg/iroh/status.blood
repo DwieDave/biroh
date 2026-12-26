@@ -24,9 +24,23 @@ pub struct ConnStats {
     pub max_datagram: u64
 }
 
+/// Which path carries what a stream sends.
+@derive(Copy, Eq, Show)
+pub enum Affinity {
+    /// The one in use, whichever that is.
+    Any
+    /// This one only, also when it is not in use. What is sent waits while there is no such path, and when it is gone until this is
+    /// set anew.
+    Path { id: u32 }
+    /// None: what is sent waits.
+    Blocked
+}
+
 /// One way to the peer that works.
 @derive(Copy, Eq, Show)
 pub struct PathStatus {
+    /// Its number, for `Affinity`. No other path of this connection ever has it.
+    pub id: u32
     /// The peer's address there, or none for the relay.
     pub direct: Option<std.sys.SocketAddr>
     /// How long a packet and its answer take there, smoothed over the last ones.

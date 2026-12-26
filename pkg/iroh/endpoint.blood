@@ -320,6 +320,8 @@ pub shareable service Endpoint {
     /// Of what waits to be sent, a stream with a higher priority goes first. All begin with 0. Those with the same one take turns
     /// packet by packet, unless `in_turns` is false: such a stream goes before them, and as a whole.
     fn set_priority(stream: Stream, priority: i32, in_turns: bool) fails { Error };
+    /// Binds a stream to one of `paths`, or holds it back. All begin with `Any`.
+    fn set_affinity(stream: Stream, to: Affinity) fails { Error };
     /// Gives up sending.
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.

@@ -1103,7 +1103,7 @@ priv fn State.paths(s: State, conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { i
     let relay = made_up(s.ends[e].lines[i].raw)
     let all: Vec<iroh.PathStatus> = []
     for p in s.ends[e].lines[i].quic.paths() {
-        if p.proven { all.push(iroh.PathStatus { direct: if p.remote == relay { .None } else { .Some(p.remote) }, rtt_ns: p.smoothed_rtt_ns, in_use: p.in_use }) }
+        if p.proven { all.push(iroh.PathStatus { id: p.id, direct: if p.remote == relay { .None } else { .Some(p.remote) }, rtt_ns: p.smoothed_rtt_ns, in_use: p.in_use }) }
     }
     all
 }
@@ -1235,6 +1235,14 @@ priv fn State.set_priority(mut s: State, stream: iroh.Stream, priority: i32, in_
     } catch { q => fail of_quic(q) }
 }
 
+priv fn State.set_affinity(mut s: State, stream: iroh.Stream, to: iroh.Affinity) fails { iroh.Error } {
+    let (e, i) = s.line(stream.conn)?
+    let bound: bquic.StreamAffinity = match to { .Any => .Any, .Path { id } => .Path { id }, .Blocked => .Blocked }
+    let id = stream_id(stream)?
+    s.ends[e].lines[i].quic.set_stream_affinity(id, bound) catch { q => fail of_quic(q) }
+    s.ends[e].wake()
+}
+
 priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
@@ -1280,6 +1288,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn deliver(stream: iroh.Stream) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.deliver(stream)? } }
     fn read(stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read(stream, mut into, max)? } }
     fn set_priority(stream: iroh.Stream, priority: i32, in_turns: bool) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_priority(stream, priority, in_turns)? } }
+    fn set_affinity(stream: iroh.Stream, to: iroh.Affinity) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_affinity(stream, to)? } }
     fn reset(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.reset(stream, code)? } }
     fn stop(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stop(stream, code)? } }
     fn send_datagram(conn: iroh.Conn, message: [u8]) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.send_datagram(conn, message)? } }

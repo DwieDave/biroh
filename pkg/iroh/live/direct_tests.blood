@@ -115,13 +115,24 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
         // Both know the same, each from its side.
         for (conn, to) in [(p.ours.conn, to_b), (p.theirs.conn, to_a)] { assert ways(conn)? == (if paths == 1 { [(to, true)] } else { [(.None, false), (to, true)] }) }
 
-        // Cut with data under way. It arrives through the relay.
+        // Cut with data under way. It arrives through the relay, but for a stream that is bound to the path that is gone.
+        let bound = iroh.Endpoint.open(p.ours.conn)?
+        for way in iroh.Endpoint.paths(p.ours.conn)? { if way.in_use { iroh.Endpoint.set_affinity(bound, .Path { id: way.id })? } }
         Cable.cut(true)
+        say(bound, "seven")?
         say(p.ours, "five")?
         say(p.theirs, "six")?
         assert both_move(p, 12_000)? == (.None, .None)
         assert hear(p.a, p.b, p.theirs, 4, 5_000)? == "five"
         assert hear(p.a, p.b, p.ours, 3, 5_000)? == "six"
+        // Before 0.3 there was one path, and it moved.
+        if paths > 1 {
+            assert both(p.a, p.b, 500, { at, e => at == p.b && e is .Opened { .. } })? == .None
+            iroh.Endpoint.set_affinity(bound, .Any)?
+            let opened = both(p.a, p.b, 5_000, { at, e => at == p.b && e is .Opened { .. } })?
+            let .Some(.Opened { stream: late }) = opened else { fail std.NotFound {} }
+            assert hear(p.a, p.b, late, 5, 5_000)? == "seven"
+        }
     } } }
     true
 }
