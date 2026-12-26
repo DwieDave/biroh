@@ -8,7 +8,13 @@
 iroh.Config { alpns: ["example/1"], congestion: .Bbr }
 ```
 
-With it, 0.3 is a little quicker than 0.2.2 there: the median message comes back 10 % sooner, and the transfer is as fast.
+With it, the median message comes back 10 % sooner on that line than with 0.2.2, and the transfer is as fast. **On a line of 100 ms the transfer with `.Bbr` is slower than with 0.2.2:** by 4.8 % over 40 seconds, in 19 of 20 pairs of runs, and by 6.4 % over 12 seconds, in 26 of 30.
+
+The new default against 0.2.2's, on the other lines we measured:
+
+- 100 ms: the transfer is 2 to 4 % faster, and messages take as long.
+- 20 Mbit/s with a short queue: the transfer is 4 % faster, and the median message takes 10 to 17 % longer.
+- 20 Mbit/s with a very short queue, 20 packets: the transfer is 26 % slower, in 29 of 30 pairs, and the median message comes back 5 % sooner.
 
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 
@@ -36,8 +42,8 @@ What a program written for 0.2 has to change:
 Nothing to do for whoever uses it, except on Linux arm64: whoever has built the C libraries there has to run `vendor/quic/native.sh` again, since ngtcp2 has changed.
 
 - Two of our own connections with BBR share a line whose queue is deep. On a real line the second one gets 34 to 49 % of it, where before it got 11 to 19 in 46 of 48 starts. That is the third change in [`ngtcp2.patch`](https://github.com/DwieDave/biroh/blob/v0.2.2/vendor/quic/README.md#the-c-libraries). A connection alone is as fast as before.
-- It is now measured [how connections share a line](benchmarks.md#sharing-a-line), simulated and on a real one, and what stays unfair: where the queue is short, BBR takes four fifths of the line from a CUBIC connection.
-- `iroh.Config.congestion: .Cubic` is measured on the three lines as well, see [the comparison](benchmarks.md). BBR stays the default.
+- It is now measured [how connections share a line](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md#sharing-a-line), simulated and on a real one, and what stays unfair: where the queue is short, BBR takes four fifths of the line from a CUBIC connection.
+- `iroh.Config.congestion: .Cubic` is measured on the three lines as well, see [the comparison](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md). BBR stays the default.
 - [`vendor/quic/README.md`](https://github.com/DwieDave/biroh/blob/v0.2.2/vendor/quic/README.md#the-c-libraries) says how new C libraries for Linux get into this repository: CI builds and tests them, and somebody commits them by hand.
 
 ## 0.2.1
@@ -46,7 +52,7 @@ Nothing to do for whoever uses it.
 
 - An endpoint with several reflectors asks the one that answered once more, a second later, before it goes to the others: a single lost packet no longer changes our address behind a NAT that shows each of them another port.
 - After `network_changed` all reflectors are asked at once, and an answer that was still on its way from the network before does not count.
-- The [comparison](benchmarks.md) has runs over 40 seconds, in which iroh's slowest key is the better one, and `measure.py` can repeat them.
+- The [comparison](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md) has runs over 40 seconds, in which iroh's slowest key is the better one, and `measure.py` can repeat them.
 
 ## 0.2.0
 

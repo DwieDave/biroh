@@ -15,8 +15,6 @@ priv const MAX_HALF: u64 = 256
 priv const MAX_UNPROVEN: u64 = 64
 /// And those of one host, or of one endpoint on the relay.
 const MAX_OF_ONE: u64 = 16
-/// How many bursts of one connection leave before others have their turn.
-priv const TURNS: u64 = 8
 /// Who had no packet for so long gives back the room for them. Not sooner: it is made anew, all of its half a megabyte,
 /// before the next packet comes in or goes out, and a key would wait for that.
 const QUIET_ROOM_NS: u64 = 5_000_000_000
@@ -367,23 +365,19 @@ fn End.flush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     if !e.can_leave(i) { return }
     e.lines[i].sent = true
     let b = e.burst.pop() ?? bquic.Burst.new()
-    // Not for ever, so that what comes in has its turn. Then there is no waiting before the rest.
-    for turn in 0..TURNS {
-        let full = e.lines[i].quic.write_burst(mut b, now) ?? false
-        if full && turn + 1 == TURNS { e.more = true }
-        if b.len() > 0 {
-            e.lines[i].single = turn == 0 && b.len() == 1 && !e.lines[i].bulk
-            e.lines[i].bulk = false
-        }
-        let at: u64 = 0
-        while at < b.len() {
-            let n = b.alike(at)
-            e.send_alike(b, at, n, i)
-            at += n
-        }
-        if !full { break }
+    // One burst, so that what comes in has its turn: a key waits for all that leaves before it. Then there is no waiting before the rest.
+    if e.lines[i].quic.write_burst(mut b, now) ?? false { e.more = true }
+    if b.len() > 0 {
+        e.lines[i].single = b.len() == 1 && !e.lines[i].bulk
+        e.lines[i].bulk = false
+        e.used = now
     }
-    if b.len() > 0 { e.used = now }
+    let at: u64 = 0
+    while at < b.len() {
+        let n = b.alike(at)
+        e.send_alike(b, at, n, i)
+        at += n
+    }
     e.burst.push(move b)
 }
 
@@ -580,6 +574,10 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bqu
     e.drop_line(i, .Some(why))
 }
 
+/// Tells the app to look at a stream, once until it hears of it. `next` hands out one event a round, and a stream that never ends
+/// makes one a round: a second one of it would have everybody behind it wait for good.
+fn End.hint(mut e: End, event: iroh.Event) { if !e.events.contains(event) { e.events.push(event.clone()) } }
+
 /// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
 /// another way of the same dial was faster.
 priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
@@ -615,12 +613,12 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 e.events.push(if stream.is_one_way() { .OpenedOneWay { stream } } else { .Opened { stream } })
             },
             .StreamDelivered { id } => e.settle_delivery(i, id.raw(), .None),
-            .StreamReadable { id, .. } | .StreamReset { id, .. } => e.events.push(.Readable { stream: iroh.Stream { conn, raw: id.raw() } }),
+            .StreamReadable { id, .. } | .StreamReset { id, .. } => e.hint(.Readable { stream: iroh.Stream { conn, raw: id.raw() } }),
             .StreamStopSending { id, error_code } => {
-                e.events.push(.Writable { stream: iroh.Stream { conn, raw: id.raw() } })
+                e.hint(.Writable { stream: iroh.Stream { conn, raw: id.raw() } })
                 e.settle_delivery(i, id.raw(), .Some(error_code))
             },
-            .StreamWritable { id } => e.events.push(.Writable { stream: iroh.Stream { conn, raw: id.raw() } }),
+            .StreamWritable { id } => e.hint(.Writable { stream: iroh.Stream { conn, raw: id.raw() } }),
             .DatagramReceived => loop {
                 e.show_early(i)
                 let message = std.bytes.Bytes.new()
@@ -885,21 +883,28 @@ priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
     for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } }
 }
 
+/// The oldest event, if there is one.
+priv fn End.hand_out(mut e: End) -> Option<Turn> {
+    let .Some(event) = e.events.try_remove(0) else { return .None }
+    .Some(if event is .LookUp { host } { .LookUp { host: host.clone() } } else { .Done(.Some(event)) })
+}
+
 /// One step. `ready`: what the wait before it found.
 priv fn end_turn(mut e: End, end: u64, ready: Vec<std.sys.PollEvent>, mut count: u64) -> Turn
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs }
 {
     e.waiting = false
+    e.notice(ready)
+    // What waits already goes before another round, which would only add to it. So there soon is one, and a busy app still answers its peers.
+    if e.hand_out() is .Some(turn) { return move turn }
     if e.flood {
         e.flood = false
         return .Pause
     }
-    e.notice(ready)
-    // Before anything else, so a busy app still answers its peers.
     let poller = e.poller.share()
     std.sync.Shared.with_mutex(poller) { mut p => e.step(mut p, mut count) }
     poller_release(move poller)
-    if e.events.try_remove(0) is .Some(event) { return if event is .LookUp { host } { .LookUp { host: host.clone() } } else { .Done(.Some(event)) } }
+    if e.hand_out() is .Some(turn) { return move turn }
     let now = std.sys.Clock.now()
     if now >= end { return .Done(.None) }
     e.waiting = true

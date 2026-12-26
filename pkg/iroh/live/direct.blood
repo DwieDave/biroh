@@ -332,7 +332,8 @@ priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
 priv fn settle(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     let .Some(far) = e.lines[i].quic.remote_addr() else { return }
     let route: Route = if far == made_up(e.lines[i].raw) { .Relayed } else { .Direct(far) }
-    if route == e.lines[i].route { return }
+    // A first packet from another address moves QUIC there already. Whoever sent it on may not be the peer, until an answer from there.
+    if route == e.lines[i].route || !e.lines[i].quic.paths().any({ p => p.remote == far && p.proven }) { return }
     e.lines[i].route = route
     e.count_direct(i)
     if e.lines[i].up { e.events.push(.Moved { conn: iroh.Conn { raw: e.lines[i].raw }, direct: if route == .Relayed { .None } else { .Some(far) } }) }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures these packages beside iroh 1.7.0 on this machine and prints the tables of docs/benchmarks.md, which says how to
+"""Measures these packages beside iroh 1.7.0 on this machine and prints tables of them. docs/benchmarks.md says how to
 build what it needs.
 
     pkg/iroh/speed/measure.py [ROUNDS [longer] [ours] [more] [from=N]]

@@ -45,6 +45,8 @@ priv fn Network.end(n: Network, at: Binding) -> u64 fails { Error } {
 
 priv fn Network.tell(mut n: Network, conn: Conn, move event: Event) {
     let end = n.conns[conn.index()].ends[conn.side()]
+    // As on the network, an app is told to look at a stream once until it hears of it.
+    if (event is .Readable { .. } || event is .Writable { .. }) && n.ends[end].events.contains(event) { return }
     n.ends[end].events.push(move event)
 }
 

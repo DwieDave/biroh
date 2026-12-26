@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""What one connection leaves another that joins it, over 250 starts for each case. The table in docs/benchmarks.md comes from this.
+"""What one connection leaves another that joins it, over 250 starts for each case. docs/benchmarks.md links to 0.2's table.
 It needs `blood build iroh_speed.main -o target/iroh_speed`, no network, and about 14 minutes on 12 cores.
 
     pkg/iroh/speed/beside.py [CORES | FILE]
 
-Every single value goes to target/beside.json. With a FILE, such as beside.json here, it only prints the table of that one.
+Every single value goes to target/beside.json. With a FILE of that kind it only prints its table.
 
 The line is made up: 100 Mbit/s, 20 ms each way. The random numbers in BBR differ each time, so the worst start does too."""
 import json, os, statistics, subprocess, sys
