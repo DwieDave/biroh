@@ -554,7 +554,6 @@ priv fn without_a_goodbye(restart: bool) -> (Option<iroh.Close>, u64) needs { ir
         if calm > 50 && stream is .None {
             stream = .Some(iroh.Endpoint.open(conn)?)
             if restart { iroh.Endpoint.close(b)? } else { iroh.Endpoint.close_conn(theirs, 7, "")? }
-            while (try std.sys.Net.recv_from(middle, mut buf, 65_536)) is .Ok(_) { buf.clear() }
             if restart {
                 b = bind_as(0x77, config)?
                 there = iroh.Endpoint.address(b)?.direct[0]
@@ -563,7 +562,8 @@ priv fn without_a_goodbye(restart: bool) -> (Option<iroh.Close>, u64) needs { ir
         }
         if stream is .Some(s) { say(s, "is anybody there?")? }
         while (try std.sys.Net.recv_from(middle, mut buf, 65_536)) is .Ok(from) {
-            let _ = std.sys.Net.send_to(middle, if from.addr == home { there } else { home }, buf.view_of()) ?? 0
+            // The goodbye gets lost, and what else there is then.
+            if since == 0 || std.perf.now_ns() > since + 50_000_000 { let _ = std.sys.Net.send_to(middle, if from.addr == home { there } else { home }, buf.view_of()) ?? 0 }
             buf.clear()
         }
     }
