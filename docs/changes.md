@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-**Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s with a long queue, a message sent during a transfer came back after 456 ms in the median, with v0.2.2 after 107. The slowest took 569 ms instead of 283. The transfer itself is 4 % faster. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
+**Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s and 40 ms with a long queue, a message sent during a transfer of 40 seconds came back after 456 ms in the median, with v0.2.2 after 107. The slowest took 569 ms instead of 283. The transfer itself was 4 % faster. That was on a busy Mac with a simulated line, on 26 December 2026. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
 
 ```blood
 iroh.Config { alpns: ["example/1"], congestion: .Bbr }
