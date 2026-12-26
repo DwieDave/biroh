@@ -13,7 +13,7 @@ pub linear struct DiscoveryServer {
     pub addr: std.sys.SocketAddr,
 }
 
-pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> DiscoveryServer needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { iroh.Error } {
+pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> DiscoveryServer needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
     // As iroh's: no streams, and whoever says nothing for 35 seconds is forgotten.
     let transport = bquic.TransportConfig { send_observed: true, max_idle_timeout_ms: 35_000, initial_max_streams_bidi: 0, initial_max_streams_uni: 0 }
     let server = bquic.live.Server.bind(at, bquic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: [DISCOVERY], transport, max_connections: 4_096 }) catch { e => fail of_quic(e) }

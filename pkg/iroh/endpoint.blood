@@ -247,7 +247,8 @@ pub struct Config {
     pub watch_network: bool = true
     /// Asks the router to let others in (PCP, NAT-PMP, UPnP).
     pub port_mapping: bool = false
-    /// Records every connection for `read_qlog`.
+    /// Records every connection for `read_qlog`. Whoever reads that learns the addresses of both sides, the connection ids, why it ended and
+    /// when how much was sent, but nothing of what was sent, and no keys.
     pub qlog: bool = false
 }
 
@@ -333,6 +334,8 @@ pub enum Event {
     Datagram { conn: Conn },
     /// `send_datagram` takes messages again after it did not.
     DatagramWritable { conn: Conn },
+    /// After `open`, or with `one_way` `open_one_way`, failed with `StreamLimit`: the peer allows more of them.
+    StreamsAvailable { conn: Conn, one_way: bool },
     /// The connection is over, or never came up. Its handles are dead.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
@@ -365,7 +368,7 @@ pub enum Event {
 /// Whether the event is about `conn` or one of its streams.
 pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
-        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .Early { conn: c, .. } | .EarlyOver { conn: c, .. } => c == conn,
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .StreamsAvailable { conn: c, .. } | .Early { conn: c, .. } | .EarlyOver { conn: c, .. } => c == conn,
         .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
         .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } | .Knocking { .. } | .Seek { .. } => false,
     }
@@ -514,7 +517,8 @@ pub shareable service Endpoint {
     fn frames(_conn: Conn) -> Vec<FrameCount> fails { Error } { fail not_yet() }
     /// What has happened since `bind`.
     fn counters(_at: Binding) -> Counters fails { Error } { fail not_yet() }
-    /// Appends what was recorded of a connection since the last call, as qlog (JSON text sequences). False when there is nothing.
+    /// Appends what was recorded of a connection since the last call, false when there is nothing. The pieces one after another are a file for
+    /// qlog's viewers (.sqlog). 4 MiB are kept, so ask often, and once more after `Closed`: the ends of the last 16 connections are kept.
     fn read_qlog(_conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } { fail not_yet() }
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
     /// read what was sent last, for a second at most.

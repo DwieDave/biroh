@@ -363,6 +363,11 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
         []
     }
+    /// Nothing is sent here, so there is nothing to record.
+    fn read_qlog(conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+        false
+    }
     fn report(at: Binding) -> NetReport fails { Error } {
         let relays = std.sync.Shared.with_mutex(net) { mut n => n.relays(at)? }
         NetReport { udp_v4: false, udp_v6: false, public_v4: .None, public_v6: .None, varies: .None, mapped: .None, captive: .None, relays }
