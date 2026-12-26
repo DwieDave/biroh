@@ -61,7 +61,7 @@ A plain `iroh.Config` has no relay.
 ## Streams and datagrams
 
 - `open` opens a stream that both sides write to, `open_one_way` one that only you write to.
-- Read every stream that a peer opens to its end, or end it with `stop`. From 0.3.1 on, one that is left lying takes one of the peer's `max_streams` places for as long as the connection lives.
+- Read every stream that a peer opens to its end, or end it with `stop`. One that is left lying takes one of the peer's `max_streams` places for as long as the connection lives.
 - `deliver` instead of `finish` lets you know when the peer has everything. Its QUIC has it then, which doesn't say that its app has read it.
 - `set_priority` lets one stream overtake the others, or keeps it from taking turns. `set_affinity` binds a stream to one path, or holds it back.
 - `send_datagram` sends a message that may get lost, up to `ConnStats.max_datagram` bytes, which depends on the path. When too many wait it takes no more until `Event.DatagramWritable`, or drops the oldest if you say so.
