@@ -1,0 +1,53 @@
+# Changes
+
+## 0.3.0
+
+QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
+
+New:
+
+- **Several paths at once,** as iroh has them. A connection finds a direct path also with an iroh peer, and keeps the relay behind it.
+- **Datagrams and one-way streams,** both ways with iroh.
+- `deliver` ends a stream and `Event.Delivered` says when the peer has all of it.
+- `set_priority` and `set_affinity`: which stream goes first, and on which path.
+- `iroh.wait`: calls that return when what they ask for is there, for tasks.
+- `stats`, `paths` and `relays` tell how a connection, each of its paths and each relay is doing.
+- More to set, for all connections or for one that is up: see [settings](connections.md#settings).
+- `export_key`, `add_address`, `set_alpns`. `close_conn` also gives up a dial.
+
+What a program written for 0.2 has to change:
+
+- The `Dep` and `Grant` lines, see the [README](../README.md#add-it).
+- `quic.Native` is `bquic.native.Native`.
+- `iroh.Event` has more cases: `OpenedOneWay`, `Delivered`, `Datagram` and `DatagramWritable`. A `match` without `_` has to name them.
+- A layer of your own for `iroh.Endpoint` has to have the new calls.
+
+## 0.2.2
+
+Nothing to do for whoever uses it, except on Linux arm64: whoever has built the C libraries there has to run `vendor/quic/native.sh` again, since ngtcp2 has changed.
+
+- Two of our own connections with BBR share a line whose queue is deep. On a real line the second one gets 34 to 49 % of it, where before it got 11 to 19 in 46 of 48 starts. That is the third change in [`ngtcp2.patch`](https://github.com/DwieDave/biroh/blob/v0.2.2/vendor/quic/README.md#the-c-libraries). A connection alone is as fast as before.
+- It is now measured [how connections share a line](benchmarks.md#sharing-a-line), simulated and on a real one, and what stays unfair: where the queue is short, BBR takes four fifths of the line from a CUBIC connection.
+- `iroh.Config.congestion: .Cubic` is measured on the three lines as well, see [the comparison](benchmarks.md). BBR stays the default.
+- [`vendor/quic/README.md`](https://github.com/DwieDave/biroh/blob/v0.2.2/vendor/quic/README.md#the-c-libraries) says how new C libraries for Linux get into this repository: CI builds and tests them, and somebody commits them by hand.
+
+## 0.2.1
+
+Nothing to do for whoever uses it.
+
+- An endpoint with several reflectors asks the one that answered once more, a second later, before it goes to the others: a single lost packet no longer changes our address behind a NAT that shows each of them another port.
+- After `network_changed` all reflectors are asked at once, and an answer that was still on its way from the network before does not count.
+- The [comparison](benchmarks.md) has runs over 40 seconds, in which iroh's slowest key is the better one, and `measure.py` can repeat them.
+
+## 0.2.0
+
+New, and nothing to do for whoever does not use it: `Config.relays`, `Config.lookup`, `Config.roots` with `MOZILLA_ROOTS`, `Config.n0`, `Config.key_exchange`, `Relay.discovery_port`, `DiscoveryServer`; dialling every address at once and reaching a peer on its own relay.
+
+What a program written for 0.1 may have to change:
+
+- 0.1 let nobody in without post-quantum key exchange. Now a peer that lacks it gets through with X25519 alone, as with iroh. Whoever relies on the old way sets `key_exchange: .PostQuantumOnly`.
+- `Event.Connected` has one more field, `post_quantum`: whether this connection's keys come from the post-quantum exchange. A `match` that names every field without `..` has to name it too.
+- `Endpoint.address` and `Event.Address` now have our public address first, once a relay or reflector has told it, and the event comes when it changes.
+- `iroh.live.Live` also needs `std.sys.Fs`, which `std.sys.Host` has: without name servers in the config it reads `/etc/resolv.conf`.
+- `iroh.Event` has one more case, `LookupFailed { why }`. It comes only with `Config.lookup`, but a `match` without `_` has to name it.
+- `iroh.live.Wire.new` takes one more argument, the contexts to trust. An empty list means the system's roots, as before. Since contexts are linear, that is `let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()`, then `none.view_linear()`, and at the end `Vec.drain_with(move none) { move t => t.close() }`.

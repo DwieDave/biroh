@@ -1,0 +1,88 @@
+# Relays
+
+A relay passes packets between endpoints that can't reach each other directly. It sees who talks to whom and how much, never what. iroh's relay and ours both work with iroh and with biroh.
+
+## Running your own
+
+`RelayServer.bind` in `iroh.live` starts a relay, and `step` does its work.
+
+- **You decide who gets in,** with a layer for `iroh.live.Admission`. `Admission.Listed(ids, token)` lets in those ids and whoever brings the token, nobody else.
+- **Without a certificate** it speaks http and listens on this machine only.
+- **A renewed certificate** needs a restart.
+- **It speaks version 3 of the relay protocol only,** which iroh has from 1.6 on.
+- **One thread decides everything.** Under load, up to three more read, decrypt, encrypt and write.
+
+| Limit | |
+|---|--:|
+| Time to log in | 10 seconds |
+| Request head | 16 kB |
+| Packet | 64 kB |
+| Clients | 1,024 |
+| Connections per id, one more ends the oldest | 4 |
+| Waiting per client | 256 kB |
+| Clients that haven't logged in | 256, at most 32 per host |
+
+What goes over the 256 kB is dropped, and QUIC sends it again.
+
+## Public addresses
+
+Two endpoints behind different home routers (NAT) can meet directly only if somebody outside tells each its public address. Without that they stay on the relay. Three servers can do it:
+
+- **iroh's relay,** at the port in `iroh.Relay.discovery_port`, 7842 unless changed.
+- **Our `DiscoveryServer`,** which iroh asks too. Run it beside the `RelayServer`, in a task of its own, with the same certificate.
+- **Our `Reflector`,** a small STUN server for biroh endpoints only. Name it in `reflectors` or `reflector_port`.
+
+If you name several, an endpoint stays with the first that answered until that one falls silent, because behind some NATs each of them sees another port.
+
+A `DiscoveryServer` can be filled up. It has 4,096 places and doesn't check where a first packet came from. Somebody who sends enough of them from made-up addresses takes all places for 10 seconds, again and again. Until that ends, no new endpoint learns its public address. The relay goes on.
+
+## Certificates
+
+An `https://` relay or lookup server is checked in one of these ways, and nothing turns the check off:
+
+- against the system's roots, the default
+- against the roots in `iroh.Config.roots`. `iroh.MOZILLA_ROOTS` is the list iroh has built in. If one root can't be read, the whole list is refused
+- against one CA, for a relay, by its SHA-256 in `iroh.Relay.ca_sha256`
+
+On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_CERT_FILE` names. They are not the Keychain's.
+
+An `http://` relay gets a token only if it is on this machine with no proxy in between.
+
+## Number zero's public servers
+
+`iroh.Config.n0(alpns)` sets what iroh's own preset sets: the nearest of four public relays, a lookup server at `dns.iroh.link` and Mozilla's roots. The relays are also asked for our public address. An id is then all that `connect` needs:
+
+```blood
+let near = iroh.Endpoint.bind(key, iroh.Config.n0(["echo/1"]))?
+let conn = iroh.Endpoint.connect(near, iroh.EndpointAddr { id }, "echo/1")?
+```
+
+**Those servers are not ours.** They belong to number zero (N0, INC.), who neither know nor endorse this project. Their [public relays](https://docs.iroh.computer/iroh-services/relays/public) are for development and hobby use, have rate limits, support the latest iroh only and come with no guarantee. They see your IP address, your id and whom you talk to or look up, never what you say. Anyone who knows your id can look up which relay you are on.
+
+Meeting by id through them works. We have not yet got a public address from them: in December 2026, from the one network we tried, the relay in Europe answered neither iroh 1.7.0 nor us at UDP port 7842.
+
+For anything that others rely on, run your own relay and lookup server, ours or iroh's:
+
+```blood
+iroh.Config {
+    alpns: ["echo/1"]
+    relays: [iroh.Relay { url: "https://relay-1.example", discovery_port: .Some(7842) }, iroh.Relay { url: "https://relay-2.example", discovery_port: .Some(7842) }]
+    lookup: .Some(iroh.Lookup { url: "https://dns.example/pkarr", dns: .Some("dns.example") })
+    listen: [std.sys.SocketAddr.unspecified(0)]
+}
+```
+
+## Proxies
+
+biroh ignores `HTTPS_PROXY` and similar variables. If a relay is behind an HTTP proxy, name it in `iroh.Relay.proxy`:
+
+```blood
+iroh.Relay {
+    url: "https://relay.example"
+    proxy: .Some(iroh.Proxy { host: "proxy.example", port: 3128, hello: "CONNECT relay.example:443 HTTP/1.1\r\nHost: relay.example:443\r\n\r\n" })
+}
+```
+
+`hello` is the whole request the proxy gets first, with a login if it wants one. biroh waits for a 2xx answer and goes on inside the tunnel. Anything else comes back as `Event.RelayFailed`, as text and as data, also when the proxy is silent or out of reach. You can also say whether the proxy itself is spoken to over TLS.
+
+Direct paths are UDP and go past the proxy.

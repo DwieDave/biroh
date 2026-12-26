@@ -16,7 +16,7 @@ test "the Rust peer is there, or the tests against iroh are skipped" {
         let there = peer_path() is .Some(_)
         assert there || std.sys.Env.var("IROH_INTEROP") is .None
         if !there {
-            std.sys.Stdio.eprintln("SKIPPED the tests against iroh: no Rust peer at $PEER, README.md says how to build it")
+            std.sys.Stdio.eprintln("SKIPPED the tests against iroh: no Rust peer at $PEER, docs/testing.md says how to build it")
         }
     }
 }
