@@ -1183,6 +1183,16 @@ priv fn State.connect(mut s: State, at: iroh.Binding, to: iroh.EndpointAddr, alp
     conn
 }
 
+priv fn State.add_address(mut s: State, conn: iroh.Conn, addr: iroh.EndpointAddr) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+    for e in 0..s.ends.len_linear() {
+        if s.ends[e].add_address(conn.raw, addr, std.sys.Clock.now())? {
+            s.ends[e].wake()
+            return
+        }
+    }
+    fail iroh.Error.NotOpen
+}
+
 priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     for e in 0..s.ends.len_linear() { if s.ends[e].end_dial(conn.raw, std.sys.Clock.now()) { return } }
     let (e, i) = s.line(conn)?
@@ -1267,6 +1277,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn address(at: iroh.Binding) -> iroh.EndpointAddr fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.address(at)? } }
     fn set_relay(at: iroh.Binding, relay: Option<iroh.Relay>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_relay(at, relay)? } }
     fn stats(conn: iroh.Conn) -> iroh.ConnStats fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stats(conn)? } }
+    fn add_address(conn: iroh.Conn, addr: iroh.EndpointAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.add_address(conn, addr)? } }
     fn paths(conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.paths(conn)? } }
     fn relays(at: iroh.Binding) -> Vec<iroh.RelayStatus> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].relays() } }
     fn set_alpns(at: iroh.Binding, alpns: Vec<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_alpns(at, alpns)? } }

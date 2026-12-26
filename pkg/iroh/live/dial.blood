@@ -42,6 +42,24 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
     if !ways.is_empty() { e.start(to.id, ways, via, alpn, raw, now)? }
 }
 
+/// More addresses for the dial `raw`, or for the connection it became. False when that is not ours.
+fn End.add_address(mut e: End, raw: u64, to: iroh.EndpointAddr, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    let who: Option<(Option<iroh.EndpointId>, str)> = .None
+    for l in e.lines.view_linear() { if l.raw == raw { who = .Some((l.peer, l.alpn.clone())) } }
+    for d in e.dials { if d.raw == raw { who = .Some((.Some(d.peer), d.alpn.clone())) } }
+    for s in e.seeks { if s.raw == raw { who = .Some((.Some(s.peer), s.alpn.clone())) } }
+    let .Some((peer, alpn)) = who else { return false }
+    if peer != .Some(to.id) { fail .Invalid { why: "an address of another peer" } }
+    if e.find(raw) is .Some(i) {
+        // Who was called opens no paths.
+        if to.direct.find_index({ a => sock_for(e, a) is .Some(_) }) is .Some(k) && !e.lines[i].incoming && e.lines[i].quic.is_multipath() {
+            e.lines[i].punch.known = .Some(to.direct[k])
+            e.lines[i].punch.at = now
+        }
+    } else { e.add_ways(raw, to, alpn, now)? }
+    true
+}
+
 /// Starts these ways of the dial `raw`.
 fn End.start(mut e: End, peer: iroh.EndpointId, ways: Vec<Route>, via: u64, alpn: str, raw: u64, now: u64)
     needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }

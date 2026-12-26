@@ -310,6 +310,9 @@ pub shareable service Endpoint {
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
     /// How a connection that is up is doing.
     fn stats(conn: Conn) -> ConnStats fails { Error };
+    /// More addresses of the peer of `conn`, which this app has found out by itself: a dial tries them too, and a connection that
+    /// we dialled and that is on the relay moves to the first of them if that works.
+    fn add_address(conn: Conn, addr: EndpointAddr) fails { Error };
     /// Every path there is to the peer now.
     fn paths(conn: Conn) -> Vec<PathStatus> fails { Error };
     /// How each relay is doing, ours first.

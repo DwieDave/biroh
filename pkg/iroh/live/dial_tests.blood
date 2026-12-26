@@ -325,3 +325,20 @@ test "a relay that a peer names is dialled only for whoever has one, never past 
         assert events.len() == 2 && events[0] == .Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "its relay: gone" } }
     }
 }
+
+test "a dial tries an address that is named only later" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        let to = iroh.Endpoint.address(b)?
+        // Nobody answers there.
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: to.id, direct: [std.sys.SocketAddr.localhost(9)] }, NET)?
+        assert both(a, b, 300, { at, _ => at == a })? == .None
+        iroh.Endpoint.add_address(conn, to)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        assert (try iroh.Endpoint.add_address(conn, to)) == .Err(iroh.Error.NotOpen)
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}

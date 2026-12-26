@@ -137,6 +137,17 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
     true
 }
 
+/// An app that found the peer's address by itself brings the connection there, though the peer trusts nobody. True if so.
+priv fn told_by_hand(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Live } {
+        let p = on_relay(url, .None, 8)?
+        let to = iroh.Endpoint.address(p.b)?
+        assert (try iroh.Endpoint.add_address(p.ours.conn, iroh.EndpointAddr { id: id_of(0x33), direct: to.direct.clone() })) is .Err(.Invalid { .. })
+        iroh.Endpoint.add_address(p.ours.conn, iroh.EndpointAddr { id: to.id, direct: to.direct.clone() })?
+        both_move(p, 5_000)?.0 == .Some(to.direct[0])
+    }
+}
+
 test "a relayed connection goes direct, and back to the relay when the direct path is cut" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
@@ -149,6 +160,7 @@ test "a relayed connection goes direct, and back to the relay when the direct pa
             let at = up.recv()?
             // The second is how versions before 0.3 do it.
             for paths in [8u64, 1] { assert relay_to_direct_and_back("http://${at.relay.text()}", at.reflector, paths)? }
+            assert told_by_hand("http://${at.relay.text()}")?
         }
     }
 }
