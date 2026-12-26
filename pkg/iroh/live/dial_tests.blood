@@ -72,9 +72,9 @@ test "a stranger who refuses our protocol does not end the dial" {
 
 /// UDP is cut until the relay has the connection. The direct way of the same dial then takes it over, and nobody had to
 /// trust anybody: whoever dials knew the address.
-priv fn relay_then_direct(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+priv fn relay_then_direct(url: str, paths: u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
     provide { Plug } { provide { CutNet } { provide { Live } {
-        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
+        let config = iroh.Config { alpns: [NET.clone()], max_paths: paths, relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
         let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
         for at in [a, b] { let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })? }
         Cable.cut(true)
@@ -119,6 +119,65 @@ priv fn iroh_moves() -> bool needs { std.sys.Host, bquic.native.Native, std.test
     } } }
 }
 
+/// A connection that begins directly has the relay behind it all the same, and goes on there when UDP is cut.
+priv fn direct_then_relay(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    provide { Plug } { provide { CutNet } { provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        let to = iroh.Endpoint.address(b)?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: to.id, relay: .Some(url.clone()), direct: to.direct.clone() }, NET)?
+        // Neither relay is there yet, so the direct way is first.
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let stream = iroh.Endpoint.open(conn)?
+        say(stream, "one")?
+        let .Some(.Opened { stream: theirs }) = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })? else { fail std.NotFound {} }
+        assert hear(a, b, theirs, 3, 5_000)? == "one"
+        assert both(a, b, 1_500, { _, e => e is .Moved { .. } })? == .None
+        Cable.cut(true)
+        say(stream, "two")?
+        say(theirs, "three")?
+        assert both_move(Pair { a, b, ours: stream, theirs }, 5_000)? == (.None, .None)
+        assert hear(a, b, theirs, 3, 5_000)? == "two"
+        assert hear(a, b, stream, 5, 5_000)? == "three"
+    } } }
+}
+
+/// Like `iroh_moves`, with a Rust peer of which only the relay is known. Its address comes over QUIC, and the relay carries all while
+/// UDP is cut.
+priv fn iroh_is_found() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+    let .Some(path) = peer_path() else { return true }
+    provide { Plug } { provide { CutNet } { provide { Live } {
+        let child = spawn(path, ["serve", "--relay", "--udp"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?)?
+        let url = said(mut child, mut seen, "relay")?
+        let direct = std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] })?
+        let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, relay: .Some(url) }, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
+        assert wait_for(a, { e => e is .Moved { .. } })? == .Moved { conn, direct: .Some(direct) }
+        assert echo(a, conn, "hello from blood")? == "hello from blood"
+        Cable.cut(true)
+        // What gets no answer shows that the path is dead: iroh's own packets still come.
+        let lone = iroh.Endpoint.open(conn)?
+        say(lone, "anybody there?")?
+        iroh.Endpoint.finish(lone)?
+        assert wait_for(a, { e => e is .Moved { .. } })? == .Moved { conn, direct: .None }
+        assert echo(a, conn, "hello over the relay")? == "hello over the relay"
+        Cable.cut(false)
+        assert wait_for(a, { e => e is .Moved { .. } })? == .Moved { conn, direct: .Some(direct) }
+        assert echo(a, conn, "hello again")? == "hello again"
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+        said(mut child, mut seen, "closed")?.contains("bye")
+    } } }
+}
+
+test "a connection to iroh finds the direct path by itself, goes back to the relay when it is cut, and finds it again" {
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_is_found()? }
+}
+
 test "a connection to iroh that began on the relay moves to the address it was dialled at" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_moves()? }
 }
@@ -133,7 +192,22 @@ test "a connection that began on the relay moves to the address it was dialled a
             defer serving.cancel()
             defer stop.store(true, .Release)
             let at = up.recv()?
-            relay_then_direct("http://${at.relay.text()}")?
+            for paths in [8u64, 1] { relay_then_direct("http://${at.relay.text()}", paths)? }
+        }
+    }
+}
+
+test "a connection that began directly goes on over the relay when the direct path is cut" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            direct_then_relay("http://${at.relay.text()}")?
         }
     }
 }

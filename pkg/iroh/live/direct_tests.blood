@@ -6,19 +6,27 @@ namespace iroh.live
 priv shareable service Cable {
     fn cut(on: bool);
     fn is_cut() -> bool;
+    /// Whether a packet went to `to`, cut or not.
+    fn went_to(to: std.sys.SocketAddr);
+    fn has_been_at(to: std.sys.SocketAddr) -> bool;
 }
 
-priv fn unplug(move state: std.sync.Shared<std.sync.Mutex<bool>>) { std.sync.Shared.release_mutex<bool>(move state) }
+priv struct Lead { cut: bool, went: Vec<std.sys.SocketAddr> }
+
+priv fn unplug(move state: std.sync.Shared<std.sync.Mutex<Lead>>) { std.sync.Shared.release_mutex<Lead>(move state) }
 
 priv layer Plug: Cable {
-    let state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let state: std.sync.Shared<std.sync.Mutex<Lead>> = std.sync.Shared.new_mutex<Lead>(Lead { cut: false, went: [] })
     defer unplug(move state)
-    fn cut(on: bool) { std.sync.Shared.with_mutex(state) { mut s => s = on } }
-    fn is_cut() -> bool { std.sync.Shared.with_mutex(state) { mut s => s } }
+    fn cut(on: bool) { std.sync.Shared.with_mutex(state) { mut s => s.cut = on } }
+    fn is_cut() -> bool { std.sync.Shared.with_mutex(state) { mut s => s.cut } }
+    fn went_to(to: std.sys.SocketAddr) { std.sync.Shared.with_mutex(state) { mut s => if !s.went.contains(to) { s.went.push(to) } } }
+    fn has_been_at(to: std.sys.SocketAddr) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.went.contains(to) } }
 }
 
 priv layer CutNet: std.sys.Net needs { std.sys.Net, Cable } {
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        Cable.went_to(addr)
         if Cable.is_cut() { bytes.len() } else { std.sys.Net.send_to(fd, addr, bytes)? }
     }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
@@ -52,8 +60,8 @@ priv fn hear(a: iroh.Binding, b: iroh.Binding, stream: iroh.Stream, len: u64, ms
 @derive(Copy)
 priv struct Pair { a: iroh.Binding, b: iroh.Binding, ours: iroh.Stream, theirs: iroh.Stream }
 
-priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { Missing, iroh.Error, std.NotFound, std.Malformed } {
-    let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone(), reflectors: if reflector is .Some(r) { [r] } else { [] } }), listen: [std.sys.SocketAddr.localhost(0)] }
+priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { Missing, iroh.Error, std.NotFound, std.Malformed } {
+    let config = iroh.Config { alpns: [NET.clone()], max_paths: paths, relay: .Some(iroh.Relay { url: url.clone(), reflectors: if reflector is .Some(r) { [r] } else { [] } }), listen: [std.sys.SocketAddr.localhost(0)] }
     let a = bind_as(0x33, config)?
     let b = bind_as(0x77, config)?
     let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
@@ -79,13 +87,15 @@ priv fn both_move(p: Pair, ms: u64) -> (Option<std.sys.SocketAddr>, Option<std.s
     if conn == p.ours.conn { (x, y) } else { (y, x) }
 }
 
-priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Plug } { provide { CutNet } { provide { Live } {
-        let p = on_relay(url, reflector)?
-        // b's app has answered but does not trust a, so b has told it nothing and both stay on the relay.
+        let p = on_relay(url, reflector, paths)?
+        // b's app has answered but does not trust a, so b has told it nothing, not even by a packet to where a says it is, and
+        // both stay on the relay.
         say(p.theirs, "two")?
         assert hear(p.a, p.b, p.ours, 3, 5_000)? == "two"
         assert both(p.a, p.b, 2_000, { _, e => e is .Moved { .. } })? == .None
+        assert !Cable.has_been_at(iroh.Endpoint.address(p.a)?.direct[0])
         iroh.Endpoint.trust(p.theirs.conn)
         let (to_b, to_a) = both_move(p, 5_000)?
         assert to_b == .Some(iroh.Endpoint.address(p.b)?.direct[0]) && to_a == .Some(iroh.Endpoint.address(p.a)?.direct[0])
@@ -115,7 +125,8 @@ test "a relayed connection goes direct, and back to the relay when the direct pa
             defer serving.cancel()
             defer stop.store(true, .Release)
             let at = up.recv()?
-            assert relay_to_direct_and_back("http://${at.relay.text()}", at.reflector)?
+            // The second is how versions before 0.3 do it.
+            for paths in [8u64, 1] { assert relay_to_direct_and_back("http://${at.relay.text()}", at.reflector, paths)? }
         }
     }
 }
@@ -386,12 +397,63 @@ priv fn own_sockets(mut a: End, mut b: End, sink: std.os.Fd) -> str
     defer std.sys.Poll.close(mut poller) ?? ()
     let there = std.sys.SocketAddr.localhost(port)
     b.lines[0].route = .Direct(there)
-    plug(mut b, mut poller)
+    plug(mut b, mut poller, std.sys.Clock.now())
     if !has_own(b, there) { return "does not follow to another address" }
     b.lines[0].route = .Relayed
-    plug(mut b, mut poller)
+    plug(mut b, mut poller, std.sys.Clock.now())
     if !b.owns.is_empty_linear() { return "keeps it on the relay" }
     ""
+}
+
+/// Whether a connection with several paths gets through after the socket for its address began to lose everything.
+priv fn outlives_own(mut a: End, mut b: End, sink: std.os.Fd) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+{
+    let to = b.socks[0].near
+    meet(mut a, mut b)?
+    let count: u64 = 50
+    for _ in 0..200 {
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+        if has_own(a, to) { break }
+    }
+    if !a.lines[0].quic.is_multipath() || !has_own(a, to) { return false }
+    let port = std.sys.Net.local_port(sink) catch { x => fail io(x) }
+    let dead = std.sys.dial_udp(std.sys.SocketAddr.localhost(port)) catch { x => fail io(x) }
+    let old = std.mem.replace(mut a.owns[0].fd, Vec.new_linear())
+    std.Vec.drain_with(move old) { move fd => std.sys.Net.close_quiet(move fd) }
+    a.owns[0].fd.push_linear(move dead)
+    // As if so much time had passed.
+    a.owns[0].heard = 0
+    alone(mut a, 5, mut count)?
+    let before = b.lines[0].quic.stats().pkt_recv
+    a.lines[0].quic.send_datagram(b"still there") catch { q => fail of_quic(q) }
+    alone(mut a, 5, mut count)?
+    until_there(b.socks[0].fd)?
+    alone(mut b, 5, mut count)?
+    own_for(a, to) == .None && b.lines[0].quic.stats().pkt_recv > before
+}
+
+test "a connection with several paths gives up a socket of its own on which nothing comes" {
+    if std.os.linux() { return }
+    provide { std.sys.Host, bquic.native.Native } {
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sink)
+        let a = end_bind(k1, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let b = end_bind(k2, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
+            end_close(move a, std.sys.Clock.now())
+            fail x
+        } }
+        let got = try outlives_own(mut a, mut b, sink)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert got?
+    }
 }
 
 test "a direct connection has a socket of its own, and lives without it" {
@@ -405,8 +467,8 @@ test "a direct connection has a socket of its own, and lives without it" {
         let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move sink)
         for at in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 0)] {
-            let a = end_bind(k1, iroh.Config { alpns: ["x"], listen: [at] }, 1)?
-            let b = end_bind(k2, iroh.Config { alpns: ["x"], listen: [at] }, 2) catch { x => {
+            let a = end_bind(k1, iroh.Config { alpns: ["x"], max_paths: 1, listen: [at] }, 1)?
+            let b = end_bind(k2, iroh.Config { alpns: ["x"], max_paths: 1, listen: [at] }, 2) catch { x => {
                 end_close(move a, std.sys.Clock.now())
                 fail x
             } }
@@ -723,8 +785,8 @@ test "a packet with none behind it leaves no timer to sleep for, a burst's is sl
             k1.wipe()
             k2.wipe()
         }
-        let a = end_bind(k1, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
-        let b = end_bind(k2, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
+        let a = end_bind(k1, iroh.Config { alpns: ["x"], max_paths: 1, listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let b = end_bind(k2, iroh.Config { alpns: ["x"], max_paths: 1, listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
             end_close(move a, std.sys.Clock.now())
             fail x
         } }

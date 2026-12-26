@@ -238,8 +238,8 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
     Ok(())
 }
 
-async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, early: bool) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), false).await?;
+async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>, classic: bool, early: bool, both: bool) -> Res<()> {
+    let ep = endpoint(SecretKey::from_bytes(&[0x19; 32]), relay.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), both).await?;
     println!("id {}", ep.id());
     let mut to = EndpointAddr::new(id);
     if let Some(addr) = addr {
@@ -251,6 +251,13 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     let conn = ep.connect(to.clone(), ALPN).await?;
     println!("connected {}", conn.remote_id());
     echo(&conn, b"hello from rust").await?;
+    if both {
+        while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        println!("direct");
+        echo(&conn, b"hello without the relay").await?;
+    }
     conn.close(0u32.into(), b"done");
     if early {
         let line = b"early from rust";
@@ -535,7 +542,7 @@ async fn main() -> Res<()> {
             let id = args.get(1).ok_or("connect needs an id")?.parse()?;
             let addr = value("--addr").map(|a| a.parse()).transpose()?;
             let relay = value("--relay").map(|r| r.parse()).transpose()?;
-            connect(id, addr, relay, ca, flag("--classic"), flag("--early")).await?
+            connect(id, addr, relay, ca, flag("--classic"), flag("--early"), flag("--udp")).await?
         }
         Some("seen") => {
             let relay = value("--relay").ok_or("--relay is missing")?.parse()?;

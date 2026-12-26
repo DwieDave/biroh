@@ -121,6 +121,9 @@ pub struct Config {
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940
     pub congestion: Congestion = .Bbr
+    /// How many paths one connection may have at once, 1 to 8, if the peer can: the relay stays as a backup while a direct path
+    /// is in use. With 1, and with peers on versions before 0.3, a direct path takes the relay's place.
+    pub max_paths: u64 = 8
     /// For connections with peers. Relays and lookup servers with https are free to choose.
     pub key_exchange: KeyExchange = .PreferPostQuantum
     /// How much of one stream may wait to be read, 1,250,000 to 1,000,000,000 bytes. Every stream starts with 1,250,000,
@@ -151,6 +154,7 @@ pub fn check_alpns(alpns: Vec<str>) fails { Error } {
 pub fn Config.check(c: Config) fails { Error } {
     check_alpns(c.alpns)?
     if c.max_packet < 1_200 || c.max_packet > 8_940 { fail .Invalid { why: "max_packet must be 1200 to 8940" } }
+    if c.max_paths < 1 || c.max_paths > 8 { fail .Invalid { why: "max_paths must be 1 to 8" } }
     if c.max_stream_window < 1_250_000 || c.max_stream_window > 1_000_000_000 { fail .Invalid { why: "max_stream_window must be 1250000 to 1000000000" } }
     if c.relay is .Some(r) {
         if !c.relays.is_empty() { fail .Invalid { why: "either one relay or several to choose from" } }

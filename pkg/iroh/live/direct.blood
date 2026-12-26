@@ -21,6 +21,14 @@ priv const DEAD_NS: u64 = 6 * SECOND
 priv const MOVE_NS: u64 = 3 * SECOND
 /// Between attempts.
 priv const AGAIN_NS: u64 = 30 * SECOND
+/// The same with a peer that can have several paths, until one takes at most `GOOD_NS` there and back. All as in iroh.
+priv const LOOK_NS: u64 = 60 * SECOND
+priv const GOOD_NS: u64 = 10 * MILLI
+/// A path has to be so much faster than the one in use to take its place, and IPv6 gets a start.
+priv const BETTER_NS: u64 = 5 * MILLI
+priv const V6_NS: u64 = 3 * MILLI
+/// A socket for one address on which nothing came for so long is given up, before QUIC gives up the path.
+priv const SILENT_NS: u64 = 7 * SECOND
 /// Their offer's addresses, and those their probes came from.
 priv const ADDRS_MAX: u64 = 16
 
@@ -42,6 +50,10 @@ priv struct Punch {
     owed: bool,
     /// Whether the peer may know our addresses. A caller may once our app says so.
     trusted: bool,
+    /// With several paths: the addresses that QUIC knows of us.
+    said: Vec<std.sys.SocketAddr>,
+    /// An address of the peer's that has proved to be right. For the accepting side: where its packets come from.
+    known: Option<std.sys.SocketAddr>,
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -50,7 +62,7 @@ priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh
     for i in 0..32 { secret[i] = r[i] }
     Punch {
         key: iroh.ProbeKey { tag: std.bytes.load_u64_be(r, 32), secret }, theirs: .None, at: NEVER, offers: OFFERS, rounds: 0,
-        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming,
+        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming, said: [], known: .None,
     }
 }
 
@@ -68,29 +80,31 @@ priv const OWN_MAX: u64 = 16
 priv fn own_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.owns.view_linear().find_index({ o => o.to == to && !o.broken && !o.fd.is_empty_linear() }) }
 
 /// Opens a socket for each address that lines are on directly, and closes those no line needs any more: two lines may be
-/// on one address, and the system gives that socket the packets of both. Only where probes watch the path, and only for
+/// on one address, and the system gives that socket the packets of both. Only where somebody watches the path, and only for
 /// a peer our app trusts. Without one the socket for everyone does it all.
-priv fn plug(mut e: End, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn plug(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let old = std.mem.replace(mut e.owns, Vec.new_linear())
     std.Vec.drain_with(move old) { move o =>
-        let Own { to, fd, broken, stale } = move o
+        let Own { to, fd, broken, stale, heard } = move o
         let used = !stale && e.lines.view_linear().any({ l => l.route == .Direct(to) })
-        if used && !broken { e.owns.push_linear(Own { to, fd: move fd, broken, stale }) } else {
+        // Whoever watches the path asks sooner. What is asked next goes over the socket for everyone.
+        broken = broken || now >= heard + SILENT_NS
+        if used && !broken { e.owns.push_linear(Own { to, fd: move fd, broken, stale, heard }) } else {
             std.Vec.drain_with(move fd) { move x =>
                 std.sys.Poll.deregister_fd(mut poller, x.borrow()) ?? ()
                 std.sys.Net.close_quiet(move x)
             }
             // note: a broken one is made anew only when the network changes, also if two probes just got lost; try again
             // after a while if that shows on bad networks.
-            if used { e.owns.push_linear(Own { to, fd: Vec.new_linear(), broken, stale }) }
+            if used { e.owns.push_linear(Own { to, fd: Vec.new_linear(), broken, stale, heard }) }
         }
     }
     for i in 0..e.lines.len_linear() {
         let .Direct(to) = e.lines[i].route else { continue }
-        if !e.lines[i].up || !e.lines[i].punch.trusted || e.lines[i].punch.theirs == .None || e.owns.len_linear() >= OWN_MAX { continue }
+        if !e.lines[i].up || !e.lines[i].punch.trusted || (e.lines[i].punch.theirs == .None && !e.lines[i].quic.is_multipath()) || e.owns.len_linear() >= OWN_MAX { continue }
         if e.owns.view_linear().any({ o => o.to == to }) { continue }
         let .Some(s) = sock_for(e, to) else { continue }
-        let own = Own { to, fd: Vec.new_linear(), broken: false, stale: false }
+        let own = Own { to, fd: Vec.new_linear(), broken: false, stale: false, heard: now }
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
             let made = bquic.beside(e.socks.view_linear()[s].fd, to)
             if move made is .Some(fd) {
@@ -192,6 +206,11 @@ priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64)
 /// Has line `i` move from the relay to `to`, if it is ours to move. QUIC tests that path first.
 priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
     if e.lines[i].incoming || e.lines[i].route != .Relayed || e.lines[i].punch.moving { return }
+    if e.lines[i].quic.is_multipath() {
+        e.lines[i].punch.known = .Some(to)
+        e.lines[i].punch.at = now
+        return
+    }
     let .Some(s) = sock_for(e, to) else { return }
     let near = e.socks.view_linear()[s].near
     if (try e.lines[i].quic.migrate(near, to, now)).is_ok() {
@@ -204,6 +223,7 @@ priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { 
 /// Does what is due for line `i`, which is up.
 priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
     if now < e.lines[i].punch.at { return }
+    if e.lines[i].quic.is_multipath() { return roam(mut e, i, now) }
     if e.socks.is_empty_linear() || e.lines[i].quic.max_datagram_size() == 0 {
         e.lines[i].punch.at = NEVER
         return
@@ -246,6 +266,59 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
     }
 }
 
+/// The same as `punch_tick` with a peer that can have several paths at once: QUIC itself looks for direct ones, with the
+/// frames that iroh has for it, and the relay stays as a backup.
+priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    e.lines[i].punch.at = NEVER
+    let ours = if e.lines[i].punch.trusted { all_addrs(e) } else { [] }
+    for a in e.lines[i].punch.said.clone() { if !ours.contains(a) { e.lines[i].quic.remove_address(a) } }
+    // As many as the peer keeps; the first ones count most.
+    for a in ours { e.lines[i].quic.add_address(a) ?? () }
+    e.lines[i].punch.said = move ours
+    if e.lines[i].incoming { return }
+    e.lines[i].punch.at = now + LOOK_NS
+    let relay = made_up(e.lines[i].raw)
+    let (relayed, good) = (false, false)
+    for p in e.lines[i].quic.paths() {
+        if p.remote == relay { relayed = true } else if p.in_use && p.proven && p.smoothed_rtt_ns <= GOOD_NS { good = true }
+        if e.lines[i].punch.known == .Some(p.remote) { e.lines[i].punch.known = .None }
+    }
+    if !relayed && e.is_linked(e.lines[i].via) && (try e.lines[i].quic.open_path(made_up(0), relay, true, now)).is_err() { e.lines[i].punch.at = now + SECOND }
+    if e.lines[i].punch.known is .Some(to) && sock_for(e, to) is .Some(s) {
+        // The peer first has to make room for one more.
+        if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
+    }
+    if !good { e.lines[i].quic.reach_out(now) ?? () }
+}
+
+/// Chooses among the paths of line `i` after one came or went, if that is ours to do: the fastest direct one, and the relay as
+/// a backup. The other direct ones are closed.
+fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
+    if e.lines[i].incoming { return }
+    let relay = made_up(e.lines[i].raw)
+    let (best, least): (Option<u32>, u64) = (.None, NEVER)
+    let all = e.lines[i].quic.paths()
+    for p in all {
+        // One that is no backup and still not in use has fallen silent.
+        if !p.proven || p.remote == relay || (!p.backup && !p.in_use) { continue }
+        let cost = p.smoothed_rtt_ns + (if p.remote.is_v4() { V6_NS } else { 0 }) + (if p.in_use { 0 } else { BETTER_NS })
+        if cost < least {
+            best = .Some(p.id)
+            least = cost
+        }
+    }
+    if best == .None {
+        e.lines[i].punch.at = now
+        return
+    }
+    for p in all {
+        if best == .Some(p.id) || p.remote == relay { e.lines[i].quic.set_path_backup(p.id, p.remote == relay) ?? () } else if p.proven { e.lines[i].quic.close_path(p.id, bquic.PATH_NOT_WANTED, now) ?? () }
+    }
+}
+
+/// Has every line with several paths look again: our addresses or our relay changed.
+fn End.look_again(mut e: End) { for i in 0..e.lines.len_linear() { if e.lines[i].up && e.lines[i].quic.is_multipath() { e.lines[i].punch.at = 0 } } }
+
 /// False when no rounds are left.
 priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
     if e.lines[i].punch.rounds == 0 { return false }
@@ -261,7 +334,9 @@ priv fn settle(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     if route == e.lines[i].route { return }
     e.lines[i].route = route
     if e.lines[i].up { e.events.push(.Moved { conn: iroh.Conn { raw: e.lines[i].raw }, direct: if route == .Relayed { .None } else { .Some(far) } }) }
-    if !e.lines[i].incoming && route != .Relayed {
+    if e.lines[i].quic.is_multipath() {
+        if !e.lines[i].incoming { e.lines[i].punch.at = now }
+    } else if !e.lines[i].incoming && route != .Relayed {
         e.lines[i].punch.moving = false
         e.lines[i].punch.answered = e.lines[i].punch.number
         e.lines[i].punch.heard = now

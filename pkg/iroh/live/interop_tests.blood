@@ -168,7 +168,22 @@ priv fn dial(by: By, classic: bool) -> bool needs { std.sys.Host, bquic.native.N
     said(mut child, mut seen, "closed")?.contains("bye")
 }
 
-/// Has the Rust peer dial `at` the way `how` says, and echoes what it says.
+/// Waits for a stream of the caller's, takes what it says there, and says the same back.
+priv fn say_back(at: iroh.Binding) -> str needs { iroh.Endpoint } fails { std.Malformed, Missing, iroh.Error } {
+    let .Opened { stream } = wait_for(at, { e => e is .Opened { .. } })? else { return "" }
+    let got = std.bytes.Bytes.new()
+    let quiet: u64 = 0
+    while quiet < 100 {
+        let r = iroh.Endpoint.read(stream, mut got, 65_536)?
+        if r.fin { break }
+        if r.len == 0 && iroh.Endpoint.next(at, 100)? == .None { quiet += 1 }
+    }
+    let _ = iroh.Endpoint.write(stream, got.view_of())?
+    iroh.Endpoint.finish(stream)?
+    got.to_str()?
+}
+
+/// Has the Rust peer dial `at` the way `how` says, and echoes what it says. With `--udp` it leaves the relay in between.
 priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { iroh.Endpoint, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let here = iroh.Endpoint.address(at)?
     let args: Vec<str> = ["connect", std.text.show(here.id)]
@@ -177,21 +192,16 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
     defer caller.abort()
     let up = wait_for(at, { e => e is .Connected { .. } })?
     assert up is .Connected { incoming: true, post_quantum, .. } && post_quantum != how.contains("--classic")
-    let opened = wait_for(at, { e => e is .Opened { .. } })?
-    if opened is .Opened { stream } {
-        let got = std.bytes.Bytes.new()
-        let quiet: u64 = 0
-        while quiet < 100 {
-            let r = iroh.Endpoint.read(stream, mut got, 65_536)?
-            if r.fin { break }
-            if r.len == 0 && iroh.Endpoint.next(at, 100)? == .None { quiet += 1 }
-        }
-        assert got.to_str()? == "hello from rust"
-        assert iroh.Endpoint.write(stream, got.view_of())? == got.len()
-        iroh.Endpoint.finish(stream)?
-        let end = wait_for(at, { e => e is .Closed { .. } })?
-        assert end is .Closed { why: .ByPeer { code: 0, reason: "done" }, .. }
+    assert say_back(at)? == "hello from rust"
+    if how.contains("--udp") && up is .Connected { conn, .. } {
+        // It has not learned our address yet.
+        for _ in 0..5 { assert !(iroh.Endpoint.next(at, 100)? is .Some(.Moved { .. })) }
+        iroh.Endpoint.trust(conn)
+        assert wait_for(at, { e => e is .Moved { .. } })? is .Moved { direct: .Some(_), .. }
+        assert say_back(at)? == "hello without the relay"
     }
+    let end = wait_for(at, { e => e is .Closed { .. } })?
+    assert end is .Closed { why: .ByPeer { code: 0, reason: "done" }, .. }
     let seen = std.bytes.Bytes.new()
     assert said(mut caller, mut seen, "connected")? == std.text.show(here.id)
     assert said(mut caller, mut seen, "echo")? == "hello from rust"
@@ -199,7 +209,7 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
 }
 
 /// Lets the Rust peer dial us, and echoes what it says. True as for `dial`.
-priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn answer(relayed: bool, classic: bool, moves: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let .Some(path) = peer_path() else { return true }
     // The relay runs inside a serving peer.
     let host = spawn(path, ["serve", "--relay"])?
@@ -207,7 +217,8 @@ priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, bquic
     let heard = std.bytes.Bytes.new()
     let url = said(mut host, mut heard, "relay")?
     let config = iroh.Config { alpns: [NET.clone()] }
-    if relayed { config.relay = .Some(iroh.Relay { url: url.clone() }) } else { config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?) }
+    if relayed { config.relay = .Some(iroh.Relay { url: url.clone() }) }
+    if !relayed || moves { config.listen.push(std.sys.SocketAddr.parse("127.0.0.1:0")?) }
     provide { Live } {
         if classic {
             let strict = config.clone()
@@ -226,6 +237,7 @@ priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, bquic
         if relayed { let _ = wait_for(at, { e => e is .Address(a) && a.relay != .None })? }
         let how: Vec<str> = if relayed { ["--relay", url.clone()] } else { ["--addr", iroh.Endpoint.address(at)?.direct[0].text()] }
         if classic { how.push("--classic") }
+        if moves { how.push("--udp") }
         assert take_call(at, path, how)?
         iroh.Endpoint.close(at)?
     }
@@ -235,7 +247,7 @@ priv fn answer(relayed: bool, classic: bool) -> bool needs { std.sys.Host, bquic
 /// "" when we got through to iroh, or it to us, or else what was waited for in vain. Of an error that ends a test only the
 /// name is printed.
 priv fn missed(by: By, dials_us: bool, classic: bool = false) -> str needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
-    let went = try { if dials_us { answer(by == .Relay, classic)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
+    let went = try { if dials_us { answer(by == .Relay, classic, false)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
     if went { "" } else { "it ended otherwise" }
 }
 
@@ -278,6 +290,10 @@ test "dials iroh directly, and refuses another id" {
 
 test "iroh dials us through a relay" {
     provide { std.sys.Host, bquic.native.Native } { assert missed(.Relay, true)? == "" }
+}
+
+test "iroh dials us through a relay, and goes direct once we trust it" {
+    provide { std.sys.Host, bquic.native.Native } { assert answer(true, false, true)? }
 }
 
 test "iroh dials us directly" {

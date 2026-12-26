@@ -68,7 +68,8 @@ priv linear struct Line {
 }
 
 /// A socket for one address alone, or none if there could be none. `stale`: made before the machine's network changed.
-priv linear struct Own { to: std.sys.SocketAddr, fd: Vec<std.os.Fd>, broken: bool, stale: bool }
+/// `heard`: when something last came.
+priv linear struct Own { to: std.sys.SocketAddr, fd: Vec<std.os.Fd>, broken: bool, stale: bool, heard: u64 }
 
 priv struct Sock {
     fd: std.os.Fd,
@@ -151,7 +152,9 @@ priv const MAX_STREAMS: u64 = 128
 priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
     bquic.TransportConfig {
         congestion_control: match config.congestion { .Bbr => .Bbr, .Cubic => .Cubic }
-        max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM, initial_max_stream_data_bidi_remote: STREAM_ROOM,
+        max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, keep_alive_ms: 12_000, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM,
+        // As in iroh.
+        max_paths: config.max_paths, max_peer_addresses: 32, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' streams at once, so that those nobody reads never stop the others.
         initial_max_streams_bidi: MAX_STREAMS, initial_max_data: 2 * MAX_STREAMS * config.max_stream_window,
     }
@@ -364,6 +367,9 @@ fn End.flush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
 /// Sends packets `at` to `at + n` of line `i`, which all go the same way.
 priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let .Some(to) = b.addr(at) else { return }
+    // QUIC answers wherever a caller says it is. Until our app trusts it, it does not learn our address that way, unless it
+    // knew it before.
+    if e.lines[i].incoming && !e.lines[i].punch.trusted && e.lines[i].route == .Relayed && to != made_up(e.lines[i].raw) && e.lines[i].punch.known != .Some(to) { return }
     if to == made_up(e.lines[i].raw) {
         let .Some(peer) = e.lines[i].peer else { return }
         let .Some(l) = e.link(e.lines[i].via) else { return }
@@ -425,7 +431,8 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
     if found is .Some(i) {
         if from != .None && from != e.lines[i].peer { return }
         let b = if from == .None { far } else { made_up(e.lines[i].raw) }
-        let a = if e.lines[i].incoming { e.lines[i].near } else if from == .None { near } else { made_up(0) }
+        if from == .None && e.lines[i].incoming { e.lines[i].punch.known = .Some(far) }
+        let a = if e.lines[i].incoming && !e.lines[i].quic.is_multipath() { e.lines[i].near } else if from == .None { near } else { made_up(0) }
         let elsewhere = from != .None && via != e.lines[i].via
         let before = if elsewhere { e.lines[i].quic.stats().pkt_recv } else { 0 }
         let r = try e.lines[i].quic.read_packet(packet, a, b, now)
@@ -568,6 +575,9 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 if got == .None { break }
                 take_offer(mut e, i, message.view_of(), now)
             },
+            // Where the peer may be reached: `punch_tick` begins a round.
+            .AddressAdded { .. } => e.lines[i].punch.at = now,
+            .PathOpened { .. } | .PathClosed { .. } => e.choose(i, now),
             _ => (),
         }
     }
@@ -637,6 +647,7 @@ priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.
                 e.owns[k].broken = true
                 break
             }
+            if b.len() > 0 { e.owns[k].heard = now }
             e.take_burst(b, s, mut count, now)
             if b.len() < bquic.BURST { break }
         }
@@ -681,7 +692,7 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
         if i < e.lines.len_linear() && e.lines[i].raw == raw { i += 1 }
     }
     let _ = e.overtake()
-    plug(mut e, mut poller)
+    plug(mut e, mut poller, now)
     // What the lines just queued for the relays.
     for k in 0..e.links.len_linear() { link_flush(mut e.links[k], mut poller) ?? () }
 }
@@ -1010,6 +1021,7 @@ fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     e.retell()
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
     e.look_around()
+    e.look_again()
     e.wake()
 }
 

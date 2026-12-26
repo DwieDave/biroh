@@ -63,6 +63,7 @@ priv fn End.says(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
 fn End.tell_address(mut e: End) needs { std.sys.Net } {
     e.events.push(.Address(e.address()))
     e.retell()
+    e.look_again()
 }
 
 /// The server hears of us at once if what it was told last is not so any more.
