@@ -193,7 +193,12 @@ fn End.move_home(mut e: End, move to: Vec<Link>) {
 /// The app gives up the dial `raw`. False when there is none that is not a connection yet.
 fn End.end_dial(mut e: End, raw: u64, now: u64) -> bool needs { quic.Native, std.sys.Net, std.sys.Random } {
     if e.find(raw) is .Some(_) || !e.is_trying(raw) { return false }
-    for i in 0..e.lines.len_linear() { if e.lines[i].raw == raw { e.hush(i, now) } }
+    for i in 0..e.lines.len_linear() {
+        if e.lines[i].raw != raw { continue }
+        e.hush(i, now)
+        // As in `close_line`: over a relay it leaves now, or whoever has the poller waits for room.
+        if e.link(e.lines[i].via) is .Some(k) && (link_push(mut e.links[k]) ?? true) { e.wake() }
+    }
     e.drop_ways(raw)
     true
 }

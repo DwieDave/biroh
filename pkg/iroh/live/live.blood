@@ -786,7 +786,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { quic.Native } {
 }
 
 /// Ends a wait under way, so that what was just asked for gets done.
-priv fn End.wake(e: End) { if e.waiting { e.waker.wake() } }
+fn End.wake(e: End) { if e.waiting { e.waker.wake() } }
 
 /// What `next` has to do after a step.
 priv enum Turn {

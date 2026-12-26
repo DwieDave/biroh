@@ -151,7 +151,8 @@ priv fn Book.next_stream(mut b: Book, conn: iroh.Conn) -> Option<iroh.Stream> {
     b.opened.try_remove(i)
 }
 
-/// An endpoint that is bound. `work` puts it to work.
+/// An endpoint that is bound. `work` puts it to work. Close its connections with `Node.close` only: of one that `iroh.Endpoint.close_conn`
+/// closed nobody here is told, and whoever waits for it waits for ever.
 @derive(Copy, Eq, Show)
 pub struct Node { pub at: iroh.Binding }
 
