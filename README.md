@@ -94,8 +94,7 @@ Medians of 14 to 20 runs of 40 seconds on one busy Mac with simulated lines, 26 
 iroh's default is CUBIC too. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
 
 ## Platforms
-macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.
-**Linux on arm64: a program that depends on biroh doesn't link yet,** because bquic brings no OpenSSL for it. Until it does, [build both in a clone](docs/linux-arm64.md). Windows isn't supported.
+macOS 15 or later on Apple silicon, and Linux on x86-64 and arm64. There is nothing to build first, since [bquic](https://github.com/DwieDave/bquic), our QUIC, brings OpenSSL built for all three. Windows isn't supported.
 
 ## More
 - [Connections](docs/connections.md): addresses, settings and limits

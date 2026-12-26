@@ -1,7 +1,7 @@
 #!/bin/sh
-# Copies bquic into this checkout, at the commit that package.lock names, and has the packages here use that copy. For Linux
-# on arm64, where its OpenSSL has to be built first, or to change bquic:
-#     tools/bquic-here.sh && pkg/bquic/native/native.sh && blood test
+# Copies bquic into this checkout, at the commit that package.lock names, and has the packages here use that copy, to change
+# bquic and biroh together:
+#     tools/bquic-here.sh && blood test
 # It changes manifests and package.lock. Needs git and Blood.
 set -eu
 cd "$(dirname "$0")/.."

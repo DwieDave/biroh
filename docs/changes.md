@@ -29,6 +29,7 @@ New:
 - `stats`, `paths` and `relays` tell how a connection, each of its paths and each relay is doing.
 - More to set, for all connections or for one that is up: see [settings](connections.md#settings).
 - `export_key`, `add_address`, `set_alpns`. `close_conn` also gives up a dial.
+- On Linux on arm64 there is nothing to build first any more. The libraries come with bquic, as on the other systems.
 
 What a program written for 0.2 has to change:
 

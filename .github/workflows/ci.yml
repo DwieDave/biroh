@@ -58,11 +58,6 @@ jobs:
           sh install.sh --version "$BLOOD" --archive "$archive" --checksums sums
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      # bquic brings OpenSSL built for the other two systems only.
-      - name: Build OpenSSL for bquic
-        if: matrix.system == 'linux-arm64'
-        run: tools/bquic-here.sh && pkg/bquic/native/native.sh
-
       # The finished test program, as long as nothing it is made from changes. A pull request can read this cache of main's
       # but not write it: what it saves is only for itself.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
