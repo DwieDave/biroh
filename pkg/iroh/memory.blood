@@ -244,6 +244,10 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         std.sync.Shared.with_mutex(net) { mut n => n.ends[n.end(at)?].addr.clone() }
     }
     fn set_relay(at: Binding, relay: Option<Relay>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_relay(at, relay)? } }
+    fn set_alpns(at: Binding, alpns: Vec<str>) fails { Error } {
+        check_alpns(alpns)?
+        std.sync.Shared.with_mutex(net) { mut n => n.ends[n.end(at)?].alpns = alpns.clone() }
+    }
     fn next(at: Binding, _timeout_ms: u64) -> Option<Event> fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.next(at)? } }
     fn lend(at: Binding) -> std.sys.Poller fails { Error } {
         let _ = std.sync.Shared.with_mutex(net) { mut n => n.end(at)? }

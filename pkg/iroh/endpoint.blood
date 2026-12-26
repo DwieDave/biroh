@@ -141,9 +141,15 @@ pub fn Relay.check(r: Relay) -> RelayUrl fails { Error } {
     url
 }
 
+/// What `bind` and `set_alpns` refuse in a list of protocols, on every layer.
+pub fn check_alpns(alpns: Vec<str>) fails { Error } {
+    if alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    if alpns.any({ a => a.is_empty() || a.len() > 255 }) { fail .Invalid { why: "a protocol's name has 1 to 255 bytes" } }
+}
+
 /// What `bind` refuses, on every layer.
 pub fn Config.check(c: Config) fails { Error } {
-    if c.alpns.is_empty() { fail .Invalid { why: "no protocols to accept" } }
+    check_alpns(c.alpns)?
     if c.max_packet < 1_200 || c.max_packet > 8_940 { fail .Invalid { why: "max_packet must be 1200 to 8940" } }
     if c.max_stream_window < 1_250_000 || c.max_stream_window > 1_000_000_000 { fail .Invalid { why: "max_stream_window must be 1250000 to 1000000000" } }
     if c.relay is .Some(r) {
@@ -259,6 +265,8 @@ pub shareable service Endpoint {
     fn address(at: Binding) -> EndpointAddr fails { Error };
     /// Changes the relay; connections stay.
     fn set_relay(at: Binding, relay: Option<Relay>) fails { Error };
+    /// Accepts these protocols from now on, for connections that begin after this. Those that are up stay.
+    fn set_alpns(at: Binding, alpns: Vec<str>) fails { Error };
     /// The next event, after waiting up to `timeout_ms` for one, and longer while it looks up the relay's name.
     fn next(at: Binding, timeout_ms: u64) -> Option<Event> fails { Error };
     /// Gives away the poller that `next` waits with, for `work`. After that `next` is of no use here.

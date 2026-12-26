@@ -1045,6 +1045,17 @@ fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) ne
     }
 }
 
+priv fn State.set_alpns(mut s: State, at: iroh.Binding, alpns: Vec<str>) needs { quic.Native } fails { iroh.Error } {
+    iroh.check_alpns(alpns)?
+    let e = s.end(at.raw)?
+    let seed = s.ends[e].key.to_bytes()
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let tls = quic.ServerTlsCtx.with_raw_key(raw_config(seed, alpns, s.ends[e].exchange)) catch { q => fail of_quic(q) }
+    // Connections hold on to the one they began with.
+    std.mem.replace(mut s.ends[e].tls, move tls).close()
+    s.ends[e].alpns = alpns.clone()
+}
+
 priv fn State.found(mut s: State, at: iroh.Binding, host: str, addrs: Vec<str>) fails { iroh.Error } {
     let e = s.end(at.raw)?
     end_found(mut s.ends[e], host, addrs)
@@ -1125,6 +1136,7 @@ pub layer Live: iroh.Endpoint needs { quic.Native, std.sys.Net, std.sys.Poll, st
     fn bind(key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.bind(key, config)? } }
     fn address(at: iroh.Binding) -> iroh.EndpointAddr fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.address(at)? } }
     fn set_relay(at: iroh.Binding, relay: Option<iroh.Relay>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_relay(at, relay)? } }
+    fn set_alpns(at: iroh.Binding, alpns: Vec<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_alpns(at, alpns)? } }
     fn next(at: iroh.Binding, timeout_ms: u64) -> Option<iroh.Event> fails { iroh.Error } { next_event(state, at, timeout_ms)? }
     fn lend(at: iroh.Binding) -> std.sys.Poller fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.lend(at)? } }
     fn work(at: iroh.Binding, mut poller: std.sys.Poller, mut events: Vec<iroh.Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { iroh.Error } {

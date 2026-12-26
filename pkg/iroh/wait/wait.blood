@@ -225,6 +225,19 @@ pub fn Node.accept(node: Node) -> Peer needs { iroh.Endpoint, Board } fails { Er
     who
 }
 
+/// Accepts one peer after another and hands each to `handle`, until the node is shut. `peer.alpn` says which protocol it wants.
+/// The connection is closed when `handle` returns, with what was not delivered. For sixteen peers at once:
+///
+/// ```blood
+/// std.tasks.for_n_unordered(16, 16) { _ => node.serve() { peer => if peer.alpn == "hello/1" { greet(node, peer) } } }
+/// ```
+@inline pub fn Node.serve(node: Node, handle: |Peer| -> ()) needs { iroh.Endpoint, Board } {
+    while (try node.accept()) is .Ok(peer) {
+        handle(peer)
+        node.close(peer.conn, 0, "")
+    }
+}
+
 /// Waits until `conn` is over, and says why.
 pub fn Node.closed(node: Node, conn: iroh.Conn) -> iroh.Close needs { Board } fails { Error } {
     node.until(.None) { if Board.why(conn) is .Some(why) { return .Some(.Ok(why.clone())) }; if Board.peer(conn) is .None { return .Some(.Ok(.Lost { why: "closed" })) }; .None }?

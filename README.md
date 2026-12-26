@@ -14,6 +14,7 @@ This is not iroh and not from its authors: number zero (N0, INC.) has nothing to
 |---|---|---|
 | `iroh` | `pkg/iroh` | keys and ids, the `iroh.Endpoint` service, the relay's frames. No C, and `iroh.Endpoint.Test` connects endpoints in memory for your tests |
 | `iroh.live` | `pkg/iroh/live` | `iroh.live.Live`, the service over UDP and relays; `RelayServer`; `DiscoveryServer`; `Reflector` |
+| `iroh.wait` | `pkg/iroh/wait` | the same service for tasks that wait: `connect`, `accept`, `read_to_end` and so on return when it is there. No C |
 | `quic` | `vendor/quic` | Blood's own `quic` with a patch, ngtcp2 and OpenSSL. Takes the place of Blood's: a program can hold only one of the two |
 | `iroh_speed` | `pkg/iroh/speed` | the tool behind the tables below. Its relay lets in whoever brings the fixed token `speed`: it is for measuring on 127.0.0.1, nothing else |
 
@@ -86,6 +87,57 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
     }
 }
 ```
+
+### With calls that wait
+
+`iroh.wait` does the same without a loop of your own: a task does the network's work, and the others wait for what they need. It needs one more `Dep`, `iroh.wait` at `pkg/iroh/wait` with the caps of `iroh`. This prints the same line:
+
+```blood
+/// One program that asks and answers, with a task for each.
+namespace two
+
+priv const ALPN: str = "hello/1"
+
+priv fn answer(node: iroh.wait.Node, peer: iroh.wait.Peer) needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let s = node.accept_stream(peer.conn)?
+    let asked = node.read_to_end(s, 1_024)?
+    node.write_all(s, "you asked: ")?
+    node.write_all(s, asked.view_of())?
+    node.finish(s)?
+    // Until the peer has read it and goes.
+    let _ = node.closed(peer.conn)?
+}
+
+priv fn bound() -> iroh.wait.Node needs { iroh.Endpoint, std.sys.Random } fails { iroh.Error } {
+    iroh.wait.Node.bind_new(iroh.Config { alpns: [ALPN.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+}
+
+pub fn main() -> u8 fails { iroh.Error, iroh.wait.Error, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.wait.Board.Live } {
+        let (near, far) = (bound()?, bound()?)
+        scope {
+            let work = fork { near.work() }
+            defer work.join_ok()
+            defer near.shut()
+            let its_work = fork { far.work() }
+            defer its_work.join_ok()
+            let served = fork { far.serve() { peer => let _ = try answer(far, peer) } }
+            defer served.join_ok()
+            defer far.shut()
+            let peer = near.connect(far.address()?, ALPN)?
+            let s = near.open(peer.conn)?
+            near.write_all(s, "who is there?")?
+            near.finish(s)?
+            std.sys.Stdio.eprintln(near.read_to_end(s, 1_024)?.to_str()?)
+        }
+        0
+    }
+}
+```
+
+- **Every event wakes every task that waits.** That is nothing for a few dozen of them; whoever has hundreds of streams at once, or counts microseconds, is better off with `Endpoint.next` or `Endpoint.work`.
+- **`write_all` and `finish` don't say that the peer has it all.** Closing the connection right after them loses what is still on its way, so let the side that reads last close it.
+- **`iroh.Endpoint.set_alpns`** changes the protocols of an endpoint that is bound, for connections that begin after it.
 
 ## What works
 

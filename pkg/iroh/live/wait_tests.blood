@@ -125,3 +125,49 @@ test "what cannot come any more ends the wait" {
         }
     }
 }
+
+/// Says hello, louder in one of its protocols, and stays until the peer has read it and goes.
+priv fn wait_greet(b: iroh.wait.Node, peer: iroh.wait.Peer) needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let s = b.accept_stream(peer.conn)?
+    b.write_all(s, if peer.alpn == "loud/1" { "HELLO" } else { "hello" })?
+    b.finish(s)?
+    let _ = b.closed(peer.conn)?
+}
+
+/// Opens a stream with one byte, and says what comes back.
+priv fn wait_hear(a: iroh.wait.Node, to: iroh.EndpointAddr, alpn: str) -> str needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let conn = a.connect(to, alpn)?.conn
+    defer a.close(conn, 0, "")
+    let s = a.open(conn)?
+    a.write_all(s, "?")?
+    a.read_to_end(s, 100)?.to_str() ?? ""
+}
+
+test "each protocol has its handler, and they can change while bound" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        let to = b.address()?
+        scope {
+            let a_work = fork { a.work() }
+            defer a_work.join_ok()
+            defer a.shut()
+            let b_work = fork { b.work() }
+            defer b_work.join_ok()
+            defer b.shut()
+            let served = fork { std.tasks.for_n_unordered(2, 2) { _ => b.serve() { peer => let _ = try wait_greet(b, peer) } } }
+            // One peer stays, and the next one is served beside it.
+            let stays = try a.connect(to, NET)
+            let first = try wait_hear(a, to, NET)
+            let before = try wait_hear(a, to, "loud/1")
+            let changed = try iroh.Endpoint.set_alpns(b.at, ["loud/1"])
+            let after = try wait_hear(a, to, "loud/1")
+            let gone = try wait_hear(a, to, NET)
+            let empty = try iroh.Endpoint.set_alpns(b.at, [])
+            b.shut()
+            served.join_ok()
+            assert stays.is_ok() && first == .Ok("hello") && before == .Err(.Closed(.NoProtocol))
+            assert after == .Ok("HELLO") && gone == .Err(.Closed(.NoProtocol))
+            assert changed.is_ok() && empty is .Err(.Invalid { .. })
+        }
+    }
+}
