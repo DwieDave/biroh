@@ -246,8 +246,8 @@ priv fn answer(relayed: bool, classic: bool, moves: bool) -> bool needs { std.sy
 
 /// "" when we got through to iroh, or it to us, or else what was waited for in vain. Of an error that ends a test only the
 /// name is printed.
-priv fn missed(by: By, dials_us: bool, classic: bool = false) -> str needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
-    let went = try { if dials_us { answer(by == .Relay, classic, false)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
+priv fn missed(by: By, dials_us: bool, classic: bool = false, moves: bool = false) -> str needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
+    let went = try { if dials_us { answer(by == .Relay, classic, moves)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
     if went { "" } else { "it ended otherwise" }
 }
 
@@ -293,7 +293,7 @@ test "iroh dials us through a relay" {
 }
 
 test "iroh dials us through a relay, and goes direct once we trust it" {
-    provide { std.sys.Host, bquic.native.Native } { assert answer(true, false, true)? }
+    provide { std.sys.Host, bquic.native.Native } { assert missed(.Relay, true, false, true)? == "" }
 }
 
 test "iroh dials us directly" {

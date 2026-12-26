@@ -14,6 +14,8 @@
 //!
 //! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
 //!
+//! To "open N" and "export LABEL CONTEXT LEN" on a stream `serve` has an answer of its own, see `asked`.
+//!
 //! `serve` sends one-way streams and datagrams back as such, and connect --more asks for that. Each says what became of its stream.
 //!
 //! --early connects a second time with the first connection's ticket and sends another line before the handshake is over. It
@@ -240,7 +242,8 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
                             let Ok(data) = rx.read_to_end(1 << 20).await else { break };
                             // Not all of it: nobody may be reading, and a full pipe would stop the echo.
                             println!("stream {} {}", data.len(), String::from_utf8_lossy(&data[..data.len().min(64)]));
-                            let _ = tx.write_all(&data).await;
+                            let answer = asked(&conn, &data).await.unwrap_or(data);
+                            let _ = tx.write_all(&answer).await;
                             let _ = tx.finish();
                         }
                         println!("closed {}", conn.closed().await);
@@ -317,6 +320,29 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     }
     ep.close().await;
     Ok(())
+}
+
+/// What `serve` answers to "open N", once it has N streams open at the same time with a byte in each, and to "export LABEL
+/// CONTEXT LEN", with that key in hex. Nothing for any other text, which it sends back.
+async fn asked(conn: &Connection, data: &[u8]) -> Option<Vec<u8>> {
+    let words: Vec<&str> = std::str::from_utf8(data).ok()?.split(' ').collect();
+    match words[..] {
+        ["open", n] => {
+            let mut held = Vec::new();
+            for _ in 0..n.parse::<usize>().ok()? {
+                let (mut tx, rx) = conn.open_bi().await.ok()?;
+                tx.write_all(b"x").await.ok()?;
+                held.push((tx, rx));
+            }
+            Some(format!("opened {}", held.len()).into_bytes())
+        }
+        ["export", label, context, len] => {
+            let mut key = vec![0; len.parse().ok()?];
+            conn.export_keying_material(&mut key, label.as_bytes(), context.as_bytes()).ok()?;
+            Some(hex(&key).into_bytes())
+        }
+        _ => None,
+    }
 }
 
 /// Sends `data` on a stream of its own, and waits until the other side has it or refuses it.
