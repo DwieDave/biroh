@@ -13,7 +13,7 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 
 ## In the built libraries, `vendor/quic/native`
 
-Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's is changed in one line by [`vendor/quic/openssl.patch`](vendor/quic/openssl.patch), which is OpenSSL's own later commit `9b810d9256`, and ngtcp2's in two places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch). [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains both.
+Static libraries and their headers, built by [`vendor/quic/native.sh`](vendor/quic/native.sh) from the released sources, which it checks against the SHA-256 written in it. OpenSSL's is changed in one line by [`vendor/quic/openssl.patch`](vendor/quic/openssl.patch), which is OpenSSL's own later commit `9b810d9256`, and ngtcp2's in three places by [`vendor/quic/ngtcp2.patch`](vendor/quic/ngtcp2.patch). [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) explains both.
 
 | What | Version | License | Text |
 |---|---|---|---|
