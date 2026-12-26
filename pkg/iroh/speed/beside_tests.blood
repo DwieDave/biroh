@@ -1,0 +1,8 @@
+namespace iroh_speed
+
+test "a CUBIC that joins our BBR gets half of the line, with the default window" {
+    provide { quic.Native } {
+        let (first, second, _) = beside(.Bbr, .Cubic, 3_000, 25_000, iroh.Config { alpns: [] }.max_stream_window, 2_500_000)?
+        assert first + second > 980 && second > 450 && second < 550
+    }
+}

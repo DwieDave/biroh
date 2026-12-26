@@ -1,0 +1,150 @@
+/// Two connections through one narrow place, in made-up time and without sockets: what the second gets when it joins the first.
+namespace iroh_speed
+
+/// Bytes a second, 100 Mbit/s, and the way in either direction, in ns.
+priv const RATE: u64 = 12_500_000
+priv const WAY: u64 = 20_000_000
+priv const SLOTS: u64 = 16_384
+
+/// Packets on their way in one direction. They never overtake each other.
+priv struct Ring { due: Vec<u64>, packets: Vec<std.bytes.Bytes>, head: u64 = 0, tail: u64 = 0 }
+
+priv fn Ring.new() -> Ring {
+    let r = Ring { due: [], packets: [] }
+    for _ in 0..SLOTS { r.due.push(0); r.packets.push(std.bytes.Bytes.new()) }
+    r
+}
+priv fn Ring.put(mut r: Ring, packet: [u8], due: u64) {
+    let i = r.tail % SLOTS
+    r.due[i] = due
+    r.packets[i].clear()
+    r.packets[i].push_bytes(packet)
+    r.tail += 1
+}
+priv fn Ring.next(r: Ring) -> u64 { if r.head < r.tail { r.due[r.head % SLOTS] } else { std.u64.MAX } }
+
+/// The queue both go through. It holds `room` bytes; what does not fit is dropped.
+priv struct Neck { room: u64, free: u64 = 0, dropped: u64 = 0 }
+
+priv struct Way { up: Ring, down: Ring, id: Option<quic.StreamId> = .None, arrived: u64 = 0, sent: u64 = 0, answered: u64 = 0, near: std.sys.SocketAddr, far: std.sys.SocketAddr }
+
+priv fn way(port: u16) -> Way { Way { up: Ring.new(), down: Ring.new(), near: std.sys.SocketAddr.localhost(port), far: std.sys.SocketAddr.localhost(port + 1) } }
+
+/// Puts into the queue what `c` may send now.
+priv fn leave_by(mut c: quic.Connection, mut w: Way, mut neck: Neck, mut burst: quic.Burst, now: u64) needs { quic.Native } fails { quic.Error } {
+    loop {
+        let full = c.write_burst(mut burst, now)?
+        for i in 0..burst.len() {
+            let n = burst.packet(i).len()
+            w.sent += n
+            let begin = std.num.max(neck.free, now)
+            let waits = (begin - now) * RATE / 1_000_000_000
+            if waits + n > neck.room { neck.dropped += 1 } else {
+                neck.free = begin + n * 1_000_000_000 / RATE
+                w.up.put(burst.packet(i), neck.free + WAY)
+            }
+        }
+        if !full { break }
+    }
+}
+
+/// All that `c`, which sends without end, and `s`, which reads it, have to do at `now`.
+priv fn step(mut c: quic.Connection, mut s: quic.Connection, mut w: Way, mut neck: Neck, mut burst: quic.Burst, block: [u8], mut got: std.bytes.Bytes, now: u64)
+    needs { quic.Native } fails { quic.Error }
+{
+    while w.up.next() <= now {
+        let i = w.up.head % SLOTS
+        w.arrived += w.up.packets[i].len()
+        s.read_packet(w.up.packets[i], w.far, w.near, now)?
+        w.up.head += 1
+    }
+    while w.down.next() <= now {
+        let i = w.down.head % SLOTS
+        c.read_packet(w.down.packets[i], w.near, w.far, now)?
+        w.down.head += 1
+    }
+    if c.next_expiry_ns() is .Some(t) && t <= now { c.handle_expiry(now)? }
+    if s.next_expiry_ns() is .Some(t) && t <= now { s.handle_expiry(now)? }
+    if w.id is .None { w.id = (try c.open_bidi_stream()).ok() }
+    if w.id is .Some(id) {
+        let _ = c.stream_write(id, block, false)?
+        got.clear()
+        let _ = try s.stream_read(id, mut got, 4_194_304)
+    }
+    leave_by(mut c, mut w, mut neck, mut burst, now)?
+    loop {
+        let full = s.write_burst(mut burst, now)?
+        for i in 0..burst.len() {
+            w.answered += burst.packet(i).len()
+            w.down.put(burst.packet(i), now + WAY)
+        }
+        if !full { break }
+    }
+}
+
+priv fn next(c: quic.Connection, s: quic.Connection, w: Way) -> u64 needs { quic.Native } {
+    let n = std.num.min(w.up.next(), w.down.next())
+    for t in [c.next_expiry_ns(), s.next_expiry_ns()] { if t is .Some(at) { n = std.num.min(n, at) } }
+    n
+}
+
+priv fn settings(kind: iroh.Congestion, window: u64) -> quic.TransportConfig {
+    quic.TransportConfig {
+        congestion_control: match kind { .Bbr => .Bbr, .Cubic => .Cubic }, max_udp_payload_size: 1_452, max_stream_window: window, max_idle_timeout_ms: 600_000,
+        initial_max_data: 1_000 * window, initial_max_stream_data_bidi_local: 1_250_000, initial_max_stream_data_bidi_remote: 1_250_000, allow_migration: true,
+    }
+}
+
+/// `first` sends from 0 on, `second` from `join_ms` on. The bytes of either that arrived, in thousandths of what the line carries, from
+/// 15 s after that, but not before second 20, to `end_ms`; and what the second got in its first 15 s. `window`: how far a stream's
+/// may grow. `room`: bytes that the queue holds.
+fn beside(first_kind: iroh.Congestion, second_kind: iroh.Congestion, join_ms: u64, end_ms: u64, window: u64, room: u64) -> (u64, u64, u64) needs { quic.Native } fails { quic.Error } {
+    let (join, end) = (join_ms * 1_000_000, end_ms * 1_000_000)
+    let zero: u64 = 1_000_000_000
+    let key: [u8; 32] = [0x77; 32]
+    let secret = iroh.SecretKey.from_bytes(key)
+    defer secret.wipe()
+    let theirs = quic.ServerTlsCtx.with_raw_key(quic.RawKeyConfig { seed: key, alpn: ["x"], groups: "X25519" })?
+    defer theirs.close()
+    let ours = quic.ClientTlsCtx.with_raw_key(quic.RawKeyConfig { seed: [0x33; 32], alpn: ["x"], groups: "X25519" }, secret.id().to_bytes())?
+    defer ours.close()
+    let (neck, burst, got, block) = (Neck { room }, quic.Burst.new(), std.bytes.Bytes.new(), std.bytes.Bytes.zeroed(1_048_576))
+    let (now, w1, w2) = (zero, way(4000), way(5000))
+    let c1 = quic.Connection.client_with_tls(ours, "", settings(first_kind, window), w1.near, w1.far, now)?
+    defer c1.destroy()
+    leave_by(mut c1, mut w1, mut neck, mut burst, now)?
+    now = w1.up.next()
+    let s1 = quic.Connection.server_with_tls(theirs, w1.up.packets[0], settings(first_kind, window), w1.far, w1.near, now)?
+    defer s1.destroy()
+    while now < zero + join {
+        step(mut c1, mut s1, mut w1, mut neck, mut burst, block, mut got, now)?
+        now = std.num.min(zero + join, std.num.max(now + 1_000, next(c1, s1, w1)))
+    }
+    let c2 = quic.Connection.client_with_tls(ours, "", settings(second_kind, window), w2.near, w2.far, now)?
+    defer c2.destroy()
+    // Its first packet waits in the queue like any other, and comes again if it was dropped there.
+    leave_by(mut c2, mut w2, mut neck, mut burst, now)?
+    while w2.up.next() > now {
+        step(mut c1, mut s1, mut w1, mut neck, mut burst, block, mut got, now)?
+        if c2.next_expiry_ns() is .Some(t) && t <= now { c2.handle_expiry(now)? }
+        leave_by(mut c2, mut w2, mut neck, mut burst, now)?
+        let then = std.num.min(next(c1, s1, w1), std.num.min(w2.up.next(), c2.next_expiry_ns() ?? std.u64.MAX))
+        now = std.num.max(now + 1_000, then)
+    }
+    let s2 = quic.Connection.server_with_tls(theirs, w2.up.packets[0], settings(second_kind, window), w2.far, w2.near, now)?
+    defer s2.destroy()
+    let from = zero + std.num.max(join + 15_000_000_000, 20_000_000_000)
+    let (b1, b2, started, early) = (0u64, 0u64, false, 0u64)
+    while now < zero + end {
+        step(mut c1, mut s1, mut w1, mut neck, mut burst, block, mut got, now)?
+        step(mut c2, mut s2, mut w2, mut neck, mut burst, block, mut got, now)?
+        if early == 0 && now >= zero + join + 15_000_000_000 { early = w2.arrived }
+        if !started && now >= from { started = true; b1 = w1.arrived; b2 = w2.arrived }
+        now = std.num.max(now + 1_000, std.num.min(next(c1, s1, w1), next(c2, s2, w2)))
+    }
+    // A packet handed over beside the line shows a round trip shorter than any that the line allows, and BBR goes by the shortest.
+    let beside_it = c1.stats().bytes_sent != w1.sent || s1.stats().bytes_sent != w1.answered || c2.stats().bytes_sent != w2.sent || s2.stats().bytes_sent != w2.answered
+    if beside_it { fail .InvalidState { detail: "a packet did not go over the line" } }
+    let all = RATE * ((zero + end - from) / 1_000_000) / 1_000
+    ((w1.arrived - b1) * 1_000 / all, (w2.arrived - b2) * 1_000 / all, early * 1_000 / (15 * RATE))
+}

@@ -3,12 +3,14 @@ namespace iroh.live
 
 priv struct Under { due: u64, packet: std.bytes.Bytes }
 
-/// One direction. Every packet takes 50 ms. `rate`: bytes it takes in a second, 0 for any number; the rest waits before it.
-priv struct LongWire { rate: u64 = 0, free: u64 = 0, way: Vec<Under> = [], came: u64 = 0 }
+/// One direction. Every packet takes 50 ms, from `quicker_from` on 10 us less. `rate`: bytes it takes in a second, 0 for any
+/// number; the rest waits before it.
+priv struct LongWire { rate: u64 = 0, free: u64 = 0, way: Vec<Under> = [], came: u64 = 0, quicker_from: u64 = std.u64.MAX, carried: u64 = 0 }
 
 priv fn LongWire.put(mut w: LongWire, move packet: std.bytes.Bytes, now: u64) {
     w.free = std.num.max(w.free, now) + if w.rate > 0 { packet.len() * 1_000_000_000 / w.rate } else { 0 }
-    w.way.push(Under { due: w.free + 50_000_000, packet: move packet })
+    w.carried += packet.len()
+    w.way.push(Under { due: w.free + if now < w.quicker_from { 50_000_000 } else { 49_990_000 }, packet: move packet })
 }
 
 priv fn LongWire.due(w: LongWire) -> u64 { if w.came < w.way.len() { w.way[w.came].due } else { std.u64.MAX } }
@@ -34,6 +36,12 @@ priv fn leave(mut c: quic.Connection, mut burst: quic.Burst, mut to: LongWire, n
         }
         if !full { return }
     }
+}
+
+/// Whether all that either sent went over the line. A packet handed over beside it, such as the first, shows a round trip shorter
+/// than any that the line allows, and BBR goes by the shortest.
+priv fn all_carried(c: quic.Connection, s: quic.Connection, up: LongWire, down: LongWire) -> bool needs { quic.Native } {
+    c.stats().bytes_sent == up.carried && s.stats().bytes_sent == down.carried
 }
 
 /// Until `c` has got `bytes` more across to `s`, or `ms` have passed.
@@ -64,7 +72,7 @@ priv fn Run.go(mut r: Run, mut up: LongWire, mut down: LongWire, mut c: quic.Con
 /// and in all that was written.
 priv struct Outcome { rate: u64, rtt_ms: u64, unread: u64, held: u64 }
 
-priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { quic.Native } fails { quic.Error } {
+priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { quic.Native, std.test.Asserts } fails { quic.Error } {
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
     let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
@@ -74,10 +82,10 @@ priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { q
     let (r, up, down) = (Run {}, LongWire { rate }, LongWire {})
     let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
     defer c.destroy()
-    let first = std.bytes.Bytes.new()
-    let _ = c.write_packet(mut first, r.now)?
-    // It is on its way as long as any other: else the shortest round trip would be one that no later packet can have.
-    r.now += 50_000_000
+    let burst = quic.Burst.new()
+    leave(mut c, mut burst, mut up, r.now)?
+    r.now = up.due()
+    let first = up.take()
     let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
     s.read_packet(first, far(), near(), r.now) ?? ()
@@ -91,6 +99,7 @@ priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { q
     let rtt_ms = c.stats().smoothed_rtt_ns / 1_000_000
     r.reads = false
     r.go(mut up, mut down, mut c, mut s, .Some(id), 1, 3_000)?
+    assert all_carried(c, s, up, down)
     Outcome { rate: fast, rtt_ms, unread: s.stream_state(id)?.readable_bytes, held: r.sent - r.read }
 }
 
@@ -115,9 +124,9 @@ test "CUBIC fills the queue before a slow line and BBR does not" {
     }
 }
 
-/// The longest that a key took one way, in ms, of those pressed in the first second of a stream. Each is pressed 5 ms after
-/// the answer to the one before could be there.
-priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
+/// Keys in the first `ms` of a stream, each pressed 5 ms after the answer to the one before could be there: the longest that
+/// one took one way, and when BBR first had the window halved to measure the line anew (0: never), both in ms.
+priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { quic.Native, std.test.Asserts } fails { quic.Error } {
     let config = iroh.Config { alpns: [], max_packet: 1_452 }
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
@@ -128,17 +137,18 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
     let (r, up, down) = (Run {}, LongWire {}, LongWire {})
     let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
     defer c.destroy()
-    let first = std.bytes.Bytes.new()
-    let _ = c.write_packet(mut first, r.now)?
-    // It is on its way as long as any other: else the shortest round trip would be one that no later packet can have.
-    r.now += 50_000_000
+    let burst = quic.Burst.new()
+    leave(mut c, mut burst, mut up, r.now)?
+    r.now = up.due()
+    let first = up.take()
     let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
     s.read_packet(first, far(), near(), r.now) ?? ()
     r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
     let (keys, bulk) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
-    let (got, most, begin) = (std.bytes.Bytes.new(), 0u64, r.now)
-    while r.now < begin + 1_000_000_000 {
+    let (got, most, halved, widest, begin) = (std.bytes.Bytes.new(), 0u64, 0u64, 0u64, r.now)
+    up.quicker_from = begin + quicker_from_ms * 1_000_000
+    while r.now < begin + ms * 1_000_000 {
         let at = r.now
         let _ = c.stream_write(keys, b"k", false)?
         let there = false
@@ -148,9 +158,13 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
             there = (try s.stream_read(keys, mut got, 16)) is .Ok(x) && x.bytes_read > 0
         }
         most = std.num.max(most, (r.now - at) / 1_000_000)
+        let window = c.stats().cwnd
+        widest = std.num.max(widest, window)
+        if halved == 0 && window < widest * 5 / 8 { halved = (r.now - begin) / 1_000_000 }
         r.go(mut up, mut down, mut c, mut s, .Some(bulk), std.u32.MAX.to_u64(), 55)?
     }
-    most
+    assert all_carried(c, s, up, down)
+    (most, halved)
 }
 
 test "a key does not wait a whole round trip for a stream that has just begun" {
@@ -158,6 +172,16 @@ test "a key does not wait a whole round trip for a stream that has just begun" {
         // 50 ms are the way itself, and with what waits before it a key takes up to 60. With bursts of ten from the start it
         // is 67 and more, and without ngtcp2.patch 145: the stream fills its window at once, and the next key waits for the
         // answer to that.
-        assert slowest_key()? < 64
+        assert keys_beside(1_000, 60_000)?.0 < 64
+    }
+}
+
+test "BBR measures the line anew ten seconds after its shortest round trip, however little shorter that was" {
+    provide { quic.Native } {
+        // The stream begins about a second after the handshake. A key pressed when the window is halved waits, here up to 70 ms.
+        let (_, steady) = keys_beside(10_000, 60_000)?
+        let (_, later) = keys_beside(15_000, 3_600)?
+        assert steady > 8_800 && steady < 9_600
+        assert later > 13_500 && later < 14_200
     }
 }

@@ -263,6 +263,14 @@ pub fn main() -> u8 fails { iroh.Error, quic.Error, std.sys.IoError, std.Malform
     }
     provide { std.sys.Host, std.tasks.PoolTasks, quic.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
         let args = std.os.args()
+        // beside FIRST SECOND JOIN_MS END_MS WINDOW QUEUE, for beside.py
+        if args.len() == 7 && args[0] == "beside" {
+            let kinds: Vec<iroh.Congestion> = []
+            for a in args.slice(1, 3) { kinds.push(if a == "cubic" { .Cubic } else { .Bbr }) }
+            let (first, second, early) = beside(kinds[0], kinds[1], std.num.parse_u64(args[3])?, std.num.parse_u64(args[4])?, std.num.parse_u64(args[5])?, std.num.parse_u64(args[6])?)?
+            std.sys.Stdio.write_out(std.bytes.of_str("$first $second $early\n"))?
+            return 0
+        }
         let config = iroh.Config { alpns: ["speed"] }
         if args.contains("1452") { config.max_packet = 1_452 }
         if args.contains("cubic") { config.congestion = .Cubic }

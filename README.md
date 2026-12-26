@@ -102,7 +102,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **Relays with TLS.** An `https://` relay is checked against the system's roots, against those in `iroh.Config.roots` instead, where one that cannot be read refuses the whole list (`iroh.MOZILLA_ROOTS` is the list iroh has built in), or against the one CA whose SHA-256 is in `iroh.Relay.ca_sha256`. The same goes for a lookup server. There is no way to skip that. An `http://` relay gets a token only when it is on this machine and no proxy is in between.
 - **Packets as long as the path carries,** up to 8,940 bytes. Probing finds the length, so there is nothing to set. `iroh.Config.max_packet` lowers that maximum, for both directions, since the peer is told.
 - **Keys that stay secret from quantum computers.** Peers agree on X25519 with ML-KEM-768 whenever both have it, and on X25519 alone with one that does not, as iroh does. `Event.Connected` says which it was. With `iroh.Config.key_exchange: .PostQuantumOnly` such a peer does not get through, whoever dials.
-- **Congestion control to choose.** BBR (v3) unless you say otherwise, which hardly fills a queue, so that keys stay quick beside a stream. `iroh.Config.congestion: .Cubic` is what iroh uses. On a narrow line that carries 1 to 2 % more, and a key beside a stream then waits for the whole queue: 459 ms instead of 47 where the queue is deep (20 Mbit/s, 1.25 MB, below).
+- **Congestion control to choose.** iroh's default is CUBIC and ours is BBR (v3), because that hardly fills a queue, so that keys stay quick beside a stream: 47 ms instead of 459 where a narrow line has a deep queue (20 Mbit/s, 1.25 MB, below). It costs 0.2 to 3 % of a stream's speed and, on a long line, a late key now and then, see [what does not work](#what-does-not). It also takes more than its share from others where a line's queue is short, see [beside another connection](#beside-another-connection). `iroh.Config.congestion: .Cubic` is iroh's choice.
 - **Streams as wide as you allow.** What a stream may hold that its reader has not taken decides how fast it is on a long line: it is at most that much per round trip. It is 1.25 MB, as in iroh, so less than 100 Mbit/s at 100 ms. With a larger `iroh.Config.max_stream_window` it grows up to that while the reader keeps up. That costs memory: a stream that grew and is then left unread can hold that much at the reader's end and as much again at the sender's, and a peer may have 128 streams open.
 - **A loop of your own.** `Endpoint.next` waits and works. An app that waits for other sockets as well takes the poller with `Endpoint.lend` and calls `Endpoint.work`. That one never looks up names, since a resolver can take many seconds: it hands out `Event.LookUp`, and until `Endpoint.found` gets the answer the relay stays down.
 
@@ -116,8 +116,8 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 - **The system's roots on a Mac** are OpenSSL's (`/etc/ssl`, or the file `SSL_CERT_FILE` names), not the Keychain's.
 - **Linux** passes all tests in this repository's CI, on x86-64 and arm64, and has not been measured or used beyond that. For arm64 the C libraries are not here: see [`vendor/quic`](vendor/quic/README.md#the-c-libraries). Windows is not supported.
 - **Streams on a line** are 0.2 to 3 % slower than iroh's in every single run: about 1 % over 100 ms, and nearly 3 % over 20 Mbit/s. As far as we know most of that is BBR, which sends a little below the speed it has measured: with `.Cubic` ours were level at 100 ms, in a few runs that are not in the tables below, and about 1 % behind at 20 Mbit/s.
-- **A key beside a stream on a long line** is now and then slower than iroh's, and the longer the connection lasts, the likelier that is. At 100 ms and over 12 seconds the slowest of about 113 keys took 103 ms in the median of six runs, iroh's 113, but it took more than 120 in 7 of 46 runs of ours, 123 to 159, and in 1 of 46 of iroh's. Over 40 seconds the slowest took 122 ms (112 to 166), iroh's 114 (112 to 118): more than 120 in 9 of 15 runs, and in none of iroh's. Most likely that is BBR as well, and a simulation with the same library shows how: ten seconds after the round trip was last shorter than ever before, BBR lets the line run half empty to measure it anew, and a key pressed just then waits, up to 70 ms there. A new shortest round trip, be it by a few microseconds, starts the ten seconds again, so the first late key can come at any time after them. The time of every key above 105 ms is known for the 15 runs over 40 seconds and for 14 over 12, see [`measured-40s.json`](pkg/iroh/speed/measured-40s.json). In those of 12 seconds all but one come 10.6 to 11.9 seconds after the stream begins, which fits. In those of 40 seconds the first one does so in 6 of 15, and in the other nine it comes only after 13 to 28 seconds, which fits as well. iroh's come only in the first 0.7 seconds. The runs themselves have not been traced.
-- **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Beside a CUBIC connection it gives way where the line has a deep queue. `iroh.Config.congestion: .Cubic` has neither problem, and makes keys wait behind a stream, where the queue is short the slowest of them longer than iroh's.
+- **A key beside a stream on a long line** is now and then slower than iroh's, and the longer the connection lasts, the likelier that is. At 100 ms and over 12 seconds the slowest of about 113 keys took 103 ms in the median of six runs, iroh's 113, but it took more than 120 in 7 of 46 runs of ours, 123 to 159, and in 1 of 46 of iroh's. Over 40 seconds the slowest took 122 ms (112 to 166), iroh's 114 (112 to 118): more than 120 in 9 of 15 runs, and in none of iroh's. Most likely that is BBR as well, and a simulation with the same library shows how: ten seconds after the round trip was last shorter than ever before, BBR lets the line run half empty to measure it anew, and a key pressed just then waits, up to 70 ms there. A new shortest round trip, be it by a few microseconds, starts the ten seconds again, so the first late key can come at any time after them. When BBR measures is the last test in [`window_tests.blood`](pkg/iroh/live/window_tests.blood); the 70 ms are from six runs of the same simulation over 40 seconds, which no file here holds. The time of every key above 105 ms is known for the 15 runs over 40 seconds and for 14 over 12, see [`measured-40s.json`](pkg/iroh/speed/measured-40s.json). In those of 12 seconds all but one come 10.6 to 11.9 seconds after the stream begins, which fits. In those of 40 seconds the first one does so in 6 of 15, and in the other nine it comes only after 13 to 28 seconds, which fits as well. iroh's come only in the first 0.7 seconds. The runs themselves have not been traced.
+- **BBR has weak spots.** When the shortest round trip grows without the address changing, as when a VPN comes up, it is slow for about 10 seconds. Where a line's queue is short, it takes four fifths of the line and leaves a CUBIC connection one, whichever came first. Two of our own share a deep queue 86 to 13 with the default window, the first one keeping the most: ngtcp2 counts a connection that waits for the receiver's window as one with nothing to send, and BBR then never lowers what it takes for the line's speed. All of that is [simulated](#beside-another-connection). `iroh.Config.congestion: .Cubic` has none of these problems, and makes keys wait behind a stream, where the queue is short the slowest of them longer than iroh's.
 
 ## Number zero's servers
 
@@ -314,6 +314,36 @@ pkg/iroh/speed/measure.py 6
 ```
 
 `--no-default-features` leaves out iroh's lookup server, which only the tests need and which would count as iroh's memory. The tests want the program built without that flag.
+
+### Beside another connection
+
+How much of a line a connection gets that joins another one. This is a simulation: real connections of this package's `quic`, with ngtcp2's BBR and CUBIC, in made-up time and without sockets. The line carries 100 Mbit/s, 20 ms each way, and its queue drops what does not fit: 0.25 MB are 20 ms of waiting, 2.5 MB are 200. The first sends from the beginning, the second joins after 0.5 to 10, 30 to 40 or 180 to 185 seconds, at another moment in each of 250 starts. Its part is counted in its first 15 seconds, and from then on, but not before second 20, for at least 34 seconds. A cell is the median, with the least and the most, in % of the line.
+
+| queue | stream window | the first | who joins | in its first 15 s | after that |
+|--:|--:|---|---|--:|--:|
+| 0.25 MB | 1.25 MB | BBR | CUBIC | 19 (12 to 32) | 19 (16 to 23) |
+| 0.25 MB | 1.25 MB | BBR | BBR | 45 (20 to 63) | 48 (36 to 60) |
+| 0.25 MB | 1.25 MB | CUBIC | CUBIC | 33 (17 to 64) | 45 (29 to 67) |
+| 0.25 MB | 1.25 MB | CUBIC | BBR | 77 (39 to 84) | 80 (74 to 84) |
+| 0.25 MB | 10 MB | BBR | CUBIC | 18 (13 to 34) | 19 (16 to 22) |
+| 0.25 MB | 10 MB | BBR | BBR | 43 (22 to 68) | 48 (37 to 61) |
+| 0.25 MB | 10 MB | CUBIC | CUBIC | 33 (17 to 59) | 44 (25 to 64) |
+| 0.25 MB | 10 MB | CUBIC | BBR | 79 (49 to 85) | 80 (77 to 84) |
+| 2.5 MB | 1.25 MB | BBR | CUBIC | 47 (39 to 51) | 50 (50 to 50) |
+| 2.5 MB | 1.25 MB | BBR | BBR | 18 (12 to 35) | 13 (11 to 35) |
+| 2.5 MB | 1.25 MB | CUBIC | CUBIC | 48 (48 to 48) | 50 (50 to 50) |
+| 2.5 MB | 1.25 MB | CUBIC | BBR | 47 (46 to 47) | 49 (49 to 50) |
+| 2.5 MB | 10 MB | BBR | CUBIC | 48 (20 to 67) | 44 (26 to 55) |
+| 2.5 MB | 10 MB | BBR | BBR | 26 (19 to 40) | 45 (37 to 57) |
+| 2.5 MB | 10 MB | CUBIC | CUBIC | 27 (2 to 33) | 38 (20 to 45) |
+| 2.5 MB | 10 MB | CUBIC | BBR | 65 (10 to 82) | 56 (41 to 80) |
+
+- **With a short queue BBR is not fair to CUBIC.** It takes four fifths, first or second. It has up to twice the line's content on the way, which such a queue cannot hold, and gives way only when more than 2 % are lost, CUBIC at every loss.
+- **With a deep queue and our default window, 1.25 MB,** BBR and CUBIC get half each, since the windows decide. But of two BBR connections the second gets 13 %, see [what does not work](#what-does-not).
+- **From 15 seconds on nobody got less than 10 %** in any of these 4,000 starts. Before that a CUBIC that joins a CUBIC can have as little as 2 %.
+- **It is one line with two queues,** both ends are ours, and iroh's own CUBIC was not in it.
+
+Every value is in [`beside.json`](pkg/iroh/speed/beside.json). `pkg/iroh/speed/beside.py` does it again, in 14 minutes on 12 cores.
 
 ## Tests
 
