@@ -354,7 +354,7 @@ priv fn Path.steer(mut p: Path, a: Ack) {
             if p.bbr.wants_app_limited() { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
         },
         .Cubic => {
-            p.cubic.on_ack(a.fresh, a.limited, a.smoothed, a.packet, a.now)
+            p.cubic.on_ack(a)
             p.follow_cubic(a.packet)
         },
     }
@@ -582,6 +582,9 @@ pub fn Path.moved(mut p: Path, now: u64) {
     // Counts go on over all ways, so what the old one did to the marks would be held against the new one.
     p.marking = .Failed
 }
+
+/// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.
+pub fn Path.is_silent(p: Path) -> bool { p.ptos >= PTOS_TO_SHRINK }
 
 /// The probe timeout, without backoff: three times it is what closing, idling and paths wait.
 pub fn Path.pto(p: Path) -> u64 { p.rtt.pto() + p.peer_delay }
