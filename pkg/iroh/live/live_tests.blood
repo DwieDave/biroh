@@ -380,3 +380,33 @@ test "messages that find no room wait for it, or push out the oldest" {
         iroh.Endpoint.close(b)?
     }
 }
+
+test "an app that reads more than it was told of finds no pile of old news" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let ours = [iroh.Endpoint.open(conn)?, iroh.Endpoint.open(conn)?]
+        for s in ours { say(s, "x")? }
+        let theirs: Vec<iroh.Stream> = []
+        for _ in 0..200 {
+            let _ = iroh.Endpoint.next(a, 1)?
+            if iroh.Endpoint.next(b, 1)? is .Some(.Opened { stream }) { theirs.push(stream) }
+            if theirs.len() == 2 { break }
+        }
+        assert theirs.len() == 2
+        // Two have news each round, and the app takes one event of it: what it has not taken must not add up.
+        let got = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            for s in ours { say(s, "x")? }
+            let _ = iroh.Endpoint.next(a, 1)?
+            let _ = iroh.Endpoint.next(b, 1)?
+            for s in theirs { let _ = iroh.Endpoint.read(s, mut got, 65_536)? }
+        }
+        let left: u64 = 0
+        while iroh.Endpoint.next(b, 0)? is .Some(_) { left += 1 }
+        assert left <= 4
+        assert got.len() > 100
+    }
+}

@@ -237,3 +237,16 @@ test "a one-way stream has one writer, and messages stay whole" {
         assert Endpoint.send_datagram(ours, "four", false)? && Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs })
     }
 }
+
+test "an app hears once that a stream has something, until it has heard it" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (_, ours, b, _) = pair()?
+        let s = Endpoint.open(ours)?
+        for text in ["one", "two"] { assert Endpoint.write(s, text)? == 3 }
+        let .Some(.Opened { stream }) = Endpoint.next(b, 0)? else { fail Error.Io { why: "no stream" } }
+        assert Endpoint.next(b, 0)? == .Some(.Readable { stream }) && Endpoint.next(b, 0)? == .None
+        assert read_all(stream)?.0 == "onetwo"
+        let _ = Endpoint.write(s, "three")?
+        assert Endpoint.next(b, 0)? == .Some(.Readable { stream })
+    }
+}
