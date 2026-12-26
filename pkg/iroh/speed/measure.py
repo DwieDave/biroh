@@ -2,12 +2,12 @@
 """Measures these packages beside iroh 1.7.0 on this machine and prints the tables of README.md, which says how to
 build what it needs.
 
-    pkg/iroh/speed/measure.py [ROUNDS [longer]]
+    pkg/iroh/speed/measure.py [ROUNDS [longer] [ours]]
 
 With "longer" it does only the line of 100 ms, for 40 seconds instead of 12, and also says when each late key was pressed.
 
 Every single value goes to target/measured.json, or target/measured-40s.json, after each round. With 0 rounds it only prints the tables of that file, such as
-after a run that stopped.
+after a run that stopped. With "ours" iroh is left out, to compare two versions of ours.
 
 Everything runs on this machine's loopback, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
 every value comes from newly started processes. A cell is the median of the rounds, with the lowest and the highest.
@@ -167,11 +167,13 @@ def by_line(table, side, more, pauses=False, tries=3):
 
 
 def turned(runs, i):
+    if alone:
+        runs = [r for r in runs if r != "iroh" and r[0] != "iroh"]
     return runs[i % len(runs):] + runs[:i % len(runs)]
 
 
 def one_round(i, folder):
-    sides = ("ours", "iroh") if i % 2 == 0 else ("iroh", "ours")
+    sides = turned(("ours", "iroh"), i)
     direct = [("ours", [OURS], ["direct", "1452"], ""), ("other", [OURS], ["direct", "1452", "cubic"], ""), ("iroh", [IROH], [], "")]
     for side, program, tail, mark in turned(direct, i) + [("ours", [OURS], ["direct"], LARGER)]:
         with Running() as programs:
@@ -263,7 +265,7 @@ NOTES = {
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
 }
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-longer = sys.argv[2:] == ["longer"]
+longer, alone = "longer" in sys.argv[2:], "ours" in sys.argv[2:]
 MEASURED = os.path.join(ROOT, "target/measured-40s.json" if longer else "target/measured.json")
 if rounds == 0:
     with open(MEASURED) as f:
@@ -275,7 +277,7 @@ with tempfile.TemporaryDirectory() as folder:
                 chain.write(pem.read())
     for i in range(rounds):
         if longer:
-            for side in ("ours", "iroh") if i % 2 == 0 else ("iroh", "ours"):
+            for side in turned(("ours", "iroh"), i):
                 by_line("longer", side, [])
         else:
             one_round(i, folder)
