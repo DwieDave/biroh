@@ -25,9 +25,9 @@ In `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.0", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
