@@ -186,7 +186,7 @@ What a program written for 0.1 may have to change:
 - `Endpoint.address` and `Event.Address` now have our public address first, once a relay or reflector has told it, and the event comes when it changes.
 - `iroh.live.Live` also needs `std.sys.Fs`, which `std.sys.Host` has: without name servers in the config it reads `/etc/resolv.conf`.
 - `iroh.Event` has one more case, `LookupFailed { why }`. It comes only with `Config.lookup`, but a `match` without `_` has to name it.
-- `iroh.live.Wire.new` takes one more argument, the contexts to trust: `[]` for the system's roots, as before.
+- `iroh.live.Wire.new` takes one more argument, the contexts to trust. An empty list means the system's roots, as before. Since contexts are linear, that is `let none: Vec<quic.ClientTlsCtx> = Vec.new_linear()`, then `none.view_linear()`, and at the end `Vec.drain_with(move none) { move t => t.close() }`.
 
 ## Benchmarks
 
