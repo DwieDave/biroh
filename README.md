@@ -86,12 +86,12 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 |---|--:|--:|--:|
 | Short message and its echo, 20 Mbit/s line with a long queue | 456 ms | 95 ms | 477 ms |
 | The same with a short queue | 112 ms | 100 ms | 114 ms |
-| The slowest echo, 100 ms line | 288 ms | 281 ms | 288 ms |
+| The same on a 100 ms line | 106 ms | 106 ms | 109 ms |
 | The transfer itself, 100 ms line | 9.4 MB/s | 8.8 MB/s | 9.3 MB/s |
 
-Medians of 14 to 20 runs of 40 seconds on one busy Mac with simulated lines, 26 December 2026. [All results](docs/benchmarks.md) say how, and where biroh is slower.
+Medians of 14 to 20 runs of 40 seconds on one busy Mac with simulated lines, 26 December 2026. "biroh" is the default, CUBIC. Its 112 ms against 114 are no clear lead, it won 9 of 14 pairs. [All results](docs/benchmarks.md) say how, and where biroh is slower.
 
-The default is CUBIC, as in iroh. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
+iroh's default is CUBIC too. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
 
 ## Platforms
 macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.

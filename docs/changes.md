@@ -14,7 +14,7 @@ The new default against 0.2.2's, on the other lines we measured:
 
 - 100 ms: the transfer is 2 to 4 % faster, and messages take as long.
 - 20 Mbit/s with a short queue: the transfer is 4 % faster, and the median message takes 10 to 17 % longer.
-- 20 Mbit/s with a very short queue, 20 packets: the transfer is 26 % slower, in all 30 pairs, and the median message comes back 5 % sooner.
+- 20 Mbit/s with a very short queue, 20 packets: the transfer is 26 % slower, in 29 of 30 pairs, and the median message comes back 5 % sooner.
 
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 

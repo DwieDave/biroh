@@ -61,7 +61,7 @@ The Mac's load was 28 to 55 on five of the lines, and up to 93 on the last two t
 | https, memory with 500 idle clients, MB | lower | 22.6 | 23.0 | 23.1 | 25.4 | 32.8 |
 | http, memory with 500 idle clients, MB | lower | 4.3 | 4.7 | 4.8 | 7.1 | 28.0 |
 
-With a thread for each core our relay passes on more than iroh's in every row. With large packets over https, `step` and one or two threads pass on less than iroh's. [Running your own](relays.md#running-your-own) says how many threads to take.
+With a thread for each core our relay passes on more than iroh's in every row. With large packets over https, one thread passes on less than iroh's, in all 12 runs. `step` and two threads were slower in the median but not in every run, which is no clear difference. [Running your own](relays.md#running-your-own) says how many threads to take.
 
 Measured from 14:54 to 15:30 UTC. Every value is in [`measured-relay.json`](../pkg/iroh/speed/measured-relay.json).
 
@@ -87,4 +87,4 @@ pkg/iroh/speed/measure.py 6
 
 `--no-default-features` leaves out iroh's lookup server. Only the tests need it, and it would count as iroh's memory. The tests want the program built without that flag.
 
-`measure.py` lets the sides take turns. The script that ran them at the same moment for this page isn't in the repository. `pkg/iroh/speed/beside.py` simulates how two connections share a line.
+`measure.py` lets the sides take turns. The script that ran them at the same moment for this page isn't in the repository, and its `line.c` also counted what passed in each second. `pkg/iroh/speed/beside.py` simulates how two connections share a line.
