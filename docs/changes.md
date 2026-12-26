@@ -42,6 +42,7 @@ Known faults, which 0.3.1 mends with bquic 0.1.1:
 - Whoever sees the packets on the way can end the connection within some hundred milliseconds after one of its paths was closed. They ask the peer for a reset with the closed path's id, from an address of their own, and put it behind an id in use. It costs the connection, no data and no keys, and doesn't happen without an attacker.
 - A peer can have more streams lie unread at your end than `max_streams` says. It gets room for a new one when the old one has arrived, not when it was read.
 - A write can hang for good if the peer's window for all streams together is under about 18,200 bytes. Rust iroh's defaults never set that.
+- When the network goes away while data is under way, a connection with two paths can keep one core busy for some seconds, up to half a minute, until it counts as lost.
 
 ## 0.2.2
 
