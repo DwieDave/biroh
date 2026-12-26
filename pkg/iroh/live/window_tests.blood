@@ -76,6 +76,8 @@ priv fn outcome(config: iroh.Config, rate: u64, bytes: u64) -> Outcome needs { q
     defer c.destroy()
     let first = std.bytes.Bytes.new()
     let _ = c.write_packet(mut first, r.now)?
+    // It is on its way as long as any other: else the shortest round trip would be one that no later packet can have.
+    r.now += 50_000_000
     let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
     s.read_packet(first, far(), near(), r.now) ?? ()
@@ -128,6 +130,8 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
     defer c.destroy()
     let first = std.bytes.Bytes.new()
     let _ = c.write_packet(mut first, r.now)?
+    // It is on its way as long as any other: else the shortest round trip would be one that no later packet can have.
+    r.now += 50_000_000
     let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
     defer s.destroy()
     s.read_packet(first, far(), near(), r.now) ?? ()
@@ -151,13 +155,9 @@ priv fn slowest_key() -> u64 needs { quic.Native } fails { quic.Error } {
 
 test "a key does not wait a whole round trip for a stream that has just begun" {
     provide { quic.Native } {
-        // 50 ms are the way itself. Without ngtcp2.patch, or with bursts of ten from the start, the stream fills its window at
-        // once, and the next key waits for the answer to that, 75 ms and more every time. It still does in about 4 of 100
-        // starts, where the window happens to be full when the key comes. So the middle one of nine counts. That does not
-        // notice when 4 become 30.
-        let took: Vec<u64> = []
-        for _ in 0..9 { took.push(slowest_key()?) }
-        took.sort()
-        assert took[4] < 65
+        // 50 ms are the way itself, and with what waits before it a key takes up to 60. With bursts of ten from the start it
+        // is 67 and more, and without ngtcp2.patch 145: the stream fills its window at once, and the next key waits for the
+        // answer to that.
+        assert slowest_key()? < 64
     }
 }
