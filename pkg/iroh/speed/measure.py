@@ -252,7 +252,7 @@ TITLES = {
     "narrow, 40 s": "The line of 20 Mbit/s with 1.25 MB before it, for 40 seconds",
     "short, 40 s": "The line of 20 Mbit/s with 250 kB before it, for 40 seconds",
     "relayed": "The same over an https relay: both ends are ours, only the relay changes",
-    "relay": "The relay under load from iroh's own clients",
+    "relay": "The relay under load from iroh's own clients, ours and iroh's with a thread for each core",
     "stream": "A stream by itself, ours only: a number, not a comparison",
 }
 NOTES = {

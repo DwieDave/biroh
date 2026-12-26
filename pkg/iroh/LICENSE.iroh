@@ -1,5 +1,5 @@
 These packages speak the protocol of iroh 1.7.0 (https://github.com/n0-computer/iroh). It has no other description
-than its source, so {identity,relay,record,n0}.blood and live/{link,server,live,home,lookup}.blood were written after
+than its source, so {identity,relay,record,n0}.blood and live/{link,server,crew,live,home,lookup}.blood were written after
 reading that, and that of iroh-dns 1.7.0 by the same authors. The
 test cases in relay_tests.blood for how frames are encoded and how a relay's URL is spelled are iroh's own, from
 iroh-relay/src/protos/relay.rs and iroh-base/src/relay_url.rs.

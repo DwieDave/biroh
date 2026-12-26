@@ -7,7 +7,7 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 | What | From | License | Text |
 |---|---|---|---|
 | `pkg/iroh`, `pkg/iroh/live`: how iroh's keys, relay frames, relay login and relay behave, and test cases | [iroh](https://github.com/n0-computer/iroh) 1.7.0, Copyright 2025 N0, INC. | MIT or Apache-2.0, used under MIT | [`pkg/iroh/LICENSE.iroh`](pkg/iroh/LICENSE.iroh), which names the files |
-| the same, for `live/link.blood` and `live/server.blood`: iroh's relay has parts derived from Tailscale's | [Tailscale](https://github.com/tailscale/tailscale), Copyright (c) 2020 Tailscale Inc & AUTHORS | BSD-3-Clause | [`pkg/iroh/LICENSE.tailscale`](pkg/iroh/LICENSE.tailscale) |
+| the same, for `live/link.blood`, `live/server.blood` and `live/crew.blood`: iroh's relay has parts derived from Tailscale's | [Tailscale](https://github.com/tailscale/tailscale), Copyright (c) 2020 Tailscale Inc & AUTHORS | BSD-3-Clause | [`pkg/iroh/LICENSE.tailscale`](pkg/iroh/LICENSE.tailscale) |
 | `pkg/iroh/roots.blood`: the certificates of the authorities that Mozilla trusts | [webpki-root-certs](https://github.com/rustls/webpki-roots) 1.0.12, from the [Common CA Database](https://www.ccadb.org/) | CDLA-Permissive-2.0 | [`pkg/iroh/LICENSE.roots`](pkg/iroh/LICENSE.roots) |
 
 ## Fetched when you build, not in the repository
