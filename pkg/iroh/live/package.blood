@@ -6,10 +6,10 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
-        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "ea901bbbc9c4f4dfe405a2f4d49090f6da47354c", path: "pkg/bquic" }, allow_ffi: true }
-        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "ea901bbbc9c4f4dfe405a2f4d49090f6da47354c", path: "pkg/bquic/wire" }, allow_ffi: true }
-        Dep { name: "bquic.live", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "ea901bbbc9c4f4dfe405a2f4d49090f6da47354c", path: "pkg/bquic/live" }, caps: [.Clock, .Net], allow_ffi: true }
-        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "ea901bbbc9c4f4dfe405a2f4d49090f6da47354c", path: "pkg/bquic/native" }, allow_ffi: true }
+        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic" }, allow_ffi: true }
+        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic/wire" }, allow_ffi: true }
+        Dep { name: "bquic.live", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic/live" }, caps: [.Clock, .Net], allow_ffi: true }
+        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic/native" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "iroh.wait", caps: [.Clock, .Net, .Random] }]
