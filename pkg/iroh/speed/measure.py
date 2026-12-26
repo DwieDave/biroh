@@ -8,7 +8,7 @@ With "longer" it does only the line of 100 ms, for 40 seconds instead of 12, and
 
 Every single value goes to target/measured.json, or target/measured-40s.json, after each round. With 0 rounds it only prints the tables of that file, such as
 after a run that stopped. With "ours" iroh is left out, to compare two versions of ours.
-With "more" ours goes over the line of 100 ms with CUBIC as well, and with "longer" over the other two lines too.
+With "more" ours goes over the line of 100 ms with BBR as well, and with "longer" over the other two lines too.
 "from=N" counts the rounds from N on, for a script that asks for one at a time: who begins goes by that number.
 
 Everything runs on this machine's loopback, ports 45000 to 45004. Ours and iroh's take turns, each round another one begins, and
@@ -177,16 +177,16 @@ def turned(runs, i):
 
 def one_round(i, folder):
     sides = turned(("ours", "iroh"), i)
-    direct = [("ours", [OURS], ["direct", "1452"], ""), ("other", [OURS], ["direct", "1452", "cubic"], ""), ("iroh", [IROH], [], "")]
+    direct = [("ours", [OURS], ["direct", "1452"], ""), ("other", [OURS], ["direct", "1452", "bbr"], ""), ("iroh", [IROH], [], "")]
     for side, program, tail, mark in turned(direct, i) + [("ours", [OURS], ["direct"], LARGER)]:
         with Running() as programs:
             programs.start(*program, "take", *tail)
             keys("direct", side, run(*program, "keys", *tail), mark)
     for pauses in (False, True):
-        for side, more in turned([("ours", []), ("other", ["window=10000000"]), ("iroh", [])] + [("cubic", ["cubic"])] * (also and not pauses), i):
+        for side, more in turned([("ours", []), ("other", ["window=10000000"]), ("iroh", [])] + [("bbr", ["bbr"])] * (also and not pauses), i):
             by_line("long", side, more, pauses)
     for table in ("narrow", "short"):
-        for side, more in turned([("ours", []), ("other", ["cubic"]), ("iroh", [])], i):
+        for side, more in turned([("ours", []), ("other", ["bbr"]), ("iroh", [])], i):
             by_line(table, side, more)
     for side in sides:
         with Running() as programs:
@@ -258,13 +258,12 @@ TITLES = {
 NOTES = {
     "direct": "On loopback our packets grow to 8,940 bytes and iroh's stop at 1,452. Ethernet and Wi-Fi give both about 1,452, so ours "
               "are held to that in the rows beside iroh's. Those marked \"loopback only, larger packets\" are ours without the limit "
-              "and say nothing about a real network. Congestion control differs as well, BBR in ours and CUBIC in iroh: the default of each. "
-              "The column with CUBIC shows what of the difference is that.",
+              "and say nothing about a real network. Congestion control is CUBIC in both, the default of each.",
     "long": "Through [`line.c`](pkg/iroh/speed/line.c), which holds every packet for 50 ms each way and loses none. Nor did macOS: a run in which it dropped a packet was done again. A stream carries at most its "
             "window per round trip: 12.5 MB/s with the 1.25 MB that ours and iroh start with, 100 MB/s with 10 MB, which is a setting.",
     "narrow": "Through the same program. Where a line is the narrow place, congestion control decides how long the queue before it gets, and a "
               "key waits behind it. The queue here is as large as a stream's window, so it never overflows and nothing tells CUBIC to slow "
-              "down: the case that suits BBR best.",
+              "down: the case that suits BBR best, which is a setting of ours.",
     "short": "A queue of 100 ms. What does not fit is dropped, which is what CUBIC goes by.",
     "relayed": "Packets between the two ends have up to 8,940 bytes here. They travel inside TCP, so Ethernet does not cut them.",
     "stream": "The first row is held to packets of 1,452 bytes, as on Ethernet and Wi-Fi. \"Loopback only\" is as above.",
@@ -284,7 +283,7 @@ with tempfile.TemporaryDirectory() as folder:
     for i in range(rounds):
         if longer:
             for table in ["longer"] + ["narrow, 40 s", "short, 40 s"] * also:
-                for side, more in turned([("ours", []), ("iroh", [])] + [("cubic", ["cubic"])] * also, first + i):
+                for side, more in turned([("ours", []), ("iroh", [])] + [("bbr", ["bbr"])] * also, first + i):
                     by_line(table, side, more)
         else:
             one_round(first + i, folder)
@@ -301,14 +300,14 @@ for table, rows in results.items():
         for row, got in rows.items():
             print(f"| {row} | {better(row)} | {cell(got['ours'])} |")
         continue
-    other = {"direct": "ours with CUBIC", "long": "ours, window up to 10 MB", "narrow": "ours with CUBIC", "short": "ours with CUBIC"}.get(table)
+    other = {"direct": "ours with BBR", "long": "ours, window up to 10 MB", "narrow": "ours with BBR", "short": "ours with BBR"}.get(table)
     relays = table.startswith("relay")
     names = ["our relay" if relays else "ours"] + ([other] if other else []) + ["iroh-relay 1.7.0" if relays else "iroh 1.7.0"]
-    cubic = any("cubic" in got for got in rows.values())
-    names += ["ours with CUBIC"] * cubic
+    bbr = any("bbr" in got for got in rows.values())
+    names += ["ours with BBR"] * bbr
     print(f"| | better | {' | '.join(names)} | ours ÷ iroh's |\n|---|---|{'--:|' * (len(names) + 1)}")
     for side, runs in (late or {}).items():
         print(f"late keys, {side}: {runs}", file=sys.stderr)
     for row, got in rows.items():
-        cells = [cell(got[side]) if side in got else "–" for side in (["ours", "other", "iroh"] if other else ["ours", "iroh"]) + ["cubic"] * cubic]
+        cells = [cell(got[side]) if side in got else "–" for side in (["ours", "other", "iroh"] if other else ["ours", "iroh"]) + ["bbr"] * bbr]
         print(f"| {row} | {better(row)} | {' | '.join(cells)} | {verdict(got['ours'], got['iroh']) if 'iroh' in got and better(row) else '–'} |")

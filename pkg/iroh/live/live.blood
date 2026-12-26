@@ -151,8 +151,8 @@ priv const STREAM_ROOM: u64 = 1_250_000
 /// What a message that waits for the app counts beside its length, so that empty ones count too.
 priv const MAIL_COST: u64 = 64
 
-/// BBR (v3) unless the config says otherwise, since it sends as fast as the path carries and hardly fills a queue there. CUBIC, iroh's choice, fills it up to a
-/// stream's room: whoever types beside a file waits for all of that, 0.4 s at 20 Mbit/s. Its price: where the round
+/// CUBIC unless the config says otherwise, as in iroh. It fills a queue on the path up to a stream's room: whoever types beside a file waits for all
+/// of that, 0.4 s at 20 Mbit/s. BBR (v3) sends as fast as the path carries and hardly fills it. Its price: where the round
 /// trip grows while the address stays, as when a VPN comes up or a peer behind the relay changes networks, BBR is slow
 /// for about 10 s: it takes the shortest one of the last 10 s as the path's. From 2 to 40 ms: a thirtieth of the speed.
 priv fn transport(config: iroh.Config) -> bquic.TransportConfig {

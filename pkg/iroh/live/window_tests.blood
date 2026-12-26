@@ -117,16 +117,17 @@ test "over 100 ms a stream is as fast as its window, and that grows only as far 
 test "CUBIC fills the queue before a slow line and BBR does not" {
     provide { bquic.native.Native } {
         // 20 Mbit/s.
-        let bbr = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 2_500_000, 20_000_000)?
-        let cubic = outcome(iroh.Config { alpns: [], max_packet: 1_452, congestion: .Cubic }, 2_500_000, 20_000_000)?
+        let bbr = outcome(iroh.Config { alpns: [], max_packet: 1_452, congestion: .Bbr }, 2_500_000, 20_000_000)?
+        // The default.
+        let cubic = outcome(iroh.Config { alpns: [], max_packet: 1_452 }, 2_500_000, 20_000_000)?
         assert bbr.rtt_ms < 200 && cubic.rtt_ms > 350
     }
 }
 
 /// Keys in the first `ms` of a stream, each pressed 5 ms after the answer to the one before could be there: the longest that
 /// one took one way, and when BBR first had the window halved to measure the line anew (0: never), both in ms.
-priv fn keys_beside(ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
-    let config = iroh.Config { alpns: [], max_packet: 1_452 }
+priv fn keys_beside(congestion: iroh.Congestion, ms: u64, quicker_from_ms: u64) -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
+    let config = iroh.Config { alpns: [], max_packet: 1_452, congestion }
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
     let theirs = bquic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
@@ -169,7 +170,9 @@ test "a key does not wait a whole round trip for a stream that has just begun" {
     provide { bquic.native.Native } {
         // 50 ms are the way itself, and with what waits before it a key takes up to 60. With bursts of ten from the start it
         // is 67 and more, and 145 with a stream that fills its window at once: the next key waits for the answer to that.
-        assert keys_beside(1_000, 60_000)?.0 < 64
+        for congestion in [iroh.Congestion.Bbr, .Cubic] {
+            assert keys_beside(congestion, 1_000, 60_000)?.0 < 64
+        }
     }
 }
 
@@ -178,7 +181,7 @@ test "no key waits while BBR measures the line anew, since it does not while no 
         // The draft halves the window every ten seconds, and a key pressed then takes up to 70 ms. 50 are the way itself, and
         // that is what the slowest took in each of 480 runs, half of them on a way that got shorter.
         for quicker_from in [60_000u64, 3_600] {
-            let (slowest, halved) = keys_beside(15_000, quicker_from)?
+            let (slowest, halved) = keys_beside(.Bbr, 15_000, quicker_from)?
             assert slowest < 55 && halved == 0
         }
     }
@@ -186,8 +189,8 @@ test "no key waits while BBR measures the line anew, since it does not while no 
 
 /// One stream runs, then nobody reads it any more, and keys are pressed for 20 s. Bytes that another stream gets across in the
 /// two seconds after that, and the slowest key, in ms.
-priv fn after_a_stuck_one() -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
-    let config = iroh.Config { alpns: [], max_packet: 1_452 }
+priv fn after_a_stuck_one(congestion: iroh.Congestion) -> (u64, u64) needs { bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
+    let config = iroh.Config { alpns: [], max_packet: 1_452, congestion }
     let key = iroh.SecretKey.from_bytes([0x77; 32])
     defer key.wipe()
     let theirs = bquic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
@@ -231,8 +234,10 @@ priv fn after_a_stuck_one() -> (u64, u64) needs { bquic.native.Native, std.test.
 
 test "a stream that nobody reads does not slow the next one" {
     provide { bquic.native.Native } {
-        let (bytes, slowest) = after_a_stuck_one()?
-        // About 21 MB and 51 ms. If BBR took the keys for the line's speed, it would be 2 kB and 110.
-        assert bytes > 10_000_000 && slowest < 60
+        for congestion in [iroh.Congestion.Bbr, .Cubic] {
+            let (bytes, slowest) = after_a_stuck_one(congestion)?
+            // About 21 MB and 51 ms. If BBR took the keys for the line's speed, it would be 2 kB and 110.
+            assert bytes > 10_000_000 && slowest < 60
+        }
     }
 }

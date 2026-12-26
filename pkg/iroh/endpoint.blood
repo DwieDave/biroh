@@ -87,8 +87,8 @@ pub struct Lookup {
     pub direct: bool = false
 }
 
-/// Who decides how fast a connection sends. `Bbr` (v3) measures what the path carries and hardly fills a queue there.
-/// `Cubic`, which iroh uses, sends more until something is lost.
+/// Who decides how fast a connection sends. `Cubic`, which iroh uses too, sends more until something is lost. `Bbr` (v3)
+/// measures what the path carries and hardly fills a queue there: short messages stay quick beside a large transfer.
 @derive(Copy, Eq, Show)
 pub enum Congestion { Bbr, Cubic }
 
@@ -120,7 +120,7 @@ pub struct Config {
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940
-    pub congestion: Congestion = .Bbr
+    pub congestion: Congestion = .Cubic
     /// How many paths one connection may have at once, 1 to 8, if the peer can: the relay stays as a backup while a direct path
     /// is in use. With 1, and with peers on versions before 0.3, a direct path takes the relay's place.
     pub max_paths: u64 = 8

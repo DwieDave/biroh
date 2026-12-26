@@ -251,7 +251,7 @@ priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { st
 
 /// `tls`, or in three processes `relay`, `take` and `give`, each with `direct`, `shaped`, `relayed` (over http) or `tls` after it. `keys` instead of `give` times key presses.
 /// `take` and `keys` with `work` after that wait on a poller of their own. `take`, `keys` and `give` with `1452` after that send and
-/// accept no packet longer than Ethernet carries, as iroh does; with `cubic` they use iroh's congestion control, and with
+/// accept no packet longer than Ethernet carries, as iroh does; with `bbr` they use that instead of CUBIC, and with
 /// `window=BYTES` a stream's window grows up to that. `keys` with `long` has 12 seconds beside the stream, and `take` with
 /// `pauses` stops reading for 3 of them.
 pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
@@ -273,7 +273,7 @@ pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malfor
         }
         let config = iroh.Config { alpns: ["speed"] }
         if args.contains("1452") { config.max_packet = 1_452 }
-        if args.contains("cubic") { config.congestion = .Cubic }
+        if args.contains("bbr") { config.congestion = .Bbr }
         for a in args { if a.starts_with("window=") { config.max_stream_window = std.num.parse_u64(a[7..])? } }
         run(args.get_cloned(0) ?? "tls", args.get_cloned(1) ?? "direct", args, config)?
     }
