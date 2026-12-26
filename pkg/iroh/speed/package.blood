@@ -6,8 +6,8 @@ Package {
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
         Dep { name: "iroh.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic" }, allow_ffi: true }
-        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic/wire" }, allow_ffi: true }
-        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "74d85b664980b982a0ee9273511c90d4780cc4cc", path: "pkg/bquic/native" }, allow_ffi: true }
+        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.0", path: "pkg/bquic" }, allow_ffi: true }
+        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.0", path: "pkg/bquic/wire" }, allow_ffi: true }
+        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.0", path: "pkg/bquic/native" }, allow_ffi: true }
     ]
 }
