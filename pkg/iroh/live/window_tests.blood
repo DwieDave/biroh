@@ -185,3 +185,57 @@ test "BBR measures the line anew ten seconds after its shortest round trip, howe
         assert later > 13_500 && later < 14_200
     }
 }
+
+/// One stream runs, then nobody reads it any more, and keys are pressed for 20 s. Bytes that another stream gets across in the
+/// two seconds after that, and the slowest key, in ms.
+priv fn after_a_stuck_one() -> (u64, u64) needs { quic.Native, std.test.Asserts } fails { quic.Error } {
+    let config = iroh.Config { alpns: [], max_packet: 1_452 }
+    let key = iroh.SecretKey.from_bytes([0x77; 32])
+    defer key.wipe()
+    let theirs = quic.ServerTlsCtx.with_raw_key(raw_config([0x77; 32], [NET.clone()]))?
+    defer theirs.close()
+    let ours = quic.ClientTlsCtx.with_raw_key(raw_config([0x33; 32], [NET.clone()]), key.id().to_bytes())?
+    defer ours.close()
+    let (r, up, down) = (Run {}, LongWire { rate: 12_500_000 }, LongWire {})
+    let c = quic.Connection.client_with_tls(ours, "", transport(config), near(), far(), r.now)?
+    defer c.destroy()
+    let burst = quic.Burst.new()
+    leave(mut c, mut burst, mut up, r.now)?
+    r.now = up.due()
+    let first = up.take()
+    let s = quic.Connection.server_with_tls(theirs, first, transport(config), far(), near(), r.now)?
+    defer s.destroy()
+    s.read_packet(first, far(), near(), r.now) ?? ()
+    r.go(mut up, mut down, mut c, mut s, .None, 1, 1_000)?
+    let (stuck, keys) = (c.open_bidi_stream()?, c.open_bidi_stream()?)
+    r.go(mut up, mut down, mut c, mut s, .Some(stuck), std.u32.MAX.to_u64(), 3_000)?
+    r.reads = false
+    r.go(mut up, mut down, mut c, mut s, .Some(stuck), std.u32.MAX.to_u64(), 1_000)?
+    let (got, most) = (std.bytes.Bytes.new(), 0u64)
+    for _ in 0..100 {
+        let at = r.now
+        let _ = c.stream_write(keys, b"k", false)?
+        let there = false
+        while !there {
+            r.go(mut up, mut down, mut c, mut s, .None, 1, 1)?
+            got.clear()
+            there = (try s.stream_read(keys, mut got, 16)) is .Ok(x) && x.bytes_read > 0
+        }
+        most = std.num.max(most, (r.now - at) / 1_000_000)
+        r.go(mut up, mut down, mut c, mut s, .None, 1, 150)?
+    }
+    let next = c.open_bidi_stream()?
+    r.reads = true
+    let before = r.read
+    r.go(mut up, mut down, mut c, mut s, .Some(next), std.u32.MAX.to_u64(), 2_000)?
+    assert all_carried(c, s, up, down)
+    (r.read - before, most)
+}
+
+test "a stream that nobody reads does not slow the next one" {
+    provide { quic.Native } {
+        let (bytes, slowest) = after_a_stuck_one()?
+        // About 21 MB and 51 ms. If BBR took the keys for the line's speed, it would be 2 kB and 110.
+        assert bytes > 10_000_000 && slowest < 60
+    }
+}

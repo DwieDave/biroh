@@ -1125,6 +1125,7 @@ typedef struct {
     uint64_t most_stream_tx_buf;
     uint64_t next_dgram_id;
 
+    int bbr;
     /* The longest packet for now, and when to try the next longer one. See bq_fit_len. */
     size_t most;
     uint64_t longer_at;
@@ -2132,6 +2133,7 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote, 
     bq_conn *c = (bq_conn *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->is_server = is_server ? 1u : 0u;
+    c->bbr = cfg->cc_algo == 2;
     c->max_tx_udp_payload_size = cfg->max_udp_payload_size >= NGTCP2_MAX_UDP_PAYLOAD_SIZE
         ? cfg->max_udp_payload_size
         : NGTCP2_MAX_UDP_PAYLOAD_SIZE;
@@ -2740,6 +2742,8 @@ static int32_t bq_write_one_pkt(
 
     int coalescing = 0;
     for (;;) {
+        /* ngtcp2 cannot see that a stream has more to send than the peer takes. CUBIC must not grow its window then. */
+        uint32_t held = c->bbr && c->blocked_head ? NGTCP2_WRITE_STREAM_FLAG_HELD : NGTCP2_WRITE_STREAM_FLAG_NONE;
         bq_stream *s = c->handshake_completed ? c->writable_head : NULL;
         if (!s) {
             ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
@@ -2749,7 +2753,7 @@ static int32_t bq_write_one_pkt(
                 out,
                 pkt_cap,
                 NULL,
-                NGTCP2_WRITE_STREAM_FLAG_NONE,
+                held,
                 -1,
                 NULL,
                 0,
@@ -2876,7 +2880,7 @@ static int32_t bq_write_one_pkt(
                 out,
                 pkt_cap,
                 NULL,
-                NGTCP2_WRITE_STREAM_FLAG_NONE,
+                held,
                 -1,
                 NULL,
                 0,
