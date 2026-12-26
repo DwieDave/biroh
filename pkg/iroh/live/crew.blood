@@ -76,12 +76,16 @@ priv linear struct Worker {
     late: Vec<Order>,
 }
 
-/// Serves with `threads` threads beside this one, until its task scope is cancelled. Then all of them have ended, and everyone who
-/// was logged in is let go. `Admission` is asked from several threads at once.
+/// Serves with `threads` threads beside this one, 64 at most, until its task scope is cancelled. Then all of them have ended, and
+/// everyone who was logged in is let go. `Admission` is asked from several threads at once. Nobody may have logged in by `step` before.
 pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
-    if threads == 0 { fail iroh.Error.Invalid { why: "a relay needs a thread" } }
+    let limit = std.tasks.Tasks.carrier_limit()
+    if threads == 0 || limit < 3 { fail iroh.Error.Invalid { why: "a relay needs a thread beside this one" } }
+    if !s.who.is_empty() { fail iroh.Error.Invalid { why: "somebody has logged in by step" } }
+    // More than 64 `parallel_for` runs one after the other, and a worker never ends by itself.
+    let threads = std.num.min(std.num.min(threads, 64), limit - 2)
     let crew: Vec<std.sync.Mutex<Worker>> = Vec.new_linear()
     defer std.Vec.drain_with(move crew) { move w => std.sync.Mutex.into_inner(move w).close() }
     let h = Hall.new(threads, s.queue, s.max_clients)?

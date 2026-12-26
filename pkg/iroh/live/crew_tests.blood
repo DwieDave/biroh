@@ -50,7 +50,8 @@ priv fn crew_guests(at: std.sys.SocketAddr, tls: bool, seeds: Vec<u8>) -> Vec<Ra
 
 test "with several threads packets go to the newest connection of an id, and who leaves is announced" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
-        for threads in [1u64, 3] {
+        // Of 100 it starts 64, and all of these serve.
+        for threads in [1u64, 3, 100] {
             let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
             defer there.release()
             scope {
