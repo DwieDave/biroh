@@ -279,6 +279,10 @@ pub shareable service Endpoint {
     /// Starts to connect, at every address at once. `Connected` or `Closed` follows. `to.relay` may be another than
     /// ours, but an endpoint without a relay uses none.
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
+    /// How a connection that is up is doing.
+    fn stats(conn: Conn) -> ConnStats fails { Error };
+    /// How each relay is doing, ours first.
+    fn relays(at: Binding) -> Vec<RelayStatus> fails { Error };
     /// The peer may know our addresses now, so that a connection it made through the relay finds a direct
     /// path. Until then it is anyone who knows our id.
     fn trust(_conn: Conn) {}

@@ -1,0 +1,63 @@
+/// What an endpoint tells about itself.
+namespace iroh.live
+
+priv fn relayed(seed: u8, url: str) -> iroh.wait.Node needs { iroh.Endpoint } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    iroh.wait.Node.bind(key, iroh.Config { alpns: [NET.clone()], relays: [iroh.Relay { url: url.clone() }, iroh.Relay { url: "http://127.0.0.1:1" }] })?
+}
+
+/// What `a` knows of its relays once one of them is ours, and how a connection to `b` does that only a relay leads to.
+priv fn status_seen(a: iroh.wait.Node, b: iroh.wait.Node) -> (Vec<iroh.RelayStatus>, iroh.ConnStats) needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error, iroh.Error } {
+    let _ = a.online()?
+    let peer = a.connect(b.online()?, NET)?
+    let s = a.open(peer.conn)?
+    let long: Vec<u8> = Vec.filled(100_000, 7u8)
+    a.write_all(s, long)?
+    a.finish(s)?
+    let _ = a.read_to_end(s, 100_000)?
+    let stats = iroh.Endpoint.stats(peer.conn)?
+    a.close(peer.conn, 0, "")
+    (iroh.Endpoint.relays(a.at)?, stats)
+}
+
+test "an endpoint says how its relays and its connections are doing" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let url = "http://${up.recv()?.relay.text()}"
+            let (a, b) = (relayed(0x33, url)?, relayed(0x77, url)?)
+            let a_work = fork { a.work() }
+            defer a_work.join_ok()
+            defer a.shut()
+            let b_work = fork { b.work() }
+            defer b_work.join_ok()
+            defer b.shut()
+            let served = fork { try wait_echo(b) }
+            let seen: Option<(Vec<iroh.RelayStatus>, iroh.ConnStats)> = try status_seen(a, b)
+            b.shut()
+            let _ = served.join_ok()
+            let .Some((relays, stats)) = seen else { fail std.NotFound {} }
+            assert relays.len() == 2
+            assert relays[0].ours && relays[0].up && relays[0].why == .None && relays[0].url == iroh.RelayUrl.parse(url)?.canonical()
+            assert !relays[1].ours && !relays[1].up && relays[1].took_ns == .None
+            assert stats.direct == .None && stats.sent_bytes > 100_000 && stats.received_bytes > 100_000 && stats.rtt_ns >= stats.least_rtt_ns && stats.least_rtt_ns > 0 && stats.window > 0
+        }
+    }
+}
+
+test "why a relay does not take us stands there until it does" {
+    provide { std.sys.Host, quic.Native, Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1" }) })?
+        let _ = wait_for(at, { e => e is .RelayFailed { .. } })?
+        let relays = iroh.Endpoint.relays(at)?
+        assert relays.len() == 1 && relays[0].ours && !relays[0].up && relays[0].why is .Some(_)
+        iroh.Endpoint.close(at)?
+        assert (try iroh.Endpoint.relays(at)) == .Err(.NotOpen)
+    }
+}

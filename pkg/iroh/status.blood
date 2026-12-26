@@ -1,0 +1,37 @@
+/// What an endpoint can tell about itself while it runs.
+namespace iroh
+
+/// How a connection is doing. What was counted is since it began, on every path it was on.
+@derive(Eq, Show)
+pub struct ConnStats {
+    /// How long a packet and its answer take, smoothed over the last ones, and the shortest there was.
+    pub rtt_ns: u64
+    pub least_rtt_ns: u64
+    /// How many bytes may be on their way at once, and how many are.
+    pub window: u64
+    pub under_way: u64
+    /// QUIC packets and their bytes, without the headers of UDP or of a relay.
+    pub sent: u64
+    pub sent_bytes: u64
+    pub received: u64
+    pub received_bytes: u64
+    /// Of those sent, what never got there as far as we know. It was sent again.
+    pub lost: u64
+    pub lost_bytes: u64
+    /// The address it goes to now, or none for the relay.
+    pub direct: Option<std.sys.SocketAddr>
+}
+
+/// A relay this endpoint has to do with: its own, those it could choose instead, and those its peers are on.
+@derive(Eq, Show)
+pub struct RelayStatus {
+    pub url: str
+    /// Others reach us through this one.
+    pub ours: bool
+    /// It has taken us, and packets go through it.
+    pub up: bool
+    /// How long it took to answer when the relays were last compared. None for one that did not, and where there is no choice.
+    pub took_ns: Option<u64>
+    /// Why it failed last, until it works again.
+    pub why: Option<str>
+}

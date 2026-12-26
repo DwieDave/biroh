@@ -54,6 +54,8 @@ priv linear struct Link {
     heard: u64,
     /// Rounds that failed since it last worked. A round goes through every address of the relay's name.
     fails: u64,
+    /// Why it failed last, until it is up again.
+    why: str,
     /// How often another endpoint with our key took our place, and since when we have it.
     ousted: u64,
     since: u64,
@@ -84,7 +86,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        stage: .Waiting, due: 0, heard: 0, fails: 0, ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
+        stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
 }
