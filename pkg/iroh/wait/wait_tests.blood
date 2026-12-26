@@ -1,0 +1,58 @@
+namespace iroh.wait
+
+priv const ALPN: str = "wait/1"
+
+priv fn bound() -> Node needs { iroh.Endpoint, std.sys.Random } fails { Error } {
+    Node.bind_new(iroh.Config { alpns: [ALPN.clone()], listen: [std.sys.SocketAddr.localhost(0)] }) catch { e => fail .Endpoint(e.clone()) }
+}
+
+/// Answers each stream of the first peer with what came, until the peer is gone.
+priv fn echo(node: Node) -> iroh.Close needs { iroh.Endpoint, Board } fails { Error } {
+    let peer = node.accept()?
+    loop {
+        match try node.accept_stream(peer.conn) {
+            .Ok(s) => {
+                let all = node.read_to_end(s, 1_000_000)?
+                node.write_all(s, all.view_of())?
+                node.finish(s)?
+            },
+            .Err(.Closed(why)) => { return why.clone() },
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Asks three times, more than a stream holds, so that the writer has to wait for the reader.
+priv fn ask(a: Node, to: iroh.EndpointAddr) -> bool needs { iroh.Endpoint, Board } fails { Error } {
+    let peer = a.connect(to, ALPN)?
+    defer a.close(peer.conn, 7, "done")
+    let long: Vec<u8> = Vec.filled(300_000, 7u8)
+    for _ in 0..3 {
+        let s = a.open(peer.conn)?
+        a.write_all(s, long)?
+        a.finish(s)?
+        if a.read_to_end(s, 300_000)?.view_of() != long.view_of() { return false }
+    }
+    peer.id == to.id && peer.alpn == ALPN
+}
+
+priv fn talk() needs { iroh.Endpoint, Board, std.tasks.Tasks, std.sys.Random, std.test.Asserts } fails { Error } {
+    let (a, b) = (bound()?, bound()?)
+    let to = b.address()?
+    scope {
+        let a_work = fork { a.work() }
+        defer a_work.join_ok()
+        defer a.shut()
+        let b_work = fork { b.work() }
+        defer b_work.join_ok()
+        defer b.shut()
+        let served = fork { echo(b)? }
+        let asked = try ask(a, to)
+        if asked is .Err(_) { b.shut() }
+        let why = served.join()
+        assert asked?
+        assert why? == .ByPeer { code: 7, reason: "done" }
+    }
+}
+
+test "a question, a long answer, and why it ended" { provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } { talk()? } }

@@ -1,0 +1,307 @@
+/// Connections and streams for tasks that wait. Each call returns when what it asks for is there, or fails when it cannot come
+/// any more. One task of its own does the network work meanwhile.
+///
+/// `iroh.Endpoint` below stays the quicker way: there an app does that work itself, on one thread.
+namespace iroh.wait
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The connection is over, or never came up.
+    Closed(iroh.Close),
+    /// The node is closed, or the task that waited was cancelled.
+    Ended,
+    /// The peer finished the stream before `read_exact` had enough.
+    TooShort,
+    /// The peer sent more than `read_to_end` was to take.
+    TooLong,
+    Endpoint(iroh.Error),
+}
+
+/// A connection that is up, and whom it is with.
+@derive(Eq, Show)
+pub struct Peer {
+    pub conn: iroh.Conn
+    pub id: iroh.EndpointId
+    pub alpn: str
+    /// As in `iroh.Event.Connected`.
+    pub post_quantum: bool
+}
+
+/// Of this many connections that are over a node still says why. Of older ones it says `Lost`.
+priv const REMEMBERED: u64 = 1_024
+
+priv struct Book {
+    up: Map<u64, Peer>
+    /// Who dialled which node and was not accepted yet.
+    waiting: Vec<(iroh.Binding, Peer)>
+    /// Streams the peers opened and nobody took yet.
+    opened: Vec<iroh.Stream>
+    over: Vec<(u64, iroh.Close)>
+    ended: Set<u64>
+}
+
+priv linear struct Desk {
+    book: Book
+    /// Set, and replaced, with every event.
+    // note: one for all, so every event wakes every task that waits. One for each connection when there are hundreds.
+    news: std.sync.Shared<std.sync.WaitFlag>
+}
+
+/// What the nodes of this program were told and nobody took yet. For the calls of `Node` only: provide `Board.Live`, that is all.
+pub shareable service Board {
+    fn tell(at: iroh.Binding, event: iroh.Event);
+    fn end(at: iroh.Binding);
+    fn forget(conn: iroh.Conn, why: iroh.Close);
+    /// Set with the next news, whatever it is, and whether the node is closed.
+    fn news(at: iroh.Binding) -> (std.sync.Shared<std.sync.WaitFlag>, bool);
+    fn peer(conn: iroh.Conn) -> Option<Peer>;
+    fn why(conn: iroh.Conn) -> Option<iroh.Close>;
+    fn next_peer(at: iroh.Binding) -> Option<Peer>;
+    fn next_stream(conn: iroh.Conn) -> Option<iroh.Stream>;
+}
+
+pub layer Board.Live: Board {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk { book: Book { up: Map.new(), waiting: [], opened: [], over: [], ended: Set.new() }, news: std.sync.Shared.new(std.sync.WaitFlag.new()) })
+    defer drop_desk(move desk)
+    fn tell(at: iroh.Binding, event: iroh.Event) { change(desk) { mut b => b.tell(at, event) } }
+    fn end(at: iroh.Binding) { change(desk) { mut b => let _ = b.ended.insert(at.raw) } }
+    fn forget(conn: iroh.Conn, why: iroh.Close) { change(desk) { mut b => if b.up.contains(conn.raw) { b.end(conn, why) } } }
+    fn news(at: iroh.Binding) -> (std.sync.Shared<std.sync.WaitFlag>, bool) { std.sync.Shared.with_mutex(desk) { mut d => (d.news.share(), d.book.ended.contains(at.raw)) } }
+    fn peer(conn: iroh.Conn) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.up.get_cloned(conn.raw) } }
+    fn why(conn: iroh.Conn) -> Option<iroh.Close> { std.sync.Shared.with_mutex(desk) { mut d => d.book.why(conn) } }
+    fn next_peer(at: iroh.Binding) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.next_peer(at) } }
+    fn next_stream(conn: iroh.Conn) -> Option<iroh.Stream> { std.sync.Shared.with_mutex(desk) { mut d => d.book.next_stream(conn) } }
+}
+
+/// Changes the book, then wakes everybody who waits.
+priv fn change(desk: std.sync.Shared<std.sync.Mutex<Desk>>, what: |mut Book| -> ()) {
+    let old = std.sync.Shared.with_mutex(desk) { mut d =>
+        what(mut d.book)
+        std.mem.replace(mut d.news, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    }
+    old.with() { w => w.notify_all() }
+    drop_flag(move old)
+}
+
+priv fn drop_flag(move f: std.sync.Shared<std.sync.WaitFlag>) { std.sync.Shared.release_with(move f) { move w => w.close() } }
+
+priv fn drop_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    std.sync.Shared.release_mutex_with(move desk) { move d =>
+        let Desk { news, .. } = move d
+        drop_flag(move news)
+    }
+}
+
+priv fn Book.tell(mut b: Book, at: iroh.Binding, event: iroh.Event) {
+    match event {
+        .Connected { conn, peer, alpn, incoming, post_quantum } => {
+            let who = Peer { conn, id: peer, alpn: alpn.clone(), post_quantum }
+            b.up.insert(conn.raw, who.clone())
+            if incoming { b.waiting.push((at, who.clone())) }
+        },
+        .Opened { stream } => b.opened.push(stream),
+        .Closed { conn, why } => b.end(conn, why),
+        _ => (),
+    }
+}
+
+priv fn Book.end(mut b: Book, conn: iroh.Conn, why: iroh.Close) {
+    let _ = b.up.remove(conn.raw)
+    b.opened.retain() { s => s.conn != conn }
+    b.waiting.retain() { w => w.1.conn != conn }
+    if b.over.len() == REMEMBERED { let _ = b.over.try_remove(0) }
+    b.over.push((conn.raw, why.clone()))
+}
+
+/// Why `conn` is over, if it is. A dial that has no answer yet is not.
+priv fn Book.why(b: Book, conn: iroh.Conn) -> Option<iroh.Close> {
+    let .Some(i) = b.over.find_index({ o => o.0 == conn.raw }) else { return .None }
+    .Some(b.over[i].1.clone())
+}
+
+priv fn Book.next_peer(mut b: Book, at: iroh.Binding) -> Option<Peer> {
+    let .Some(i) = b.waiting.find_index({ w => w.0 == at }) else { return .None }
+    let .Some(w) = b.waiting.try_remove(i) else { return .None }
+    .Some(w.1.clone())
+}
+
+priv fn Book.next_stream(mut b: Book, conn: iroh.Conn) -> Option<iroh.Stream> {
+    let .Some(i) = b.opened.find_index({ s => s.conn == conn }) else { return .None }
+    b.opened.try_remove(i)
+}
+
+/// An endpoint that is bound. `work` puts it to work.
+@derive(Copy, Eq, Show)
+pub struct Node { pub at: iroh.Binding }
+
+/// Every address of this machine, at a port that is free. `Node.bind` takes these when `listen` is empty and no relay is named.
+pub fn everywhere() -> Vec<std.sys.SocketAddr> { [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0)] }
+
+pub fn Node.bind(key: iroh.SecretKey, move config: iroh.Config) -> Node needs { iroh.Endpoint } fails { iroh.Error } {
+    if config.listen.is_empty() && config.relay is .None && config.relays.is_empty() { config.listen = everywhere() }
+    Node { at: iroh.Endpoint.bind(key, config)? }
+}
+
+/// With a key of its own, which nobody keeps: another id each time.
+pub fn Node.bind_new(move config: iroh.Config) -> Node needs { iroh.Endpoint, std.sys.Random } fails { iroh.Error } {
+    let key = iroh.SecretKey.generate() catch { std.os.Errno { .. } => fail .Io { why: "no randomness" } }
+    defer key.wipe()
+    Node.bind(key, move config)?
+}
+
+/// Does the network work until `shut`. Everything below waits for it, so a task of its own runs it:
+///
+/// ```blood
+/// scope {
+///     let work = fork { node.work() }
+///     defer work.join_ok()
+///     defer node.shut()
+///     let peer = node.connect(to, "hello/1")?
+/// }
+/// ```
+pub fn Node.work(node: Node) needs { iroh.Endpoint, Board, std.tasks.Tasks } {
+    loop {
+        match try iroh.Endpoint.next(node.at, 10_000) {
+            .Ok(.Some(event)) => Board.tell(node.at, event),
+            // `Endpoint.Test` never waits.
+            .Ok(.None) => std.tasks.sleep(std.time.millis(1)) ?? (),
+            .Err(_) => { return Board.end(node.at) },
+        }
+    }
+}
+
+/// Closes the node and all its connections. What was not delivered by then is lost, and whoever waits gets `Ended`.
+pub fn Node.shut(node: Node) needs { iroh.Endpoint } { iroh.Endpoint.close(node.at) ?? () }
+
+/// Asks `ready` again after every event until it has an answer. `at_most` ns between two times, for what no event tells.
+priv fn Node.until<R>(node: Node, at_most: Option<u64>, ready: || -> Option<std.Result<R, Error>>) -> R needs { Board } fails { Error } {
+    loop {
+        // Before asking: what comes after that sets this one.
+        let (news, ended) = Board.news(node.at)
+        defer drop_flag(move news)
+        match move ready() {
+            .Some(.Ok(r)) => { return r },
+            .Some(.Err(e)) => fail e,
+            .None => (),
+        }
+        if ended { fail .Ended }
+        let woken = news.with() { w => w.wait_cancel(at_most) }
+        if !woken && (at_most is .None || std.tasks.scope_cancelled()) { fail .Ended }
+    }
+}
+
+/// What went wrong with `conn` or a stream of it. A connection that is over says why.
+priv fn explain(conn: iroh.Conn, e: iroh.Error) -> Error needs { Board } {
+    if e == .NotOpen { return .Closed(Board.why(conn) ?? .Lost { why: "closed" }) }
+    .Endpoint(e.clone())
+}
+
+pub fn Node.address(node: Node) -> iroh.EndpointAddr needs { iroh.Endpoint } fails { Error } { iroh.Endpoint.address(node.at) catch { e => fail .Endpoint(e.clone()) } }
+
+/// Waits until a relay has taken us, so that others reach us through it. Without a relay that never comes.
+pub fn Node.online(node: Node) -> iroh.EndpointAddr needs { iroh.Endpoint, Board } fails { Error } {
+    node.until(.None) {
+        match try node.address() {
+            .Ok(at) => if at.relay is .Some(_) { .Some(.Ok(at.clone())) } else { .None },
+            .Err(e) => .Some(.Err(e.clone())),
+        }
+    }?
+}
+
+/// Waits until the peer has proved its id, or cannot be reached.
+pub fn Node.connect(node: Node, to: iroh.EndpointAddr, alpn: str) -> Peer needs { iroh.Endpoint, Board } fails { Error } {
+    let conn = iroh.Endpoint.connect(node.at, to, alpn) catch { e => fail .Endpoint(e.clone()) }
+    node.until(.None) {
+        if Board.peer(conn) is .Some(p) { return .Some(.Ok(p.clone())) }
+        if Board.why(conn) is .Some(why) { return .Some(.Err(.Closed(why.clone()))) }
+        .None
+    }?
+}
+
+/// The next peer that dialled us, longest waiting first. It may know our addresses from then on, see `iroh.Endpoint.trust`.
+pub fn Node.accept(node: Node) -> Peer needs { iroh.Endpoint, Board } fails { Error } {
+    let who = node.until(.None) { if Board.next_peer(node.at) is .Some(p) { .Some(.Ok(p.clone())) } else { .None } }?
+    iroh.Endpoint.trust(who.conn)
+    who
+}
+
+/// Waits until `conn` is over, and says why.
+pub fn Node.closed(node: Node, conn: iroh.Conn) -> iroh.Close needs { Board } fails { Error } {
+    node.until(.None) { if Board.why(conn) is .Some(why) { return .Some(.Ok(why.clone())) }; if Board.peer(conn) is .None { return .Some(.Ok(.Lost { why: "closed" })) }; .None }?
+}
+
+/// Closes at once: what was not delivered is lost.
+pub fn Node.close(node: Node, conn: iroh.Conn, code: u64, reason: str) needs { iroh.Endpoint, Board } {
+    iroh.Endpoint.close_conn(conn, code, reason) ?? ()
+    Board.forget(conn, .Lost { why: "closed here" })
+}
+
+/// How often to ask again for what no event tells.
+priv const AGAIN_NS: u64 = 20_000_000
+
+/// Opens a stream, and waits while the peer allows no more of them. The peer hears of it with the first bytes.
+pub fn Node.open(node: Node, conn: iroh.Conn) -> iroh.Stream needs { iroh.Endpoint, Board } fails { Error } {
+    node.until(.Some(AGAIN_NS)) {
+        match try iroh.Endpoint.open(conn) {
+            .Ok(s) => .Some(.Ok(s)),
+            .Err(.StreamLimit) => .None,
+            .Err(e) => .Some(.Err(explain(conn, e))),
+        }
+    }?
+}
+
+/// The next stream the peer opened.
+pub fn Node.accept_stream(node: Node, conn: iroh.Conn) -> iroh.Stream needs { Board } fails { Error } {
+    node.until(.None) {
+        if Board.next_stream(conn) is .Some(s) { return .Some(.Ok(s)) }
+        if Board.peer(conn) is .None { .Some(.Err(explain(conn, .NotOpen))) } else { .None }
+    }?
+}
+
+/// Waits until all of `bytes` is taken. That is not yet delivered.
+pub fn Node.write_all(node: Node, stream: iroh.Stream, bytes: [u8]) needs { iroh.Endpoint, Board } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        at += node.until(.None) {
+            match try iroh.Endpoint.write(stream, bytes[from..bytes.len()]) {
+                .Ok(n) => if n > 0 { .Some(.Ok(n)) } else { .None },
+                .Err(e) => .Some(.Err(explain(stream.conn, e))),
+            }
+        }?
+    }
+}
+
+/// Says that nothing more will be written.
+pub fn Node.finish(node: Node, stream: iroh.Stream) needs { iroh.Endpoint, Board } fails { Error } { iroh.Endpoint.finish(stream) catch { e => fail explain(stream.conn, e) } }
+
+/// Appends up to `max` bytes to `into`, at least one of them unless the peer has finished.
+pub fn Node.read(node: Node, stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read needs { iroh.Endpoint, Board } fails { Error } {
+    if max == 0 { return iroh.Read { len: 0, fin: false } }
+    node.until(.None) {
+        match try iroh.Endpoint.read(stream, mut into, max) {
+            .Ok(r) => if r.len > 0 || r.fin { .Some(.Ok(r)) } else { .None },
+            .Err(e) => .Some(.Err(explain(stream.conn, e))),
+        }
+    }?
+}
+
+/// Appends exactly `n` bytes to `into`.
+pub fn Node.read_exact(node: Node, stream: iroh.Stream, mut into: std.bytes.Bytes, n: u64) needs { iroh.Endpoint, Board } fails { Error } {
+    let left = n
+    while left > 0 {
+        let r = node.read(stream, mut into, left)?
+        left -= r.len
+        if r.fin && left > 0 { fail .TooShort }
+    }
+}
+
+/// All that the peer writes until it finishes, `limit` bytes at most.
+pub fn Node.read_to_end(node: Node, stream: iroh.Stream, limit: u64) -> std.bytes.Bytes needs { iroh.Endpoint, Board } fails { Error } {
+    let all = std.bytes.Bytes.new()
+    loop {
+        let r = node.read(stream, mut all, limit + 1 - all.len())?
+        if all.len() > limit { fail .TooLong }
+        if r.fin { return all }
+    }
+}

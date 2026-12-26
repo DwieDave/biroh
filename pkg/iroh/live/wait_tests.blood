@@ -1,0 +1,127 @@
+/// `iroh.wait` over the network.
+namespace iroh.live
+
+priv fn wait_bound() -> iroh.wait.Node needs { iroh.Endpoint, std.sys.Random } fails { iroh.wait.Error } {
+    iroh.wait.Node.bind_new(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }) catch { e => fail .Endpoint(e.clone()) }
+}
+
+/// Answers each stream of the first peer with what came, until the peer is gone.
+priv fn wait_echo(node: iroh.wait.Node) -> iroh.Close needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let peer = node.accept()?
+    loop {
+        match try node.accept_stream(peer.conn) {
+            .Ok(s) => {
+                let all = node.read_to_end(s, 1_000_000)?
+                node.write_all(s, all.view_of())?
+                node.finish(s)?
+            },
+            .Err(.Closed(why)) => { return why.clone() },
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+/// Asks three times, more than a stream holds, so that the writer has to wait for the reader.
+priv fn wait_ask(a: iroh.wait.Node, to: iroh.EndpointAddr) -> bool needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let peer = a.connect(to, NET)?
+    defer a.close(peer.conn, 7, "done")
+    let long: Vec<u8> = Vec.filled(300_000, 7u8)
+    for _ in 0..3 {
+        let s = a.open(peer.conn)?
+        a.write_all(s, long)?
+        a.finish(s)?
+        if a.read_to_end(s, 300_000)?.view_of() != long.view_of() { return false }
+    }
+    peer.id == to.id && peer.alpn == NET
+}
+
+priv fn wait_talk() needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks, std.sys.Random, std.test.Asserts } fails { iroh.wait.Error } {
+    let (a, b) = (wait_bound()?, wait_bound()?)
+    let to = b.address()?
+    scope {
+        let a_work = fork { a.work() }
+        defer a_work.join_ok()
+        defer a.shut()
+        let b_work = fork { b.work() }
+        defer b_work.join_ok()
+        defer b.shut()
+        let served = fork { wait_echo(b)? }
+        let asked = try wait_ask(a, to)
+        if asked is .Err(_) { b.shut() }
+        let why = served.join()
+        assert asked?
+        assert why? == .ByPeer { code: 7, reason: "done" }
+    }
+}
+
+test "a question, a long answer, and why it ended, over the network" { provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } { wait_talk()? } }
+
+priv fn wait_say(a: iroh.wait.Node, conn: iroh.Conn, what: str) -> bool needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let s = a.open(conn)?
+    a.write_all(s, what)?
+    a.finish(s)?
+    a.read_to_end(s, 100)?.view_of() == std.bytes.of_str(what).view_of()
+}
+
+test "several tasks on one connection each get their own answer" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        scope {
+            let a_work = fork { a.work() }
+            defer a_work.join_ok()
+            defer a.shut()
+            let b_work = fork { b.work() }
+            defer b_work.join_ok()
+            defer b.shut()
+            let conn = a.connect(b.address()?, NET)?.conn
+            let served = fork { try wait_echo(b) }
+            let right = std.tasks.for_n_bounded(4, 4) { i => (try wait_say(a, conn, "question $i")) == .Ok(true) }
+            a.close(conn, 0, "")
+            assert served.join_ok().is_ok()
+            assert right == [true, true, true, true]
+        }
+    }
+}
+
+test "what cannot come any more ends the wait" {
+    provide { std.sys.Host, quic.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let (a, b) = (wait_bound()?, wait_bound()?)
+        scope {
+            let a_work = fork { a.work() }
+            defer a_work.join_ok()
+            defer a.shut()
+            let b_work = fork { b.work() }
+            defer b_work.join_ok()
+            defer b.shut()
+            let to = b.address()?
+            assert (try a.connect(to, "other/1")) == .Err(.Closed(.NoProtocol))
+            let conn = a.connect(to, NET)?.conn
+            let there = b.accept()?.conn
+            let s = a.open(conn)?
+            a.write_all(s, "four")?
+            let far = b.accept_stream(there)?
+            let got = std.bytes.Bytes.new()
+            b.read_exact(far, mut got, 3)?
+            assert got.view_of() == b"fou"
+            a.finish(s)?
+            assert (try b.read_exact(far, mut got, 2)) == .Err(.TooShort)
+            b.write_all(far, "too much")?
+            b.finish(far)?
+            assert (try a.read_to_end(s, 7)) is .Err(.TooLong)
+            // Nobody opens a stream, so only the time ends this.
+            let late = try {
+                with_timeout(std.time.millis(50)) {
+                    let _ = try a.accept_stream(conn)
+                    false
+                }
+            } catch { std.tasks.Timeout { .. } => true }
+            assert late
+            let waits = fork { a.closed(conn)? }
+            b.close(there, 3, "enough")
+            assert waits.join()? == .ByPeer { code: 3, reason: "enough" }
+            let last = fork { try b.accept() }
+            b.shut()
+            assert last.join_ok() == .Err(.Ended)
+        }
+    }
+}
