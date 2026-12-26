@@ -26,7 +26,7 @@ a80c3159e1388c56a844dad120701d49ebf4e53b5ea0336b502897f31591e79f  native/macos/l
 082bc844a67f6f08694efa70a4705910aef5891e690d3e762581e377dabb7478  native/macos/lib/libssl.a
 885f1bb997408bd5e549534e1de079f083289a34f41050b7fd055248225bce95  native/linux/lib/libcrypto.a
 9f8cc9e158569a9b001a96edefd0462afe97b051115956d7e2d170cda265b55f  native/linux/lib/libngtcp2_crypto_ossl.a
-3319f07f1220eca0584525654bc0a79bcc882c0710e96203923e4dd63868bfc0  native/linux/lib/libngtcp2.a
+405edec2132aaee77ddb85c0f64fcc608b2ad447959fd560bceea75a56383a92  native/linux/lib/libngtcp2.a
 a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  native/linux/lib/libssl.a
 ```
 
@@ -40,7 +40,7 @@ a7b8ae5c32254678708f19c29e1e26ea297770c607da57a596f7b074e6e5a751  native/linux/l
 
 `window_tests.blood` of `iroh.live` fails without the first or the second, `beside_tests.blood` of `iroh_speed` without the third.
 
-**Linux:** `native/linux` holds the same for x86-64. This repository's [CI](../../.github/workflows/ci.yml) built it on GitHub's machines in a container of Ubuntu 22.04 (glibc 2.35), with gcc 11.4.0-1ubuntu1~22.04.5 and binutils 2.38-4ubuntu2.14. The files come from two runs on `main` that gave the same bytes: [51832719707](https://github.com/DwieDave/blood-iroh/actions/runs/51832719707) at commit `81f6816` and [51839080318](https://github.com/DwieDave/blood-iroh/actions/runs/51839080318) at commit `2ecaa17`. Since then `native.sh` has come to name the processor in `built`, the note by which it knows its own work, and to apply `openssl.patch`, whose file is not in a library for x86-64. Neither changes a library, so only `built` was written anew, by hand. CI cannot write here. It builds the folder twice in every run, tests with what it built, and fails when the two differ by a byte from each other or from this one. The compiler comes from Ubuntu's archive and is not pinned, so that will also happen when Ubuntu changes it. On a system with an older glibc nobody has tried them.
+**Linux:** `native/linux` holds the same for x86-64. This repository's [CI](../../.github/workflows/ci.yml) built it on GitHub's machines in a container of Ubuntu 22.04 (glibc 2.35), with gcc 11.4.0-1ubuntu1~22.04.5 and binutils 2.38-4ubuntu2.14. The files are those of run [51905947576](https://github.com/DwieDave/blood-iroh/actions/runs/51905947576) on `next` at commit `c5e18d0`, the first with the third change to ngtcp2. `openssl.patch` changes nothing in a library for x86-64: OpenSSL's two are the same as before it. CI cannot write here. It builds the folder twice in every run, tests with what it built, and fails when the two differ by a byte from each other or from this one. The compiler comes from Ubuntu's archive and is not pinned, so that will also happen when Ubuntu changes it. On a system with an older glibc nobody has tried them.
 
 **New libraries for Linux**, when `native.sh`, a patch or the compiler has changed, take two runs of CI on `next`, where it is started by hand, or on `main`:
 

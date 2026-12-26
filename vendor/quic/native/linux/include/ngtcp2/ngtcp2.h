@@ -5277,6 +5277,14 @@ NGTCP2_EXTERN int ngtcp2_conn_shutdown_stream_read(ngtcp2_conn *conn,
 #define NGTCP2_WRITE_STREAM_FLAG_ALLOW_TAIL_SPLIT_MERGE 0x08U
 
 /**
+ * @macro
+ *
+ * :macro:`NGTCP2_WRITE_STREAM_FLAG_HELD` says, in a call without a stream, that there is stream data that only lacks the
+ * peer's window.
+ */
+#define NGTCP2_WRITE_STREAM_FLAG_HELD 0x80U
+
+/**
  * @function
  *
  * `ngtcp2_conn_write_stream` is just like
