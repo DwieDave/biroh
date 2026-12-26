@@ -12,6 +12,8 @@ pub struct EndpointAddr {
     /// The relay it is connected to.
     pub relay: Option<str> = .None
     pub direct: Vec<std.sys.SocketAddr> = []
+    /// Other relays it may be connected to. Ours has none of these.
+    pub more_relays: Vec<str> = []
 }
 
 /// A relay to be reachable through. `token` is sent as a bearer token, and only to an https relay or, without a
@@ -33,6 +35,9 @@ pub struct Relay {
     pub discovery_port: Option<u16> = .None
     /// The HTTP proxy that leads there. Without it the relay is dialled directly, whatever the environment says.
     pub proxy: Option<Proxy> = .None
+    /// Also speak versions 1 and 2 of the relay protocol. In those a relay can use our login at another one, so only for a relay
+    /// that is known to be old.
+    pub is_old: bool = false
 }
 
 /// Where iroh's relays tell endpoints their address, unless told otherwise.
@@ -102,6 +107,62 @@ pub enum KeyExchange {
     PostQuantumOnly
 }
 
+/// A name server, and how it is spoken to.
+@derive(Eq, Show)
+pub enum NameServer {
+    /// And over TCP when an answer does not fit.
+    Udp { at: std.sys.SocketAddr },
+    Tcp { at: std.sys.SocketAddr },
+    /// Its certificate has to be for `name`.
+    Tls { at: std.sys.SocketAddr, name: str },
+    /// `https://dns.example/dns-query`. Its name is looked up with the system's servers.
+    Https { url: str },
+}
+
+/// What can be set for one connection. The words mean what they mean in `Config`.
+pub struct LineSettings {
+    pub congestion: Congestion = .Cubic
+    pub max_paths: u64 = 8
+    pub max_stream_window: u64 = 1_250_000
+    pub max_streams: u64 = 128
+    pub max_one_way_streams: u64 = 128
+    pub max_unread: Option<u64> = .None
+    pub idle_ms: u64 = 30_000
+    pub keep_alive_ms: u64 = 12_000
+    pub send_window: Option<u64> = .None
+    pub first_rtt_ms: u64 = 333
+    pub first_packet: u64 = 1_200
+    pub find_packet_size: bool = true
+    pub datagram_send_buffer: u64 = 327_680
+    pub datagram_receive_buffer: u64 = 327_680
+}
+
+/// How to dial.
+pub struct Dial {
+    /// Which protocols we would speak, the best one first. `Connected` says which it is.
+    pub alpns: Vec<str>
+    /// Streams can be opened and written to before `Connected`, if we have a ticket from an earlier connection (0-RTT).
+    /// `EarlyOver` says whether the peer took it. Somebody on the way can send such bytes a second time: only for what may happen twice.
+    pub early: bool = false
+    /// Without them those of the endpoint.
+    pub settings: Option<LineSettings> = .None
+}
+
+/// Somebody who wants to connect and waits for `answer_knock`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Knock { pub raw: u64 }
+
+pub enum Answer {
+    /// Without settings those of the endpoint.
+    Accept { settings: Option<LineSettings> },
+    /// Has it prove first that it is where it says. It knocks again, with `proved`.
+    Retry,
+    /// Tells it no.
+    Refuse,
+    /// Says nothing.
+    Ignore,
+}
+
 pub struct Config {
     /// Protocols this endpoint accepts connections for.
     pub alpns: Vec<str>
@@ -154,6 +215,30 @@ pub struct Config {
     /// How many bytes of messages may wait to be sent, and to be read by the app. Each counts as 64 more than it is long.
     pub datagram_send_buffer: u64 = 327_680
     pub datagram_receive_buffer: u64 = 327_680
+    /// Takes what a known peer sends before the handshake is over (0-RTT). Somebody on the way can send that a second time.
+    pub take_early: bool = false
+    /// How many tickets for our own early dials are kept.
+    pub tickets: u64 = 256
+    /// Everybody who wants to connect comes as `Knocking` first and waits for `answer_knock`.
+    pub ask_first: bool = false
+    /// How many may wait to be let in, handshakes included. Who comes then is refused.
+    pub max_waiting: u64 = 1_024
+    /// More lookup servers, asked and told beside `lookup`.
+    pub lookups: Vec<Lookup> = []
+    /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`.
+    pub own_lookup: bool = false
+    /// Up to 245 bytes that are published beside our address, for whoever looks us up.
+    pub about: Option<str> = .None
+    /// Whom to ask for the addresses of names. Without any, the system.
+    pub name_servers: Vec<NameServer> = []
+    /// Addresses at which we can be reached and that nobody here can find out, as with a port forwarded by hand.
+    pub external: Vec<std.sys.SocketAddr> = []
+    /// Notices by itself when this machine changes networks, and does what `network_changed` does.
+    pub watch_network: bool = true
+    /// Asks the router to let others in (PCP, NAT-PMP, UPnP).
+    pub port_mapping: bool = false
+    /// Records every connection for `read_qlog`.
+    pub qlog: bool = false
 }
 
 /// What `export_key` refuses, on every layer.
@@ -255,14 +340,21 @@ pub enum Event {
     /// Only from `work`: somebody has to look this name up and tell `found`. That can take many seconds, so not on
     /// the thread that calls `work`, or every connection waits for it. It is not asked for again before that.
     LookUp { host: str },
+    /// With `ask_first`: somebody wants to connect. `from` is none through the relay, and `peer` is set there: the relay vouches for it,
+    /// it has not proved it to us yet. `proved`: it is at `from`, by an answer to `Retry` or a token from before.
+    Knocking { knock: Knock, from: Option<std.sys.SocketAddr>, peer: Option<EndpointId>, alpns: Vec<str>, proved: bool },
+    /// Whether the peer took what we sent before `Connected`. If not, it is sent again by itself.
+    EarlyOver { conn: Conn, taken: bool },
+    /// With `own_lookup`: where is `peer`? `known` is the answer. There may be several, or none.
+    Seek { peer: EndpointId },
 }
 
 /// Whether the event is about `conn` or one of its streams.
 pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
-        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } => c == conn,
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .EarlyOver { conn: c, .. } => c == conn,
         .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
-        .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } => false,
+        .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } | .Knocking { .. } | .Seek { .. } => false,
     }
 }
 
@@ -314,6 +406,8 @@ pub const OUSTED: str = "another endpoint with our id took over at the relay"
 pub const WAKE: u64 = 3
 /// From this token on they are the endpoint's own again.
 pub const OURS: u64 = 1 << 63
+
+priv fn not_yet() -> Error { .Invalid { why: "not yet" } }
 
 pub shareable service Endpoint {
     fn bind(key: SecretKey, config: Config) -> Binding fails { Error };
@@ -385,6 +479,28 @@ pub shareable service Endpoint {
     /// Appends `len` bytes, 1 to 4,096, that only the two ends know: both get the same for the same `label`, of at most 200 bytes,
     /// and `context`, of at most 65,535. For keys of the app's own.
     fn export_key(conn: Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { Error };
+    /// Like `connect`, with more to say about how.
+    fn connect_with(_at: Binding, _to: EndpointAddr, _how: Dial) -> Conn fails { Error } { fail not_yet() }
+    /// The answer to `Knocking`. `NotOpen` when it no longer waits.
+    fn answer_knock(_at: Binding, _knock: Knock, _answer: Answer) fails { Error } { fail not_yet() }
+    /// One more relay to choose from, or one less. When it was ours the next best takes its place, and connections stay.
+    fn add_relay(_at: Binding, _relay: Relay) fails { Error } { fail not_yet() }
+    fn remove_relay(_at: Binding, _url: str) fails { Error } { fail not_yet() }
+    /// Other lookup servers from now on.
+    fn set_lookups(_at: Binding, _lookups: Vec<Lookup>) fails { Error } { fail not_yet() }
+    /// Where a peer is: the answer to `Seek`, or told ahead. `source` is a word of the app's own that `peer` gives back.
+    fn known(_at: Binding, _addr: EndpointAddr, _source: str) fails { Error } { fail not_yet() }
+    fn set_about(_at: Binding, _about: Option<str>) fails { Error } { fail not_yet() }
+    fn add_external(_at: Binding, _addr: std.sys.SocketAddr) fails { Error } { fail not_yet() }
+    fn remove_external(_at: Binding, _addr: std.sys.SocketAddr) fails { Error } { fail not_yet() }
+    /// What is known of the network we are in.
+    fn report(_at: Binding) -> NetReport fails { Error } { fail not_yet() }
+    /// What is known of a peer, connected or not.
+    fn peer(_at: Binding, _id: EndpointId) -> Option<PeerStatus> fails { Error } { fail not_yet() }
+    /// What has happened since `bind`.
+    fn counters(_at: Binding) -> Counters fails { Error } { fail not_yet() }
+    /// Appends what was recorded of a connection since the last call, as qlog (JSON text sequences). False when there is nothing.
+    fn read_qlog(_conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } { fail not_yet() }
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
     /// read what was sent last, for a second at most.
     fn close(at: Binding) fails { Error };

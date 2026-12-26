@@ -77,3 +77,60 @@ pub struct RelayStatus {
     /// Why it failed last, until it works again.
     pub why: Option<str>
 }
+
+/// The network we are in, as far as anybody told us.
+@derive(Eq, Show)
+pub struct NetReport {
+    /// Whether UDP goes out and comes back.
+    pub udp_v4: bool
+    pub udp_v6: bool
+    /// Our address as seen from outside.
+    pub public_v4: Option<std.sys.SocketAddr>
+    pub public_v6: Option<std.sys.SocketAddr>
+    /// Two servers saw us at different ones: the router gives each peer another port, and a direct path is unlikely. None: not
+    /// known.
+    pub varies: Option<bool>
+    /// The router let us in when asked.
+    pub mapped: Option<std.sys.SocketAddr>
+    /// Somebody answers in the place of others, as before the login of a hotel. None: not known.
+    pub captive: Option<bool>
+    pub relays: Vec<RelayStatus>
+}
+
+/// An address of a peer.
+@derive(Eq, Show)
+pub struct PeerAddress {
+    /// None: a relay, `relay`.
+    pub direct: Option<std.sys.SocketAddr>
+    pub relay: Option<str>
+    /// A connection goes there now.
+    pub in_use: bool
+    /// Who said so: `known`'s word, a lookup server's URL, or empty for the peer itself and whoever dialled.
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct PeerStatus {
+    pub id: EndpointId
+    pub addresses: Vec<PeerAddress>
+}
+
+/// Numbers that only go up.
+@derive(Copy, Eq, Show)
+pub struct Counters {
+    pub dialled: u64 = 0
+    pub accepted: u64 = 0
+    pub refused: u64 = 0
+    pub failed: u64 = 0
+    /// Connections that found a direct path.
+    pub direct: u64 = 0
+    pub sent_direct_bytes: u64 = 0
+    pub sent_relay_bytes: u64 = 0
+    pub received_direct_bytes: u64 = 0
+    pub received_relay_bytes: u64 = 0
+    /// How often we lost our relay.
+    pub relay_lost: u64 = 0
+    pub lookups: u64 = 0
+    pub lookups_failed: u64 = 0
+    pub network_changes: u64 = 0
+}
