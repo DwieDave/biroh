@@ -291,7 +291,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn add_address(conn: Conn, _addr: EndpointAddr) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? } }
     fn paths(conn: Conn) -> Vec<PathStatus> fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
-        [PathStatus { id: 0, direct: .None, rtt_ns: 0, in_use: true }]
+        [PathStatus { id: 0, direct: .None, in_use: true, rtt_ns: 0, least_rtt_ns: 0, window: 0, under_way: 0, sent: 0, sent_bytes: 0, received: 0, received_bytes: 0, lost: 0, lost_bytes: 0, packet: 0, slowed: 0 }]
     }
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n =>

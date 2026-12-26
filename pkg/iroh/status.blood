@@ -43,10 +43,25 @@ pub struct PathStatus {
     pub id: u32
     /// The peer's address there, or none for the relay.
     pub direct: Option<std.sys.SocketAddr>
-    /// How long a packet and its answer take there, smoothed over the last ones.
-    pub rtt_ns: u64
     /// What we send goes here. The others are kept in case it dies.
     pub in_use: bool
+    /// How long a packet and its answer take there, smoothed over the last ones, and the shortest there was.
+    pub rtt_ns: u64
+    pub least_rtt_ns: u64
+    /// How many bytes may be on their way there at once, and how many are.
+    pub window: u64
+    pub under_way: u64
+    /// As in `ConnStats`, for this path alone and since it opened.
+    pub sent: u64
+    pub sent_bytes: u64
+    pub received: u64
+    pub received_bytes: u64
+    pub lost: u64
+    pub lost_bytes: u64
+    /// The longest packet that goes there now, without the headers of UDP or of a relay.
+    pub packet: u64
+    /// How many times something lost there made us send more slowly.
+    pub slowed: u64
 }
 
 /// A relay this endpoint has to do with: its own, those it could choose instead, and those its peers are on.

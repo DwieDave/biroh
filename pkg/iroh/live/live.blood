@@ -1108,7 +1108,12 @@ priv fn State.paths(s: State, conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { i
     let relay = made_up(s.ends[e].lines[i].raw)
     let all: Vec<iroh.PathStatus> = []
     for p in s.ends[e].lines[i].quic.paths() {
-        if p.proven { all.push(iroh.PathStatus { id: p.id, direct: if p.remote == relay { .None } else { .Some(p.remote) }, rtt_ns: p.smoothed_rtt_ns, in_use: p.in_use }) }
+        if !p.proven { continue }
+        let .Some(n) = s.ends[e].lines[i].quic.path_stats(p.id) else { continue }
+        all.push(iroh.PathStatus {
+            id: p.id, direct: if p.remote == relay { .None } else { .Some(p.remote) }, in_use: p.in_use, rtt_ns: n.smoothed_rtt_ns, least_rtt_ns: n.min_rtt_ns, window: n.cwnd, under_way: n.bytes_in_flight
+            sent: n.pkt_sent, sent_bytes: n.bytes_sent, received: n.pkt_recv, received_bytes: n.bytes_recv, lost: n.pkt_lost, lost_bytes: n.bytes_lost, packet: n.packet_size, slowed: n.congestion_events
+        })
     }
     all
 }

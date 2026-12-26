@@ -115,6 +115,24 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
         // Both know the same, each from its side.
         for (conn, to) in [(p.ours.conn, to_b), (p.theirs.conn, to_a)] { assert ways(conn)? == (if paths == 1 { [(to, true)] } else { [(.None, false), (to, true)] }) }
 
+        // What goes the one way does not count for the other.
+        if paths > 1 {
+            let (before, had) = (iroh.Endpoint.paths(p.ours.conn)?, iroh.Endpoint.stats(p.theirs.conn)?.received_bytes)
+            let long: Vec<u8> = Vec.filled(200_000, 7u8)
+            let much = iroh.Endpoint.open(p.ours.conn)?
+            assert iroh.Endpoint.write(much, long)? == 200_000
+            for _ in 0..500 { if iroh.Endpoint.stats(p.theirs.conn)?.received_bytes > had + 200_000 { break } else { let _ = both(p.a, p.b, 0, { _, _ => false })? } }
+            let (after, sum) = (iroh.Endpoint.paths(p.ours.conn)?, 0u64)
+            assert before.len() == 2 && after.len() == 2
+            for k in 0..2 {
+                let grown = after[k].sent_bytes - before[k].sent_bytes
+                assert after[k].id == before[k].id && (if after[k].direct is .Some(_) { grown > 200_000 } else { grown < 20_000 })
+                assert after[k].rtt_ns >= after[k].least_rtt_ns && after[k].window > 0 && after[k].packet >= 1_200 && after[k].received > 0
+                sum += after[k].sent_bytes
+            }
+            assert sum <= iroh.Endpoint.stats(p.ours.conn)?.sent_bytes
+        }
+
         // Cut with data under way. It arrives through the relay, but for a stream that is bound to the path that is gone.
         let bound = iroh.Endpoint.open(p.ours.conn)?
         for way in iroh.Endpoint.paths(p.ours.conn)? { if way.in_use { iroh.Endpoint.set_affinity(bound, .Path { id: way.id })? } }
