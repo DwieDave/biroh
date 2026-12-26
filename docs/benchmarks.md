@@ -157,7 +157,7 @@ The last but one test in [`window_tests.blood`](../pkg/iroh/live/window_tests.bl
 
 ## Sharing a line
 
-How much of a line does a connection get that joins another one? This is a simulation: real connections of this repository's `quic`, with ngtcp2's BBR and CUBIC, in made-up time and without sockets.
+How much of a line does a connection get that joins another one? This is a simulation: real connections of biroh 0.2's `quic`, with ngtcp2's BBR and CUBIC, in made-up time and without sockets.
 
 The line carries 100 Mbit/s, 20 ms each way. Its queue drops what doesn't fit: 0.25 MB are 20 ms of waiting, 2.5 MB are 200. The second connection joins after 0.5 to 10.5, 30 to 40 or 180 to 185 seconds, at another moment in each of 250 starts. We count its share in its first 15 seconds, and from then on (but not before second 20) for at least 34 seconds. A cell is the median, with the least and the most, in % of the line.
 
