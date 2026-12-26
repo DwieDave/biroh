@@ -4,7 +4,7 @@ biroh 0.3 beside iroh 1.7.0. 0.3's default for `congestion` is `.Cubic`, as in i
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro with 18 cores and Blood 0.0.23. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
 - **When:** 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed.
-- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the relay with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends a fault. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
+- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the relay with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends several faults. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
 
 ## A message during a large transfer
 
