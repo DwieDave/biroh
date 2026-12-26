@@ -38,6 +38,10 @@ What a program written for 0.2 has to change:
 - `iroh.Event` has more cases: `OpenedOneWay`, `Delivered`, `Datagram` and `DatagramWritable`. A `match` without `_` has to name them.
 - A layer of your own for `iroh.Endpoint` has to have the new calls.
 
+Known:
+
+- A connection that iroh opened through a relay did not go direct within ten seconds after it was trusted, in 1 of 46 runs of our test; the cause is not known yet.
+
 ## 0.2.2
 
 Nothing to do for whoever uses it, except on Linux arm64: whoever has built the C libraries there has to run `vendor/quic/native.sh` again, since ngtcp2 has changed.
