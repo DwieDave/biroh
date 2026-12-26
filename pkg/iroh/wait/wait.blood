@@ -375,8 +375,8 @@ pub fn Node.deliver(node: Node, stream: iroh.Stream) needs { iroh.Endpoint, Boar
 /// Sends one message, at most `iroh.ConnStats.max_datagram` bytes, that may get lost or overtake another. Waits while too many
 /// others wait.
 pub fn Node.send_datagram(node: Node, conn: iroh.Conn, message: [u8]) needs { iroh.Endpoint, Board } fails { Error } {
-    node.until(.Some(AGAIN_NS)) {
-        match try iroh.Endpoint.send_datagram(conn, message) {
+    node.until(.None) {
+        match try iroh.Endpoint.send_datagram(conn, message, false) {
             .Ok(taken) => if taken { .Some(.Ok(())) } else { .None },
             .Err(e) => explain(conn, e),
         }

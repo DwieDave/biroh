@@ -373,3 +373,64 @@ priv fn answer_twice() -> bool needs { std.sys.Host, bquic.native.Native } fails
 test "iroh calls again as soon as it has hung up, and finds no ticket of ours" {
     provide { std.sys.Host, bquic.native.Native } { assert answer_twice()? }
 }
+
+/// True as for `dial`.
+priv fn asked_of_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+    let .Some(path) = peer_path() else { return true }
+    provide { Live } {
+        let child = spawn(path, ["serve"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let to = iroh.EndpointAddr { id: iroh.EndpointId.parse(said(mut child, mut seen, "id")?)?, direct: [std.sys.SocketAddr.parse(said(mut child, mut seen, "addr")?)?] }
+        let at = bind_as(0x33, iroh.Config {
+            alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_streams: 2
+            // Settings that iroh only has to get along with.
+            first_rtt_ms: 50, first_packet: 1_400, find_packet_size: false, send_window: .Some(100_000), datagram_receive_buffer: 100_000
+        })?
+        let conn = iroh.Endpoint.connect(at, to, NET)?
+        assert wait_for(at, { e => e.is_of(conn) })? is .Connected { .. }
+        let key = std.bytes.Bytes.new()
+        iroh.Endpoint.export_key(conn, "label", b"context", 48, mut key)?
+        let theirs = std.enc.hex_decode_vec(echo(at, conn, "export label context 48")?)?
+        assert theirs.len() == 48 && theirs == key.into_vec()
+
+        // Five at once are too many for now.
+        let asks = iroh.Endpoint.open(conn)?
+        let _ = iroh.Endpoint.write(asks, b"open 5")?
+        iroh.Endpoint.finish(asks)?
+        let (count, answer) = (0u64, std.bytes.Bytes.new())
+        for _ in 0..50 { if iroh.Endpoint.next(at, 20)? is .Some(.Opened { .. }) { count += 1 } }
+        assert count == 2 && iroh.Endpoint.read(asks, mut answer, 100)?.len == 0
+        iroh.Endpoint.set_max_streams(conn, false, 5)?
+        while !iroh.Endpoint.read(asks, mut answer, 100)?.fin { if wait_for(at, { e => e.is_of(conn) })? is .Opened { .. } { count += 1 } }
+        // The answer can be read before we have asked for all that is new.
+        while count < 5 { if wait_for(at, { e => e.is_of(conn) })? is .Opened { .. } { count += 1 } }
+        assert answer.to_str()? == "opened 5"
+        // More than the send window holds goes through all the same, with the window as it was and with another.
+        let long = ""
+        for _ in 0..30_000 { long.push("0123456789") }
+        for n in [Option.Some(20_000u64), .None] {
+            iroh.Endpoint.set_send_window(conn, n)?
+            iroh.Endpoint.set_max_unread(conn, 2_000_000)?
+            let s = iroh.Endpoint.open(conn)?
+            let (sent, back, bytes) = (0u64, 0u64, std.bytes.of_str(long))
+            let end = a_minute_from_now()
+            while back < bytes.len() && std.perf.now_ns() < end {
+                if sent < bytes.len() {
+                    sent += iroh.Endpoint.write(s, bytes[sent..bytes.len()])?
+                    if sent == bytes.len() { iroh.Endpoint.finish(s)? }
+                }
+                let some = std.bytes.Bytes.new()
+                back += iroh.Endpoint.read(s, mut some, 65_536)?.len
+                let _ = iroh.Endpoint.next(at, 10)?
+            }
+            assert back == bytes.len()
+        }
+        iroh.Endpoint.close(at)?
+    }
+    true
+}
+
+test "iroh gets the key we export, and as many streams as we allow at the moment" {
+    provide { std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
+}

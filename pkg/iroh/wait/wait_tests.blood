@@ -96,7 +96,11 @@ priv layer Broken: iroh.Endpoint {
     fn open_one_way(_conn: iroh.Conn) -> iroh.Stream fails { iroh.Error } { fail .NotOpen }
     fn write(_stream: iroh.Stream, _bytes: [u8]) -> u64 fails { iroh.Error } { fail .NotOpen }
     fn deliver(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
-    fn send_datagram(_conn: iroh.Conn, _message: [u8]) -> bool fails { iroh.Error } { fail .NotOpen }
+    fn send_datagram(_conn: iroh.Conn, _message: [u8], _drop_oldest: bool) -> bool fails { iroh.Error } { fail .NotOpen }
+    fn set_max_streams(_conn: iroh.Conn, _one_way: bool, _n: u64) fails { iroh.Error } { fail .NotOpen }
+    fn set_max_unread(_conn: iroh.Conn, _n: u64) fails { iroh.Error } { fail .NotOpen }
+    fn set_send_window(_conn: iroh.Conn, _n: Option<u64>) fails { iroh.Error } { fail .NotOpen }
+    fn export_key(_conn: iroh.Conn, _label: str, _context: [u8], _len: u64, mut _into: std.bytes.Bytes) fails { iroh.Error } { fail .NotOpen }
     fn read_datagram(_conn: iroh.Conn, mut _into: std.bytes.Bytes) -> bool fails { iroh.Error } { fail .NotOpen }
     fn finish(_stream: iroh.Stream) fails { iroh.Error } { fail .NotOpen }
     fn read(_stream: iroh.Stream, mut _into: std.bytes.Bytes, _max: u64) -> iroh.Read fails { iroh.Error } { fail .NotOpen }

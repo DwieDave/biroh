@@ -142,7 +142,28 @@ pub struct Config {
     /// When nothing came for so long we ask whether the peer is still there, less than `idle_ms`. 0: never, and a quiet connection
     /// ends. Connections with several paths ask on each of them every five seconds all the same.
     pub keep_alive_ms: u64 = 12_000
+    /// How much all streams of a connection together may hold that is not sent, or sent and not acknowledged, beside what each may.
+    /// Without it only each one's own limit counts.
+    pub send_window: Option<u64> = .None
+    /// The round trip that counts until one is measured, 1 to 60,000 ms: after how long the first packets are sent again.
+    pub first_rtt_ms: u64 = 333
+    /// How long our packets are at first, 1,200 to `max_packet`. A path that does not carry that gets shorter ones after a while.
+    pub first_packet: u64 = 1_200
+    /// Whether longer packets than that are tried later.
+    pub find_packet_size: bool = true
+    /// How many bytes of messages may wait to be sent, and to be read by the app. Each counts as 64 more than it is long.
+    pub datagram_send_buffer: u64 = 327_680
+    pub datagram_receive_buffer: u64 = 327_680
 }
+
+/// What `export_key` refuses, on every layer.
+pub fn check_key(label: str, context: [u8], len: u64) fails { Error } {
+    if len == 0 || len > 4_096 { fail .Invalid { why: "a key has 1 to 4096 bytes" } }
+    if label.len() > 200 || context.len > 65_535 { fail .Invalid { why: "a key's label has at most 200 bytes and its context 65535" } }
+}
+
+/// What the calls that change a limit refuse, on every layer.
+pub fn check_limit(n: u64, most: u64) fails { Error } { if n > most { fail .Invalid { why: "a limit of at most $most" } } }
 
 /// What `bind` and `set_relay` refuse in a relay, on every layer. Answers its URL.
 pub fn Relay.check(r: Relay) -> RelayUrl fails { Error } {
@@ -171,6 +192,9 @@ pub fn Config.check(c: Config) fails { Error } {
     if c.max_unread is .Some(n) && (n < 1_250_000 || n > 1_000_000_000_000) { fail .Invalid { why: "max_unread must be 1250000 to 1000000000000" } }
     if c.idle_ms < 1_000 || c.idle_ms > 600_000 { fail .Invalid { why: "idle_ms must be 1000 to 600000" } }
     if c.keep_alive_ms >= c.idle_ms { fail .Invalid { why: "keep_alive_ms must be less than idle_ms" } }
+    if c.send_window == .Some(0) { fail .Invalid { why: "send_window must not be 0" } }
+    if c.first_rtt_ms < 1 || c.first_rtt_ms > 60_000 { fail .Invalid { why: "first_rtt_ms must be 1 to 60000" } }
+    if c.first_packet < 1_200 || c.first_packet > c.max_packet { fail .Invalid { why: "first_packet must be 1200 to max_packet" } }
     if c.relay is .Some(r) {
         if !c.relays.is_empty() { fail .Invalid { why: "either one relay or several to choose from" } }
         let _ = r.check()?
@@ -212,6 +236,8 @@ pub enum Event {
     Delivered { stream: Stream, stopped: Option<u64> },
     /// There are messages for `read_datagram`. Read until there is none, then it comes again for more.
     Datagram { conn: Conn },
+    /// `send_datagram` takes messages again after it did not.
+    DatagramWritable { conn: Conn },
     /// The connection is over, or never came up. Its handles are dead.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
@@ -234,7 +260,7 @@ pub enum Event {
 /// Whether the event is about `conn` or one of its streams.
 pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
-        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } => c == conn,
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } => c == conn,
         .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
         .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } => false,
     }
@@ -344,12 +370,21 @@ pub shareable service Endpoint {
     fn reset(stream: Stream, code: u64) fails { Error };
     /// Gives up reading.
     fn stop(stream: Stream, code: u64) fails { Error };
-    /// Sends one message, at most `ConnStats.max_datagram` bytes, that may get lost or overtake another. False when too many
-    /// wait to be sent already. That one was not taken.
-    fn send_datagram(conn: Conn, message: [u8]) -> bool fails { Error };
-    /// Appends the next message that came to `into`. False when there is none. Of more than 256 that nobody read the oldest are
-    /// gone.
+    /// Sends one message, at most `ConnStats.max_datagram` bytes, that may get lost or overtake another. When too many wait to be
+    /// sent already this one is not taken, which is false, and `DatagramWritable` follows. With `drop_oldest` those that wait
+    /// longest are dropped for it instead.
+    fn send_datagram(conn: Conn, message: [u8], drop_oldest: bool) -> bool fails { Error };
+    /// Appends the next message that came to `into`. False when there is none. When too many wait the oldest are gone.
     fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error };
+    /// `Config.max_streams`, or `max_one_way_streams`, for this connection from now on. What the peer may do already it keeps.
+    fn set_max_streams(conn: Conn, one_way: bool, n: u64) fails { Error };
+    /// `Config.max_unread` for this connection from now on. What the peer may send already it keeps.
+    fn set_max_unread(conn: Conn, n: u64) fails { Error };
+    /// `Config.send_window` for this connection from now on.
+    fn set_send_window(conn: Conn, n: Option<u64>) fails { Error };
+    /// Appends `len` bytes, 1 to 4,096, that only the two ends know: both get the same for the same `label`, of at most 200 bytes,
+    /// and `context`, of at most 65,535. For keys of the app's own.
+    fn export_key(conn: Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { Error };
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
     /// read what was sent last, for a second at most.
     fn close(at: Binding) fails { Error };

@@ -185,7 +185,8 @@ test "the test layer refuses what a real endpoint refuses" {
         for max_packet in [1_199u64, 8_941] { assert (try bound(2, Config { alpns: [ALPN], max_packet })) is .Err(.Invalid { .. }) }
         for max_stream_window in [1_249_999u64, 1_000_000_001] { assert (try bound(2, Config { alpns: [ALPN], max_stream_window })) is .Err(.Invalid { .. }) }
         for wrong in [
-            Config { alpns: [ALPN], max_streams: 65_537 }, Config { alpns: [ALPN], max_one_way_streams: 65_537 }, Config { alpns: [ALPN], max_unread: .Some(1_249_999) }
+            Config { alpns: [ALPN], max_streams: 65_537 }, Config { alpns: [ALPN], max_one_way_streams: 65_537 }, Config { alpns: [ALPN], max_unread: .Some(1_249_999) }, Config { alpns: [ALPN], send_window: .Some(0) }
+            Config { alpns: [ALPN], first_rtt_ms: 0 }, Config { alpns: [ALPN], first_packet: 1_199 }, Config { alpns: [ALPN], first_packet: 1_500, max_packet: 1_400 }
             Config { alpns: [ALPN], idle_ms: 999 }, Config { alpns: [ALPN], idle_ms: 12_000 }, Config { alpns: [ALPN], keep_alive_ms: 30_000 }
         ] { assert (try bound(2, wrong)) is .Err(.Invalid { .. }) }
         Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
@@ -214,8 +215,8 @@ test "a one-way stream has one writer, and messages stay whole" {
         assert Endpoint.next(b, 0)? == .Some(Event.Writable { stream: refused })
         assert Endpoint.next(b, 0)? == .Some(Event.Delivered { stream: refused, stopped: .Some(9) })
 
-        for word in ["one", "", "three"] { assert Endpoint.send_datagram(ours, word)? }
-        assert (try Endpoint.send_datagram(ours, std.bytes.Bytes.zeroed(TEST_DATAGRAM + 1))) is .Err(.Invalid { .. })
+        for word in ["one", "", "three"] { assert Endpoint.send_datagram(ours, word, false)? }
+        assert (try Endpoint.send_datagram(ours, std.bytes.Bytes.zeroed(TEST_DATAGRAM + 1), false)) is .Err(.Invalid { .. })
         assert Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs }) && Endpoint.next(b, 0)? == .None
         for word in ["one", "", "three"] {
             let got = std.bytes.Bytes.new()
@@ -223,7 +224,16 @@ test "a one-way stream has one writer, and messages stay whole" {
         }
         let none = std.bytes.Bytes.new()
         assert !Endpoint.read_datagram(theirs, mut none)?
+        // Both ends get the same key, and another for other words.
+        let keys: Vec<Vec<u8>> = []
+        for (at, context) in [(ours, "one"), (theirs, "one"), (ours, "two")] {
+            let key = std.bytes.Bytes.new()
+            Endpoint.export_key(at, "label", context, 40, mut key)?
+            assert key.len() == 40
+            keys.push(key.into_vec())
+        }
+        assert keys[0] == keys[1] && keys[0] != keys[2]
         // Now it is told again.
-        assert Endpoint.send_datagram(ours, "four")? && Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs })
+        assert Endpoint.send_datagram(ours, "four", false)? && Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs })
     }
 }

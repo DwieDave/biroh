@@ -355,3 +355,28 @@ test "a peer opens as many streams as we allow, and a connection holds as much u
         iroh.Endpoint.close(b)?
     }
 }
+
+test "messages that find no room wait for it, or push out the oldest" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        // Room for one message at a time.
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], datagram_send_buffer: 1 }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        // Nothing leaves before the next call of `next`.
+        assert iroh.Endpoint.send_datagram(conn, b"one", false)? && !iroh.Endpoint.send_datagram(conn, b"two", false)?
+        assert iroh.Endpoint.send_datagram(conn, b"three", true)?
+        assert both(a, b, 5_000, { at, e => at == a && e == .DatagramWritable { conn } })? is .Some(_)
+        assert iroh.Endpoint.send_datagram(conn, b"four", false)?
+        let got = std.bytes.Bytes.new()
+        let theirs: Option<iroh.Conn> = .None
+        for _ in 0..500 {
+            if both(a, b, 0, { at, e => at == b && e is .Datagram { .. } })? is .Some(.Datagram { conn: c }) { theirs = .Some(c) }
+            if theirs is .Some(c) { while iroh.Endpoint.read_datagram(c, mut got)? { got.push_str(" ") } }
+            if got.len() >= 11 { break }
+        }
+        assert got.to_str()? == "three four "
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}

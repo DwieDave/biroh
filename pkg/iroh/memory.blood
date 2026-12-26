@@ -334,7 +334,34 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn set_affinity(stream: Stream, _to: Affinity) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.check_half(stream, true)? } }
     fn reset(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.reset(stream, code)? } }
     fn stop(stream: Stream, code: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.stop(stream, code)? } }
-    fn send_datagram(conn: Conn, message: [u8]) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }
+    /// Nothing is limited here.
+    fn set_max_streams(conn: Conn, _one_way: bool, n: u64) fails { Error } {
+        check_limit(n, 65_536)?
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+    }
+    fn set_max_unread(conn: Conn, n: u64) fails { Error } {
+        check_limit(n, 1_000_000_000_000)?
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+    }
+    fn set_send_window(conn: Conn, n: Option<u64>) fails { Error } {
+        if n == .Some(0) { fail .Invalid { why: "send_window must not be 0" } }
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+    }
+    /// The same for both ends and another for each connection, but no secret.
+    fn export_key(conn: Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+        check_key(label, context, len)?
+        let left = len
+        while left > 0 {
+            let seed = std.bytes.of_str("${conn.index()} $left ${label.len()} $label")
+            for b in context { seed.push(b) }
+            let block = std.hash.blake3(seed)
+            let n = std.num.min(left, 32)
+            into.push_bytes(block[0..n])
+            left -= n
+        }
+    }
+    fn send_datagram(conn: Conn, message: [u8], _drop_oldest: bool) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }
     fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read_datagram(conn, mut into)? } }
     fn close(at: Binding) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
 }

@@ -68,6 +68,7 @@ priv linear struct Line {
     /// Messages for the app, and whether it knows that there are any.
     mail: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new(),
     mail_told: bool = false,
+    mail_held: u64 = 0,
     /// Streams that ended with `deliver` and are not delivered yet.
     awaited: Vec<u64> = [],
 }
@@ -147,8 +148,8 @@ priv struct State { ends: Vec<End>, count: u64 }
 
 /// How much of one stream may wait to be read at first, as much as iroh allows: 100 Mbit/s over 100 ms.
 priv const STREAM_ROOM: u64 = 1_250_000
-/// Messages that wait for the app.
-priv const MAIL_MOST: u64 = 256
+/// What a message that waits for the app counts beside its length, so that empty ones count too.
+priv const MAIL_COST: u64 = 64
 
 /// BBR (v3) unless the config says otherwise, since it sends as fast as the path carries and hardly fills a queue there. CUBIC, iroh's choice, fills it up to a
 /// stream's room: whoever types beside a file waits for all of that, 0.4 s at 20 Mbit/s. Its price: where the round
@@ -162,6 +163,8 @@ priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
         max_paths: config.max_paths, max_peer_addresses: 32, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' two-way streams and the peer's one-way ones at once, so that those nobody reads never stop the others.
         initial_max_streams_bidi: config.max_streams, initial_max_streams_uni: config.max_one_way_streams, initial_max_stream_data_uni: STREAM_ROOM,
+        send_window: config.send_window ?? 0, initial_rtt_ms: config.first_rtt_ms, initial_packet_size: config.first_packet, packet_size_search: config.find_packet_size,
+        datagram_send_buffer: config.datagram_send_buffer, datagram_receive_buffer: config.datagram_receive_buffer,
         initial_max_data: config.max_unread ?? std.num.max(1, 2 * config.max_streams + config.max_one_way_streams) * config.max_stream_window,
     }
 }
@@ -589,13 +592,16 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 if got == .None { break }
                 // With several paths nobody sends offers, so that it is the app's whatever it looks like.
                 if !e.lines[i].quic.is_multipath() && take_offer(mut e, i, message.view_of(), now) { continue }
-                if e.lines[i].mail.len() == MAIL_MOST { let _ = e.lines[i].mail.pop_front() }
+                let cost = message.len() + MAIL_COST
+                while e.lines[i].mail_held + cost > e.transport.datagram_receive_buffer && move e.lines[i].mail.pop_front() is .Some(old) { e.lines[i].mail_held -= old.len() + MAIL_COST }
+                e.lines[i].mail_held += cost
                 e.lines[i].mail.push_back(move message)
                 if !e.lines[i].mail_told {
                     e.lines[i].mail_told = true
                     e.events.push(.Datagram { conn })
                 }
             },
+            .DatagramWritable => e.events.push(.DatagramWritable { conn }),
             // Where the peer may be reached: `punch_tick` begins a round.
             .AddressAdded { .. } => e.lines[i].punch.at = now,
             .PathOpened { .. } | .PathClosed { .. } => e.choose(i, now),
@@ -1211,11 +1217,11 @@ priv fn State.deliver(mut s: State, stream: iroh.Stream) needs { bquic.native.Na
     s.ends[e].lines[i].awaited.push(stream.raw)
 }
 
-priv fn State.send_datagram(mut s: State, conn: iroh.Conn, message: [u8]) -> bool needs { bquic.native.Native } fails { iroh.Error } {
+priv fn State.send_datagram(mut s: State, conn: iroh.Conn, message: [u8], drop_oldest: bool) -> bool needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(conn)?
     if message.len() > s.ends[e].lines[i].quic.max_datagram_size() { fail .Invalid { why: "longer than ConnStats.max_datagram" } }
     if !s.ends[e].lines[i].quic.is_multipath() && (try iroh.Offer.decode(message)).is_ok() { fail .Invalid { why: "this peer would take it for something else" } }
-    match try s.ends[e].lines[i].quic.send_datagram(message) {
+    match try s.ends[e].lines[i].quic.send_datagram(message, drop_oldest) {
         .Ok(_) => {
             s.ends[e].wake()
             true
@@ -1228,11 +1234,40 @@ priv fn State.send_datagram(mut s: State, conn: iroh.Conn, message: [u8]) -> boo
 priv fn State.read_datagram(mut s: State, conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } {
     let (e, i) = s.line(conn)?
     if move s.ends[e].lines[i].mail.pop_front() is .Some(d) {
+        s.ends[e].lines[i].mail_held -= d.len() + MAIL_COST
         into.push_bytes(d.view_of())
         return true
     }
     s.ends[e].lines[i].mail_told = false
     false
+}
+
+priv fn State.set_max_streams(mut s: State, conn: iroh.Conn, one_way: bool, n: u64) fails { iroh.Error } {
+    iroh.check_limit(n, 65_536)?
+    let (e, i) = s.line(conn)?
+    s.ends[e].lines[i].quic.set_max_streams(one_way, n) catch { q => fail of_quic(q) }
+    s.ends[e].wake()
+}
+
+priv fn State.set_max_unread(mut s: State, conn: iroh.Conn, n: u64) fails { iroh.Error } {
+    iroh.check_limit(n, 1_000_000_000_000)?
+    let (e, i) = s.line(conn)?
+    s.ends[e].lines[i].quic.set_receive_window(n) catch { q => fail of_quic(q) }
+    s.ends[e].wake()
+}
+
+priv fn State.set_send_window(mut s: State, conn: iroh.Conn, n: Option<u64>) fails { iroh.Error } {
+    if n == .Some(0) { fail .Invalid { why: "send_window must not be 0" } }
+    let (e, i) = s.line(conn)?
+    s.ends[e].lines[i].quic.set_send_window(n ?? 0)
+    s.ends[e].wake()
+}
+
+priv fn State.export_key(mut s: State, conn: iroh.Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) needs { bquic.native.Native } fails { iroh.Error } {
+    let (e, i) = s.line(conn)?
+    iroh.check_key(label, context, len)?
+    let key = s.ends[e].lines[i].quic.export_keying_material(label, context, len) catch { q => fail of_quic(q) }
+    into.push_bytes(key.view_of())
 }
 
 priv fn State.set_priority(mut s: State, stream: iroh.Stream, priority: i32, in_turns: bool) fails { iroh.Error } {
@@ -1301,7 +1336,11 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn set_affinity(stream: iroh.Stream, to: iroh.Affinity) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_affinity(stream, to)? } }
     fn reset(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.reset(stream, code)? } }
     fn stop(stream: iroh.Stream, code: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stop(stream, code)? } }
-    fn send_datagram(conn: iroh.Conn, message: [u8]) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.send_datagram(conn, message)? } }
+    fn send_datagram(conn: iroh.Conn, message: [u8], drop_oldest: bool) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.send_datagram(conn, message, drop_oldest)? } }
+    fn set_max_streams(conn: iroh.Conn, one_way: bool, n: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_max_streams(conn, one_way, n)? } }
+    fn set_max_unread(conn: iroh.Conn, n: u64) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_max_unread(conn, n)? } }
+    fn set_send_window(conn: iroh.Conn, n: Option<u64>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_send_window(conn, n)? } }
+    fn export_key(conn: iroh.Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.export_key(conn, label, context, len, mut into)? } }
     fn read_datagram(conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read_datagram(conn, mut into)? } }
     fn close(at: iroh.Binding) fails { iroh.Error } { close_at(state, at)? }
 }
