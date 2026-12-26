@@ -15,6 +15,10 @@ New:
 - More to set, for all connections or for one that is up: see [settings](connections.md#settings).
 - `export_key`, `add_address`, `set_alpns`. `close_conn` also gives up a dial.
 
+What is different without any change of yours:
+
+- **The default for `congestion` is `.Cubic`,** as in iroh, and no longer `.Bbr`. Short messages beside a large transfer then wait longer on a slow line. Whoever wants 0.2's way sets `congestion: .Bbr`, see [what it trades](connections.md#speed-settings).
+
 What a program written for 0.2 has to change:
 
 - The `Dep` and `Grant` lines, see the [README](../README.md#add-it).

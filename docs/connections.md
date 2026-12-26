@@ -76,7 +76,7 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 ## Speed settings
 
-- **`congestion`** decides how fast a connection sends. Our default is BBR (v3), iroh's is CUBIC. BBR hardly fills a line's queue, so short messages stay quick beside a large transfer. In biroh 0.2 it made our streams 0.2 to 3 % slower than iroh's, as far as we know. It also has [weak spots](benchmarks.md#where-bbr-is-weak), among them that it takes too much from others on some lines. `.Cubic` is iroh's choice.
+- **`congestion`** decides how fast a connection sends. The default is `.Cubic`, as in iroh. It sends more until something is lost, so it fills a line's queue, and short messages wait behind a large transfer. `.Bbr` (v3) hardly fills the queue and keeps them quick. In exchange the transfer is slower on a busy machine, and BBR takes more than its share of a line with a short queue. It has [other weak spots](benchmarks.md#where-bbr-is-weak) too.
 - **`max_stream_window`** is how much a stream may hold that its reader hasn't taken yet. A stream carries at most that much per round trip. The default is 1.25 MB, as in iroh: less than 100 Mbit/s at 100 ms. A larger value lets it grow while the reader keeps up. It costs memory: a stream that grew and is then left unread can hold that much at each end, and a peer may have 128 streams open.
 - **`max_packet`** lowers the longest packet, in both directions. You rarely need it: biroh probes what the path carries, up to 8,940 bytes.
 

@@ -2,7 +2,7 @@
 
 biroh beside iroh 1.7.0, each with its defaults.
 
-**Every number on this page is from biroh 0.2, whose QUIC was ngtcp2.** 0.3 has [bquic](https://github.com/DwieDave/bquic) instead, with a BBR and a CUBIC of its own.
+**Every number on this page is from biroh 0.2, whose QUIC was ngtcp2.** 0.3 has [bquic](https://github.com/DwieDave/bquic) instead, with a BBR and a CUBIC of its own. BBR was the default then, so "ours" without a further word is BBR. Since 0.3 the default is CUBIC.
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, other work stopped. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
 - **When:** 25 December 2026, at commit `09278f8`, shortly before v0.2.0. No later commit up to v0.2.1 changes what these rows measure. v0.2.2 changed ngtcp2. BBR was no slower with that change on any of the three lines, in five runs or more on each.
@@ -124,6 +124,8 @@ Ours only, so a number and not a comparison. The first row is held to packets of
 | 100 MiB over an https relay, MB/s | higher | 1,941 (1,880 to 1,976) |
 
 ## Where BBR is weak
+
+BBR was the default up to and with 0.2. Since 0.3 it is a setting, `iroh.Config.congestion: .Bbr`.
 
 - **Our streams are slower on every line,** by 0.2 to 3 % in every single run, though the tables call it level: 11.18 against 11.26 MB/s at 100 ms, 11.13 against 11.31 over 40 seconds, and 2.38 against 2.44 twice at 20 Mbit/s. As far as we know most of that is BBR, which sends a little below the speed it has measured. With `.Cubic` ours were level at 100 ms, 11.29 against 11.27, and about 1 % behind at 20 Mbit/s.
 - **It is slow for about 10 seconds** when the shortest round trip grows without the address changing, as when a VPN comes up.
