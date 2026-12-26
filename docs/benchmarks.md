@@ -25,7 +25,7 @@ Every side ran at the same moment, each over a simulated line of its own. A cell
 |  | transfer, MB/s | 2.414 | 2.331 | 2.407 | 0.0 %, 15 of 30, level | -3.2 %, 0 of 30, **behind** |
 | the same, 40 s | median message, ms | 111.6 | 86.0 | 113.9 | -1.2 %, 13 of 20, level | -22.1 %, 19 of 20, ahead |
 |  | slowest message, ms | 257 | 263 | 281 | -5.1 %, 14 of 20, level | -8.3 %, 16 of 20, ahead |
-|  | transfer, MB/s | 2.354 | 2.248 | 2.342 | +0.5 %, 15 of 20, level | -3.1 %, 0 of 20, **behind** |
+|  | transfer, MB/s | 2.354 | 2.248 | 2.342 | +0.47 %, 15 of 20, level | -3.1 %, 0 of 20, **behind** |
 | 20 Mbit/s, 100 ms, very short queue (30 kB), 12 s | median message, ms | 103.8 | 104.9 | 108.1 | -3.6 %, 30 of 30, ahead | -2.6 %, 29 of 30, ahead |
 |  | slowest message, ms | 198.8 | 210 | 207 | -6.4 %, 19 of 30, level | -1.6 %, 16 of 30, level |
 |  | transfer, MB/s | 1.074 | 1.556 | 1.006 | +3.5 %, 17 of 30, level | +31.9 %, 28 of 30, ahead |
@@ -36,7 +36,7 @@ Every side ran at the same moment, each over a simulated line of its own. A cell
 |  | slowest message, ms | 343 | 360 | 361 | -1.5 %, 12 of 20, level | +5.0 %, 8 of 20, level |
 |  | transfer, MB/s | 8.74 | 7.96 | 8.52 | +1.8 %, 18 of 20, ahead | -7.4 %, 1 of 20, **behind** |
 
-- **The default is behind iroh in none of the 21 rows.** It is ahead in 9 and level in 12. One of the level rows owes that to the 0.5 %: the transfer with a long queue over 12 seconds won 3 pairs of 30 and lost 13, with 14 equal, by less than 0.1 %. We added the 0.5 % after the first rows, because of such a case.
+- **The default is behind iroh in none of the 21 rows.** It is ahead in 9 and level in 12. Two of the level rows owe that to the 0.5 %, both transfers. With a long queue over 12 seconds biroh won 3 pairs of 30 and lost 13, with 14 equal and a difference of 0.00 %. With a short queue over 40 seconds it won 15 of 20 and lost 4, by 0.47 %. We added the 0.5 % after the first rows, because of such a case.
 - **`.Bbr` is behind with its transfer on five of the seven lines,** by 3 to 7 %, and level on the sixth. With a queue of only 20 packets it is 32 % faster.
 - **The weakest rows** are those of the very short queue. 8 of its 38 groups were left out because the Mac was too busy. So were 2 of 22 on each of the lines over 40 seconds.
 
