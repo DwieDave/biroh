@@ -27,16 +27,17 @@ priv layer WarpClock: std.sys.Clock needs { std.sys.Clock, Warp } {
 
 /// A client made of a socket and a WebSocket, which says only what it is told to. `asked` once the relay's first
 /// frame is there, `owed` while a ping of the WebSocket is unanswered; a `deaf` one doesn't read.
-priv linear struct Raw { fd: std.os.Fd, wire: Wire, out: std.bytes.Bytes, ws: http.WsClient, heard: Vec<iroh.RelayFrame>, packets: Vec<str>, bytes: u64, asked: bool, owed: u64, deaf: bool, over: bool }
+linear struct Raw { fd: std.os.Fd, wire: Wire, out: std.bytes.Bytes, ws: http.WsClient, heard: Vec<iroh.RelayFrame>, packets: Vec<str>, bytes: u64, asked: bool, owed: u64, deaf: bool, over: bool }
 
 /// Where these clients find `relay`.
 priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { "http" } else { "https" }}://${relay.addr.text()}" }
 
-priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
-    let at = relay.addr
+fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } { raw_at(relay.addr, url_of(relay), token)? }
+
+fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
-    let url = iroh.RelayUrl.parse(url_of(relay))?
+    let url = iroh.RelayUrl.parse(at_url)?
     let none: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     defer distrust(move none)
     let wire = Wire.new(url, .Some(pin), .None, none.view_linear()) catch { Broken { why } => fail iroh.Error.Invalid { why: why.clone() } }
@@ -50,14 +51,14 @@ priv fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.na
     Raw { fd: move fd, wire: move wire, out: std.bytes.Bytes.new(), ws, heard: [], packets: [], bytes: 0, asked: false, owed: 0, deaf: false, over: false }
 }
 
-priv fn raw_close(move r: Raw) needs { bquic.native.Native, std.sys.Net } {
+fn raw_close(move r: Raw) needs { bquic.native.Native, std.sys.Net } {
     let Raw { fd, wire, .. } = move r
     wire.close()
     std.sys.Net.close_quiet(move fd)
 }
 
 /// Sends what is queued, and with `listen` takes in what is there.
-priv fn Raw.turn(mut r: Raw, listen: bool) needs { bquic.native.Native, std.sys.Net } {
+fn Raw.turn(mut r: Raw, listen: bool) needs { bquic.native.Native, std.sys.Net } {
     loop {
         if r.out.is_empty() {
             r.ws.consume_tx(r.wire.write(r.ws.tx_view()) ?? 0)
@@ -84,10 +85,10 @@ priv fn Raw.turn(mut r: Raw, listen: bool) needs { bquic.native.Native, std.sys.
     }
 }
 
-priv fn Raw.is_sending(r: Raw) -> bool { r.ws.has_tx() || !r.out.is_empty() }
+fn Raw.is_sending(r: Raw) -> bool { r.ws.has_tx() || !r.out.is_empty() }
 
 /// Has the relay say when it has handled everything up to here.
-priv fn Raw.mark(mut r: Raw) { if !r.deaf && !r.over && (try r.ws.send_ping(b"", [1, 2, 3, 4])) is .Ok(_) { r.owed += 1 } }
+fn Raw.mark(mut r: Raw) { if !r.deaf && !r.over && (try r.ws.send_ping(b"", [1, 2, 3, 4])) is .Ok(_) { r.owed += 1 } }
 
 /// Runs the relay and these clients until `done`. False when that takes ten seconds, which only a failure does.
 priv fn until(mut relay: RelayServer, mut all: Vec<Raw>, done: |RelayServer, Vec<Raw>| -> bool) -> bool
@@ -102,7 +103,7 @@ priv fn until(mut relay: RelayServer, mut all: Vec<Raw>, done: |RelayServer, Vec
     false
 }
 
-priv fn is_settled(all: Vec<Raw>) -> bool {
+fn is_settled(all: Vec<Raw>) -> bool {
     for r in all.view_linear() { if !r.over && !r.deaf && (!r.asked || r.owed > 0) { return false } }
     true
 }
@@ -129,16 +130,16 @@ priv fn run(mut relay: RelayServer, mut all: Vec<Raw>) needs { bquic.native.Nati
     }
 }
 
-priv fn Raw.put(mut r: Raw, message: std.bytes.Bytes) fails { http.WsError } { r.ws.send_binary(message.view_of(), [1, 2, 3, 4])? }
+fn Raw.put(mut r: Raw, message: std.bytes.Bytes) fails { http.WsError } { r.ws.send_binary(message.view_of(), [1, 2, 3, 4])? }
 
 /// Everything heard since the last time.
-priv fn Raw.news(mut r: Raw) -> Vec<iroh.RelayFrame> {
+fn Raw.news(mut r: Raw) -> Vec<iroh.RelayFrame> {
     r.packets.clear()
     std.mem.replace(mut r.heard, [])
 }
 
 /// Answers the challenge as `seed`, for a relay at `url`.
-priv fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Error, std.NotFound } {
+fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Error, std.NotFound } {
     let news = r.news()
     let .Some(.Challenge(challenge)) = news.get_cloned(0) else { fail std.NotFound {} }
     let key = iroh.SecretKey.from_bytes([seed; 32])
@@ -148,7 +149,7 @@ priv fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Er
     r.put(message)?
 }
 
-priv fn raw_close_all(move all: Vec<Raw>) needs { bquic.native.Native, std.sys.Net } { std.Vec.drain_with(move all) { move r => raw_close(move r) } }
+fn raw_close_all(move all: Vec<Raw>) needs { bquic.native.Native, std.sys.Net } { std.Vec.drain_with(move all) { move r => raw_close(move r) } }
 
 /// Clients of these seeds, all logged in.
 priv fn guests(mut relay: RelayServer, seeds: Vec<u8>, token: Option<str>) -> Vec<Raw>
@@ -166,15 +167,15 @@ priv fn guests(mut relay: RelayServer, seeds: Vec<u8>, token: Option<str>) -> Ve
     all
 }
 
-priv fn plain() -> RelayServerConfig { RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) } }
+fn plain() -> RelayServerConfig { RelayServerConfig { listen: std.sys.SocketAddr.localhost(0) } }
 
-priv fn packet_to(seed: u8, text: str) -> std.bytes.Bytes {
+fn packet_to(seed: u8, text: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     iroh.push_packet(mut out, id_of(seed).to_bytes(), 0, std.bytes.of_str(text))
     out
 }
 
-priv fn is_packet_from(f: iroh.RelayFrame, seed: u8) -> bool { f is .Packets { from, .. } && from == id_of(seed).to_bytes() }
+fn is_packet_from(f: iroh.RelayFrame, seed: u8) -> bool { f is .Packets { from, .. } && from == id_of(seed).to_bytes() }
 
 /// What an HTTP client that sends `request` gets back, up to the first frame when it is an upgrade. The `rest` goes
 /// out once the relay has the request, and has not answered it.
@@ -449,7 +450,7 @@ test "a relay answers what is not a client in plain HTTP" {
 }
 
 /// Everybody may stay until somebody posts "out". Every answer is large.
-priv layer Moody: Admission {
+layer Moody: Admission {
     let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer unwarp(move state)
     fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {}
@@ -512,7 +513,7 @@ priv fn serve(tls: bool, up: std.sync.Channel<Up>, stop: std.sync.Atomic<bool>)
     while !stop.load(.Acquire) { if (try relay.step(20)) is .Err(_) { return } }
 }
 
-priv fn https() -> RelayServerConfig needs { std.sys.Fs } {
+fn https() -> RelayServerConfig needs { std.sys.Fs } {
     let config = plain()
     let chain = "${std.sys.Fs.read_text("$TESTDATA/cert.pem") ?? ""}\n${std.sys.Fs.read_text("$TESTDATA/ca.pem") ?? ""}"
     config.cert = .Some(RelayCert { chain: std.bytes.Bytes.from_vec(std.bytes.of_str(chain)), key: std.bytes.Bytes.from_vec(std.sys.Fs.read("$TESTDATA/key.pem") ?? []) })

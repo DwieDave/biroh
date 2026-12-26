@@ -7,9 +7,9 @@ priv const PROVE_NS: u64 = 10 * SECOND
 /// How long a client that was turned away has to read why.
 priv const LEAVE_NS: u64 = 2 * SECOND
 /// A client that says nothing for this long is asked whether it is there.
-priv const ASK_NS: u64 = 15 * SECOND
+const ASK_NS: u64 = 15 * SECOND
 /// And let go when it stays silent up to here.
-priv const LOST_NS: u64 = 30 * SECOND
+const LOST_NS: u64 = 30 * SECOND
 priv const HEAD_MAX: u64 = 16_384
 /// The largest body of a request that `Admission.answer` gets.
 priv const BODY_MAX: u64 = 131_072
@@ -23,7 +23,7 @@ const MAX_WAITING: u64 = 256
 /// Of these, those of one host. Behind a proxy on this machine all are one host, so it does not count there.
 const MAX_OF_HOST: u64 = 32
 /// How many connections one id may have. One more ends its oldest.
-priv const MAX_OF_ID: u64 = 4
+const MAX_OF_ID: u64 = 4
 
 /// How many connections are read before what they said is done, 64 kB each.
 priv const AT_ONCE: u64 = 16
@@ -118,9 +118,16 @@ pub struct RelayServerConfig {
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Asking, Proving, In, Leaving }
+enum Phase {
+    Asking
+    Proving
+    /// Has proven its id, and is about to go from the door of `run` to a worker.
+    Moving
+    In
+    Leaving
+}
 
-priv linear struct Guest {
+linear struct Guest {
     /// Its token at the poller.
     n: u64,
     fd: std.os.Fd,
@@ -153,6 +160,8 @@ priv linear struct Guest {
     lent: bool,
     /// The connections it sent packets to. They hear when it leaves.
     told: Set<u64>,
+    /// The same at a worker.
+    seats: Set<Seat>,
 }
 
 pub linear struct RelayServer {
@@ -177,6 +186,11 @@ pub linear struct RelayServer {
     priv tick: u64,
     /// The bytes that came in the round before, which says how many threads the next is worth.
     priv came: u64,
+    /// It is the door of a `run`: who has proven an id waits in `moving` for a worker.
+    crewed: bool,
+    moving: Vec<u64>,
+    /// How many requests `Admission.answer` got. Each may have changed who belongs here.
+    pages: u64,
 }
 
 pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
@@ -211,7 +225,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     RelayServer {
         addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
-        fresh: [], next: 2, tick: 0, came: 0,
+        fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [], pages: 0,
     }
 }
 
@@ -270,15 +284,15 @@ pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.s
 
 /// Why a client is let go. Nobody is told: it hung up, or broke the rules.
 @derive(Copy)
-priv struct Over {}
+struct Over {}
 
-priv fn key_of(id: [u8; 32]) -> Vec<u8> {
+fn key_of(id: [u8; 32]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(32)
     out.push_bytes(id)
     out
 }
 
-priv fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net } {
+fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net } {
     let Guest { fd, tls, .. } = move g
     std.Vec.drain_with(move tls) { move pipe => pipe.close() }
     std.sys.Net.close_quiet(move fd)
@@ -334,7 +348,7 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) ne
     let g = Guest {
         n, fd: move fd, host, tls: move tls, phase: .Asking, due: now + PROVE_NS, heard: now, asked: 0, challenge: [0u8; 16], token: .None, id: [0u8; 32], who: .None,
         rx: std.bytes.Bytes.new(), scanned: 0, part: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        wants_room: false, fresh: false, lent: false, told: Set.new(),
+        wants_room: false, fresh: false, lent: false, told: Set.new(), seats: Set.new(),
     }
     if !ok {
         let_go(move g)
@@ -345,18 +359,22 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) ne
     s.guests.push_linear(move g)
 }
 
+/// Takes the guest at `i` out, connection and all. The last one gets its place.
+fn lift(mut poller: std.sys.Poller, mut guests: Vec<Guest>, mut at: Map<u64, u64>, i: u64) -> Guest needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+    std.sys.Poll.deregister_fd(mut poller, guests[i].fd.borrow()) ?? ()
+    let g = guests.swap_remove(i)?
+    let _ = at.remove(g.n)
+    if i < guests.len_linear() { at.insert(guests[i].n, i) }
+    move g
+}
+
 priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let n = s.guests[i].n
     let id = s.guests[i].id
     let was_in = s.guests[i].phase == .In
     let told = std.mem.replace(mut s.guests[i].told, Set.new())
-    std.sys.Poll.deregister_fd(mut s.poller, s.guests[i].fd.borrow()) ?? ()
-    let last = s.guests.len_linear() - 1
-    let popped = try s.guests.pop_linear()
-    let .Ok(tail) = move popped else { return }
-    let _ = s.at.remove(n)
-    if i != last { s.at.insert(tail.n, i) }
-    let_go(if i == last { tail } else { std.mem.replace(mut s.guests[i], move tail) })
+    let g = lift(mut s.poller, mut s.guests, mut s.at, i) catch { std.NotFound {} => { return } }
+    let_go(move g)
     if !was_in { return }
     let key = key_of(id)
     let left = (s.who.get_cloned(key) ?? []).filter { x => x != n }
@@ -391,13 +409,12 @@ priv fn RelayServer.refresh(mut s: RelayServer, i: u64) {
 
 /// Queues a frame, unless too much waits already.
 priv fn RelayServer.queue_frame(mut s: RelayServer, i: u64, opcode: u8, payload: [u8]) {
-    let waiting = s.guests[i].tx.len() + s.guests[i].sealed.len() - s.guests[i].sealed_at
-    if waiting + payload.len() > s.queue { return }
+    if s.guests[i].waiting() + payload.len() > s.queue { return }
     http.ws_encode_frame_into(mut s.guests[i].tx, true, opcode, payload, .None)
     s.refresh(i)
 }
 
-priv fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
+fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
 
 /// Deadlines, pings, who has to go, and a listener that had to pause.
 priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
@@ -506,25 +523,29 @@ priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { std.sys.R
 /// Sends what waits for these clients, as far as their sockets take it.
 fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let bytes: u64 = 0
-    for n in who { if s.at.lookup(n) is .Some(i) { bytes += s.guests[i].tx.len() + s.guests[i].sealed.len() - s.guests[i].sealed_at } }
+    for n in who { if s.at.lookup(n) is .Some(i) { bytes += s.guests[i].waiting() } }
     let works = s.lend(who, true)
     each(works.view_linear(), s.guests.view_linear(), s.hands(bytes, works.len_linear()))
     let gone: Vec<u64> = []
     std.Vec.drain_with(move works) { move m =>
-        let (n, i, at, over) = s.take_back(move m)
-        if over || !s.wait_for_room(i, at < s.guests[i].sealed.len()) { gone.push(n) }
+        let (n, i, _, over) = s.take_back(move m)
+        if over || !s.guests[i].wait_for_room(mut s.poller) { gone.push(n) }
     }
     for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
 }
 
-/// Has the poller say when `i`'s socket takes more, if something waits for it. False if it cannot.
-priv fn RelayServer.wait_for_room(mut s: RelayServer, i: u64, wants: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if s.guests[i].phase == .Leaving && !wants { std.sys.Net.shutdown_write(s.guests[i].fd) ?? () }
-    if wants == s.guests[i].wants_room { return true }
-    s.guests[i].wants_room = wants
+/// Has the poller say when its socket takes more, if something waits for it. False if it cannot.
+fn Guest.wait_for_room(mut g: Guest, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let wants = g.sealed_at < g.sealed.len()
+    if g.phase == .Leaving && !wants { std.sys.Net.shutdown_write(g.fd) ?? () }
+    if wants == g.wants_room { return true }
+    g.wants_room = wants
     let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-    (try std.sys.Poll.modify_fd(mut s.poller, s.guests[i].fd.borrow(), std.sys.Token { raw: s.guests[i].n }, interest)).is_ok()
+    (try std.sys.Poll.modify_fd(mut poller, g.fd.borrow(), std.sys.Token { raw: g.n }, interest)).is_ok()
 }
+
+/// What waits for it.
+fn Guest.waiting(g: Guest) -> u64 { g.tx.len() + g.sealed.len() - g.sealed_at }
 
 /// Has `threads` do these.
 fn each(works: [std.sync.Mutex<Work>], guests: [Guest], threads: u64) needs { bquic.native.Native, std.sys.Net, std.tasks.Tasks } {
@@ -542,48 +563,51 @@ priv fn take_works(works: [std.sync.Mutex<Work>], guests: [Guest], next: std.syn
 }
 
 priv fn Work.read(mut w: Work, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } {
+    let (n, over) = take_in(fd, mut w.tls, mut w.to, w.deaf)
+    w.at = n
+    w.over = over
+}
+
+priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } { w.over = give_out(fd, mut w.tls, mut w.from, mut w.to, mut w.at) }
+
+fn Guest.take_in(mut g: Guest) -> (u64, bool) needs { bquic.native.Native, std.sys.Net } { take_in(g.fd, mut g.tls, mut g.rx, false) }
+
+fn Guest.give_out(mut g: Guest) -> bool needs { bquic.native.Native, std.sys.Net } { give_out(g.fd, mut g.tls, mut g.tx, mut g.sealed, mut g.sealed_at) }
+
+/// Up to 64 kB of what has come, opened into `to`: how much it was, and whether the client has to go. Of a `deaf` one nothing counts.
+fn take_in(fd: std.os.Fd, mut tls: Vec<bquic.TlsPipe>, mut to: std.bytes.Bytes, deaf: bool) -> (u64, bool) needs { bquic.native.Native, std.sys.Net } {
     let raw = std.bytes.Bytes.new()
-    let got = try std.sys.Net.recv_upto(fd, mut raw, 65_536)
-    match got {
-        .Ok(n) => {
-            w.at = n
-            w.over = n == 0
-        },
-        .Err(e) => { w.over = e.kind != .WouldBlock },
+    let n = std.sys.Net.recv_upto(fd, mut raw, 65_536) catch { e => { return (0, e.kind != .WouldBlock) } }
+    if n == 0 || deaf { return (n, n == 0) }
+    if tls.is_empty_linear() {
+        to.push_bytes(raw)
+        return (n, false)
     }
-    if w.at == 0 || w.deaf { return }
-    if w.tls.is_empty_linear() { w.to.push_bytes(raw) } else { w.over = (try w.tls[0].open(raw, mut w.to)) != .Ok(false) }
+    (n, (try tls[0].open(raw, mut to)) != .Ok(false))
 }
 
-priv fn Work.write(mut w: Work, fd: std.os.Fd) needs { bquic.native.Native, std.sys.Net } {
+/// Seals `from` into `sealed` and sends that, of which `at` bytes are gone already, as far as the socket takes it. True: the client has to go.
+fn give_out(fd: std.os.Fd, mut tls: Vec<bquic.TlsPipe>, mut from: std.bytes.Bytes, mut sealed: std.bytes.Bytes, mut at: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
+    let broken = false
     loop {
-        if w.at == w.to.len() {
-            w.at = 0
-            w.to = std.bytes.Bytes.new()
-            if !w.seal() { w.over = true }
-            if w.to.is_empty() { return }
+        if at == sealed.len() {
+            at = 0
+            sealed = std.bytes.Bytes.new()
+            if tls.is_empty_linear() { sealed = std.mem.replace(mut from, std.bytes.Bytes.new()) }
+            else {
+                match try tls[0].seal(from, mut sealed) {
+                    .Ok(n) => { if n == from.len() { from = std.bytes.Bytes.new() } else { from.consume(n) } },
+                    .Err(_) => { broken = true },
+                }
+            }
+            if sealed.is_empty() { return broken }
         }
-        let sent = try std.sys.Net.send_vectored2(fd, w.to.view_of()[w.at..w.to.len()], b"")
+        let sent = try std.sys.Net.send_vectored2(fd, sealed.view_of()[at..sealed.len()], b"")
         match sent {
-            .Ok(n) => { w.at += n },
-            .Err(e) => {
-                if e.kind != .WouldBlock { w.over = true }
-                return
-            },
+            .Ok(n) => { at += n },
+            .Err(e) => { return broken || e.kind != .WouldBlock },
         }
     }
-}
-
-/// Moves all that waits into `to`, which is empty.
-priv fn Work.seal(mut w: Work) -> bool needs { bquic.native.Native } {
-    if w.tls.is_empty_linear() {
-        w.to = std.mem.replace(mut w.from, std.bytes.Bytes.new())
-        return true
-    }
-    let sealed = try w.tls[0].seal(w.from, mut w.to)
-    let .Ok(n) = sealed else { return false }
-    if n == w.from.len() { w.from = std.bytes.Bytes.new() } else { w.from.consume(n) }
-    true
 }
 
 priv fn RelayServer.answer(mut s: RelayServer, i: u64, status: str, headers: str, now: u64) {
@@ -591,7 +615,7 @@ priv fn RelayServer.answer(mut s: RelayServer, i: u64, status: str, headers: str
     s.leave(i, now)
 }
 
-priv fn RelayServer.leave(mut s: RelayServer, i: u64, now: u64) {
+fn RelayServer.leave(mut s: RelayServer, i: u64, now: u64) {
     s.guests[i].phase = .Leaving
     s.guests[i].due = now + LEAVE_NS
     s.refresh(i)
@@ -611,6 +635,7 @@ priv fn RelayServer.read_page(mut s: RelayServer, i: u64, move rx: std.bytes.Byt
     s.guests[i].due = now + TAKE_NS
     // It may have changed who belongs here.
     s.tick = 0
+    s.pages += 1
 }
 
 priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
@@ -660,39 +685,46 @@ priv fn value_of(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str 
 
 priv fn RelayServer.read_frames(mut s: RelayServer, i: u64, now: u64) needs { Admission } fails { Over } {
     let at = 0
-    while s.guests[i].phase != .Leaving {
-        match http.ws_decode_frame(s.guests[i].rx.view_of()[at..s.guests[i].rx.len()], MESSAGE_MAX) {
-            .Incomplete => { break },
+    while s.guests[i].phase == .Proving || s.guests[i].phase == .In {
+        match s.guests[i].next_said(mut at)? {
+            .None => { break },
+            .Some(.Ping(payload)) => s.queue_frame(i, http.WS_OPCODE_PONG, payload),
+            .Some(.Message(message)) => s.take_message(i, move message, now)?,
+        }
+    }
+    s.guests[i].has_read(at)
+}
+
+/// What a client says in its WebSocket: a ping of that, or a message.
+enum Said { Ping(Vec<u8>), Message(Vec<u8>) }
+
+/// The next of what `rx` holds from `at` on, once it is there in full.
+fn Guest.next_said(mut g: Guest, mut at: u64) -> Option<Said> fails { Over } {
+    loop {
+        let frame = match http.ws_decode_frame(g.rx.view_of()[at..g.rx.len()], MESSAGE_MAX) {
+            .Incomplete => { return .None },
             .TooLarge { .. } | .Malformed => fail Over {},
             .Frame { frame, consumed } => {
                 at += consumed
-                s.take_frame(i, move frame, now)?
+                frame
             },
         }
+        if !frame.masked { fail Over {} }
+        let http.WsFrame { fin, opcode, payload, .. } = move frame
+        if opcode == http.WS_OPCODE_PING { return .Some(.Ping(move payload)) }
+        if opcode == http.WS_OPCODE_PONG { continue }
+        let begun = !g.part.is_empty()
+        // Text and closing end it, and so does a message out of order.
+        if opcode != (if begun { http.WS_OPCODE_CONTINUATION } else { http.WS_OPCODE_BINARY }) { fail Over {} }
+        if fin && !begun { return .Some(.Message(move payload)) }
+        if payload.is_empty() || g.part.len() + payload.len() > MESSAGE_MAX { fail Over {} }
+        g.part.push_bytes(payload)
+        if fin { return .Some(.Message(std.bytes.Bytes.into_vec(std.mem.replace(mut g.part, std.bytes.Bytes.new())))) }
     }
-    // Whoever is silent keeps no buffers.
-    if at == s.guests[i].rx.len() { s.guests[i].rx = std.bytes.Bytes.new() } else { s.guests[i].rx.consume(at) }
 }
 
-priv fn RelayServer.take_frame(mut s: RelayServer, i: u64, move frame: http.WsFrame, now: u64) needs { Admission } fails { Over } {
-    if !frame.masked { fail Over {} }
-    let http.WsFrame { fin, opcode, payload, .. } = move frame
-    if opcode == http.WS_OPCODE_PING {
-        s.queue_frame(i, http.WS_OPCODE_PONG, payload)
-        return
-    }
-    if opcode == http.WS_OPCODE_PONG { return }
-    let begun = !s.guests[i].part.is_empty()
-    // Text and closing end it, and so does a message out of order.
-    if opcode != (if begun { http.WS_OPCODE_CONTINUATION } else { http.WS_OPCODE_BINARY }) { fail Over {} }
-    if fin && !begun { return s.take_message(i, move payload, now)? }
-    if payload.is_empty() || s.guests[i].part.len() + payload.len() > MESSAGE_MAX { fail Over {} }
-    s.guests[i].part.push_bytes(payload)
-    if fin {
-        let whole = std.mem.replace(mut s.guests[i].part, std.bytes.Bytes.new())
-        s.take_message(i, std.bytes.Bytes.into_vec(move whole), now)?
-    }
-}
+/// `rx` is done with up to `at`. Whoever is silent keeps no buffers.
+fn Guest.has_read(mut g: Guest, at: u64) { if at == g.rx.len() { g.rx = std.bytes.Bytes.new() } else { g.rx.consume(at) } }
 
 priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u8>, now: u64) needs { Admission } fails { Over } {
     if s.guests[i].phase == .Proving { return s.log_in(i, message, now) }
@@ -725,6 +757,15 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
         iroh.push_denied(mut answer, refused.why)
         s.say(i, answer.view_of())
         s.leave(i, now)
+        return
+    }
+    if s.crewed {
+        // The rest is for `Hall.enter`.
+        s.guests[i].phase = .Moving
+        s.guests[i].token = .None
+        s.guests[i].id = id.to_bytes()
+        s.guests[i].who = .Some(id)
+        s.moving.push(s.guests[i].n)
         return
     }
     let all = s.who.get_cloned(key_of(id.to_bytes())) ?? []

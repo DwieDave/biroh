@@ -222,7 +222,7 @@ priv fn give(how: str, rounds: u64, config: iroh.Config) needs { iroh.Endpoint }
     iroh.Endpoint.close(at)?
 }
 
-priv fn relay(how: str) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error } {
+priv fn relay(how: str, args: Vec<str>) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error, std.Malformed, std.Overflow } {
     let config = iroh.live.RelayServerConfig { listen: std.sys.SocketAddr.localhost(45_000) }
     if how == "tls" {
         let chain = std.bytes.Bytes.new()
@@ -232,12 +232,15 @@ priv fn relay(how: str) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admis
     }
     let r = iroh.live.RelayServer.bind(config)?
     defer r.close()
+    let threads = std.tasks.Tasks.width()
+    for a in args { if a.starts_with("threads=") { threads = std.num.parse_u64(a[8..])? } }
+    if threads > 0 { r.run(threads)? }
     while true { r.step(1_000)? }
 }
 
-priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, bquic.native.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, bquic.Error, std.sys.IoError } {
+priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, bquic.native.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     match what {
-        "relay" => relay(how)?,
+        "relay" => relay(how, args)?,
         "take" | "keys" => listen(what, how, args, config)?,
         "give" => give(how, 6, config)?,
         _ => {
@@ -253,7 +256,7 @@ priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { st
 /// `take` and `keys` with `work` after that wait on a poller of their own. `take`, `keys` and `give` with `1452` after that send and
 /// accept no packet longer than Ethernet carries, as iroh does; with `bbr` they use that instead of CUBIC, and with
 /// `window=BYTES` a stream's window grows up to that. `keys` with `long` has 12 seconds beside the stream, and `take` with
-/// `pauses` stops reading for 3 of them.
+/// `pauses` stops reading for 3 of them. `relay` has a thread for each core, or `threads=N`, or with 0 calls `step` in one.
 pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let ids: Vec<iroh.EndpointId> = []
     for byte in [1u8, 2u8] {
