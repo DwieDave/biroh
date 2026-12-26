@@ -2,6 +2,12 @@
 
 ## 0.3.0
 
+**Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s with a long queue, a message sent during a transfer came back after 456 ms in the median, with v0.2.2 after 107. The slowest took 569 ms instead of 283. The transfer itself is 4 % faster. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
+
+```blood
+iroh.Config { alpns: ["example/1"], congestion: .Bbr }
+```
+
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 
 New:
@@ -15,10 +21,6 @@ New:
 - `stats`, `paths` and `relays` tell how a connection, each of its paths and each relay is doing.
 - More to set, for all connections or for one that is up: see [settings](connections.md#settings).
 - `export_key`, `add_address`, `set_alpns`. `close_conn` also gives up a dial.
-
-What is different without any change of yours:
-
-- **The default for `congestion` is `.Cubic`,** as in iroh, and no longer `.Bbr`. Short messages beside a large transfer then wait longer on a slow line. Whoever wants 0.2's way sets `congestion: .Bbr`, see [what it trades](connections.md#speed-settings).
 
 What a program written for 0.2 has to change:
 
