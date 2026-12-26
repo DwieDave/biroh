@@ -2,6 +2,8 @@
 
 biroh beside iroh 1.7.0, each with its defaults.
 
+**Every number on this page is from biroh 0.2, whose QUIC was ngtcp2.** 0.3 has [bquic](https://github.com/DwieDave/bquic) instead, with a BBR and a CUBIC of its own.
+
 - **Where:** one Mac talking to itself, an Apple M5 Pro (18 cores) with macOS 26.7.3 and Blood 0.0.23, other work stopped. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
 - **When:** 25 December 2026, at commit `09278f8`, shortly before v0.2.0. No later commit up to v0.2.1 changes what these rows measure. v0.2.2 changed ngtcp2. BBR was no slower with that change on any of the three lines, in five runs or more on each.
 - **How:** a cell is the median of six rounds, with the lowest and the highest. Every value comes from newly started processes, ours and iroh's take turns, and each round another one begins. What lies within 10 % reads as "level".
@@ -184,18 +186,20 @@ This is one rate and one delay, with only two connections on every line. Every v
 
 ### The same over sockets
 
-Two connections over real sockets and the program that delays, with the same rate, delay and queues and the default window. The share of the second from 15 seconds on, in %:
+Two connections over real sockets and the program that delays, with the same rate, delay and queues and the default window. The share of the second from 15 seconds on, in %.
 
-| queue | the first | who joins | share | starts |
-|--:|---|---|--:|--:|
-| 0.25 MB | our BBR | CUBIC | 18 (16 to 22) | 26 |
-| 0.25 MB | our BBR, v0.2.2's ngtcp2 | CUBIC | 19 (15 to 22) | 12 |
-| 0.25 MB | our BBR | iroh | 20 (15 to 26) | 14 |
-| 0.25 MB | CUBIC | BBR | 80 (79 to 83) | 14 |
-| 0.25 MB | CUBIC | CUBIC | 45 (31 to 70) | 14 |
-| 2.5 MB | our BBR | iroh | 50 (50 to 50) | 18 |
-| 2.5 MB | BBR | BBR | 11 to 19 in 46 starts, 42 and 50 in two | 48 |
-| 2.5 MB | BBR, v0.2.2's ngtcp2 | BBR | 34 to 49 | 24 |
+**Measured with biroh 0.2, whose QUIC was ngtcp2.** Not measured again with bquic. Up to v0.2.1 ngtcp2 lacked a [change of ours](https://github.com/DwieDave/biroh/blob/v0.2.2/vendor/quic/README.md#the-c-libraries) that v0.2.2 has.
+
+| biroh | queue | the first | who joins | share | starts |
+|---|--:|---|---|--:|--:|
+| v0.2.1 | 0.25 MB | our BBR | CUBIC | 18 (16 to 22) | 26 |
+| v0.2.2 | 0.25 MB | our BBR | CUBIC | 19 (15 to 22) | 12 |
+| v0.2.1 | 0.25 MB | our BBR | iroh | 20 (15 to 26) | 14 |
+| v0.2.1 | 0.25 MB | CUBIC | BBR | 80 (79 to 83) | 14 |
+| v0.2.1 | 0.25 MB | CUBIC | CUBIC | 45 (31 to 70) | 14 |
+| v0.2.1 | 2.5 MB | our BBR | iroh | 50 (50 to 50) | 18 |
+| v0.2.1 | 2.5 MB | BBR | BBR | 11 to 19 in 46 starts, 42 and 50 in two | 48 |
+| v0.2.2 | 2.5 MB | BBR | BBR | 34 to 49 | 24 |
 
 Every start is in [`beside-line.json`](../pkg/iroh/speed/beside-line.json).
 

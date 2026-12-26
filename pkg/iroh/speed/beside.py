@@ -6,7 +6,7 @@ It needs `blood build iroh_speed.main -o target/iroh_speed`, no network, and abo
 
 Every single value goes to target/beside.json. With a FILE, such as beside.json here, it only prints the table of that one.
 
-The line is made up: 100 Mbit/s, 20 ms each way. The random numbers in ngtcp2 differ each time, so the worst start does too."""
+The line is made up: 100 Mbit/s, 20 ms each way. The random numbers in BBR differ each time, so the worst start does too."""
 import json, os, statistics, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
