@@ -25,9 +25,9 @@ In `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.1", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "quic", source: .Git { url: "https://github.com/DwieDave/blood-iroh.git", tag: "v0.2.2", path: "vendor/quic" }, caps: [.Clock, .Fs, .Net], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -166,6 +166,15 @@ iroh.Relay {
 - **It speaks version 3 of the relay protocol only,** which iroh has from 1.6 on. One thread decides everything; under load up to three more read, decrypt, encrypt and write. A renewed certificate needs a restart.
 
 Beside it, in a task of its own and with the same certificate, `iroh.live.DiscoveryServer` tells endpoints their public address over UDP. Without it two endpoints behind different NATs stay on the relay.
+
+## Changes since 0.2.1
+
+Nothing to do for whoever uses it, except on Linux arm64: whoever has built the C libraries there has to run `vendor/quic/native.sh` again, since ngtcp2 has changed.
+
+- Two of our own connections with BBR share a line whose queue is deep. On a real line the second one gets 34 to 49 % of it, where before it got 11 to 19 in 46 of 48 starts. That is the third change in [`ngtcp2.patch`](vendor/quic/README.md#the-c-libraries). A connection alone is as fast as before.
+- It is now measured [how connections share a line](#beside-another-connection), simulated and on a real one, and what stays unfair: where the queue is short, BBR takes four fifths of the line from a CUBIC connection.
+- `iroh.Config.congestion: .Cubic` is measured on the three lines as well, see [the comparison](#benchmarks). BBR stays the default.
+- [`vendor/quic/README.md`](vendor/quic/README.md#the-c-libraries) says how new C libraries for Linux get into this repository: CI builds and tests them, and somebody commits them by hand.
 
 ## Changes since 0.2.0
 
