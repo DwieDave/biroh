@@ -1,0 +1,92 @@
+/// What an endpoint tells about the network, its peers and itself.
+namespace iroh.live
+
+fn End.frames(e: End, i: u64) -> Vec<iroh.FrameCount> needs { bquic.native.Native } {
+    let q = e.lines.view_linear()[i].quic.stats()
+    let (a, b) = (q.frames_sent, q.frames_recv)
+    let all: Vec<iroh.FrameCount> = []
+    for (name, sent, received) in [
+        ("path_acks", a.path_acks, b.path_acks),
+        ("acks", a.acks, b.acks),
+        ("crypto", a.crypto, b.crypto),
+        ("connection_close", a.connection_close, b.connection_close),
+        ("data_blocked", a.data_blocked, b.data_blocked),
+        ("datagram", a.datagram, b.datagram),
+        ("handshake_done", a.handshake_done, b.handshake_done),
+        ("max_data", a.max_data, b.max_data),
+        ("max_stream_data", a.max_stream_data, b.max_stream_data),
+        ("max_streams_bidi", a.max_streams_bidi, b.max_streams_bidi),
+        ("max_streams_uni", a.max_streams_uni, b.max_streams_uni),
+        ("new_connection_id", a.new_connection_id, b.new_connection_id),
+        ("path_new_connection_id", a.path_new_connection_id, b.path_new_connection_id),
+        ("new_token", a.new_token, b.new_token),
+        ("path_challenge", a.path_challenge, b.path_challenge),
+        ("path_response", a.path_response, b.path_response),
+        ("ping", a.ping, b.ping),
+        ("reset_stream", a.reset_stream, b.reset_stream),
+        ("retire_connection_id", a.retire_connection_id, b.retire_connection_id),
+        ("path_retire_connection_id", a.path_retire_connection_id, b.path_retire_connection_id),
+        ("stream_data_blocked", a.stream_data_blocked, b.stream_data_blocked),
+        ("streams_blocked_bidi", a.streams_blocked_bidi, b.streams_blocked_bidi),
+        ("streams_blocked_uni", a.streams_blocked_uni, b.streams_blocked_uni),
+        ("stop_sending", a.stop_sending, b.stop_sending),
+        ("stream", a.stream, b.stream),
+        ("observed_addr", a.observed_addr, b.observed_addr),
+        ("path_abandon", a.path_abandon, b.path_abandon),
+        ("path_status_available", a.path_status_available, b.path_status_available),
+        ("path_status_backup", a.path_status_backup, b.path_status_backup),
+        ("max_path_id", a.max_path_id, b.max_path_id),
+        ("paths_blocked", a.paths_blocked, b.paths_blocked),
+        ("path_cids_blocked", a.path_cids_blocked, b.path_cids_blocked),
+        ("add_address", a.add_address, b.add_address),
+        ("reach_out", a.reach_out, b.reach_out),
+        ("remove_address", a.remove_address, b.remove_address),
+    ] { all.push(iroh.FrameCount { name: name.clone(), sent, received }) }
+    all
+}
+
+/// What is known of the network. The rest comes with whoever finds it out.
+fn End.report(e: End) -> iroh.NetReport {
+    let r = iroh.NetReport { udp_v4: false, udp_v6: false, public_v4: .None, public_v6: .None, varies: .None, mapped: .None, captive: .None, relays: e.relays() }
+    for s in e.socks.view_linear() {
+        let .Some(at) = s.seen else { continue }
+        if at.is_v4() {
+            r.udp_v4 = true
+            r.public_v4 = .Some(at)
+        } else {
+            r.udp_v6 = true
+            r.public_v6 = .Some(at)
+        }
+    }
+    // Whoever has a direct path has UDP, whether anybody told us our address or not.
+    for l in e.lines.view_linear() { if l.up && l.route is .Direct(at) { if at.is_v4() { r.udp_v4 = true } else { r.udp_v6 = true } } }
+    r
+}
+
+/// Every address of `id` that a connection or a dial has to do with.
+fn End.peer(e: End, id: iroh.EndpointId) -> Option<iroh.PeerStatus> needs { bquic.native.Native } {
+    let all: Vec<iroh.PeerAddress> = []
+    let known = e.dials.any({ d => d.peer == id }) || e.seeks.any({ s => s.peer == id })
+    for l in e.lines.view_linear() {
+        if l.peer != .Some(id) { continue }
+        known = true
+        let relay = made_up(l.raw)
+        let relayed = false
+        for p in l.quic.paths() {
+            if p.remote == relay { relayed = p.in_use && l.up } else if l.wide == .None { note_address(mut all, .Some(p.remote), .None, p.in_use && l.up) }
+        }
+        for a in l.wide ?? [] { note_address(mut all, .Some(a), .None, false) }
+        if e.link(l.via) is .Some(k) { note_address(mut all, .None, .Some(e.links.view_linear()[k].text.clone()), relayed) }
+    }
+    if known { .Some(iroh.PeerStatus { id, addresses: all }) } else { .None }
+}
+
+priv fn note_address(mut all: Vec<iroh.PeerAddress>, direct: Option<std.sys.SocketAddr>, relay: Option<str>, in_use: bool) {
+    if all.find_index({ a => a.direct == direct && a.relay == relay }) is .Some(k) { if in_use { all[k].in_use = true } } else { all.push(iroh.PeerAddress { direct, relay: relay.clone(), in_use, source: "" }) }
+}
+
+fn End.count_direct(mut e: End, i: u64) {
+    if !e.lines[i].up || e.lines[i].was_direct || e.lines[i].route == .Relayed { return }
+    e.lines[i].was_direct = true
+    e.counts.direct += 1
+}

@@ -237,3 +237,18 @@ test "a one-way stream has one writer, and messages stay whole" {
         assert Endpoint.send_datagram(ours, "four", false)? && Endpoint.next(b, 0)? == .Some(Event.Datagram { conn: theirs })
     }
 }
+
+test "a known peer's early dial tells both sides, and a dial names several protocols" {
+    provide { std.sys.Host, Endpoint.Test } {
+        let (a, b) = (bound(0x33, Config { alpns: ["one/1"], listen: [std.sys.SocketAddr.localhost(0)] })?, bound(0x77, Config { alpns: ["one/1", "two/1"], listen: [std.sys.SocketAddr.localhost(0)], take_early: true })?)
+        let to = Endpoint.address(b)?
+        let first = Endpoint.connect_with(a, to, Dial { alpns: ["no/1", "two/1"], early: true })?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn, alpn: "two/1", .. }) && conn == first && Endpoint.next(a, 0)? == .None
+        assert Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        let again = Endpoint.connect_with(a, to, Dial { alpns: ["one/1"], early: true })?
+        assert Endpoint.next(a, 0)? == .Some(.EarlyOver { conn: again, taken: true }) && Endpoint.next(a, 0)? is .Some(.Connected { .. })
+        assert Endpoint.next(b, 0)? is .Some(.Early { .. }) && Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        assert Endpoint.counters(a)?.dialled == 2 && Endpoint.counters(b)?.accepted == 2 && Endpoint.peer(a, to.id)? is .Some(_)
+        assert (try Endpoint.connect_with(a, to, Dial { alpns: ["one/1"], settings: .Some(LineSettings { idle_ms: 1 }) })) is .Err(.Invalid { .. })
+    }
+}

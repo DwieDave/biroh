@@ -16,17 +16,12 @@ priv const KEEP_NS: u64 = 60 * SECOND
 priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now: u64) -> iroh.Conn
     needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
-    if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
-    errdefer e.drop_ways(raw)
-    e.add_ways(raw, to, alpn, now)?
-    e.seek(raw, to.id, alpn, now)
-    e.lose_dial(raw, "no way to reach it from here")
-    iroh.Conn { raw }
+    end_connect_with(mut e, to, iroh.Dial { alpns: [alpn.clone()] }, raw, now)?
 }
 
 /// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
 fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    if e.early_dial(raw) is .Some(i) { return e.widen_early(i, to, now)? }
     let ways: Vec<Route> = []
     let had: u64 = 0
     for l in e.lines.view_linear() { if l.raw == raw { had += 1 } }
@@ -66,7 +61,7 @@ fn End.start(mut e: End, peer: iroh.EndpointId, ways: Vec<Route>, via: u64, alpn
 {
     let seed = e.key.to_bytes()
     defer std.crypto.Wipe.wipe_in_place(mut seed)
-    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, [alpn.clone()], e.exchange), peer.to_bytes()) catch { q => fail of_quic(q) }
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, if e.plan(raw) is .Some(p) { p.alpns } else { [alpn.clone()] }, e.exchange), peer.to_bytes()) catch { q => fail of_quic(q) }
     defer tls.close()
     for way in ways { e.dial(tls, peer, way, via, alpn, raw, now)? }
 }
@@ -80,7 +75,7 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?
-    let c = bquic.Connection.client_with_tls(tls, "", e.transport, near, far, now) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_with_tls(tls, "", if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }, near, far, now) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch,
@@ -120,13 +115,17 @@ fn End.end_ways(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, 
 }
 
 /// Whether some way of the dial `raw` may still get there, or did.
-fn End.has_way(e: End, raw: u64) -> bool { e.lines.view_linear().any({ l => l.raw == raw }) || e.dials.any({ d => d.raw == raw }) }
+fn End.has_way(e: End, raw: u64) -> bool { e.lines.view_linear().any({ l => l.raw == raw && (l.via != 0 || (l.wide ?? [made_up(0)]).len() > 0) }) || e.dials.any({ d => d.raw == raw }) }
 
 /// Whether the dial `raw` is not over: it has a way, or somebody may still name one.
 fn End.is_trying(e: End, raw: u64) -> bool { e.has_way(raw) || e.seeks.any({ s => s.raw == raw }) }
 
 /// Tells the app that nothing came of the dial `raw`, unless something still may.
-fn End.lose_dial(mut e: End, raw: u64, why: str) { if !e.is_trying(raw) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: why.clone() } }) } }
+fn End.lose_dial(mut e: End, raw: u64, why: str) {
+    if e.is_trying(raw) { return }
+    e.counts.failed += 1
+    e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: why.clone() } })
+}
 
 /// The link to the relay a peer names, which is opened if need be. 0 when that is not for us.
 fn End.link_to(mut e: End, relay: str, now: u64) -> u64 needs { bquic.native.Native } fails { iroh.Error } {
@@ -225,5 +224,6 @@ fn End.end_dial(mut e: End, raw: u64, now: u64) -> bool needs { bquic.native.Nat
 fn End.drop_ways(mut e: End, raw: u64) needs { bquic.native.Native } {
     e.dials.retain() { d => d.raw != raw }
     e.seeks.retain() { s => s.raw != raw }
+    e.plans.retain() { p => p.raw != raw }
     while e.lines.view_linear().find_index({ l => l.raw == raw && !l.up }) is .Some(i) { e.drop_line(i, .None) }
 }

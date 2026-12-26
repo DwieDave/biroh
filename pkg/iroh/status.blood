@@ -115,6 +115,14 @@ pub struct PeerStatus {
     pub addresses: Vec<PeerAddress>
 }
 
+/// How many QUIC frames of one kind went and came. `name` is the RFC's word in small letters, such as `path_acks` or `max_data`.
+@derive(Eq, Show)
+pub struct FrameCount {
+    pub name: str
+    pub sent: u64
+    pub received: u64
+}
+
 /// Numbers that only go up.
 @derive(Copy, Eq, Show)
 pub struct Counters {

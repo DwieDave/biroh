@@ -1,0 +1,117 @@
+/// Dials with settings of their own, and dials that send before the handshake is over (0-RTT).
+///
+/// What is sent early is in one QUIC connection, so such a dial has only one, unlike others: its packets go to every address of the peer
+/// at once, and it stays where the answer comes from. The peer takes the copies for what they are.
+namespace iroh.live
+
+/// What the dial `raw` was told, for as long as it is no connection.
+struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig }
+
+/// For one more connection to `peer` that speaks `alpn`. Whoever has it can pretend to be us until the handshake is over.
+struct Ticket { peer: iroh.EndpointId, alpn: str, secret: std.bytes.Bytes }
+
+fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64, now: u64) -> iroh.Conn
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
+{
+    let settings = e.transport.clone()
+    if how.settings is .Some(s) {
+        let config = s.config(how.alpns, e.transport.max_udp_payload_size)
+        config.check()?
+        settings = transport(config)
+    } else { iroh.check_alpns(how.alpns)? }
+    if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
+    if to.relay == .None && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
+    errdefer e.drop_ways(raw)
+    e.counts.dialled += 1
+    e.plans.push(Plan { raw, alpns: how.alpns.clone(), transport: settings })
+    if how.early && e.take_ticket(to.id, how.alpns) is .Some(t) { e.start_early(t, raw, now)? }
+    let alpn = how.alpns[0].clone()
+    e.add_ways(raw, to, alpn, now)?
+    e.seek(raw, to.id, alpn, now)
+    e.lose_dial(raw, "no way to reach it from here")
+    iroh.Conn { raw }
+}
+
+fn End.plan(e: End, raw: u64) -> Option<Plan> { if e.plans.find_index({ p => p.raw == raw }) is .Some(k) { .Some(e.plans[k].clone()) } else { .None } }
+
+/// The newest ticket for `peer` and the first of `alpns` that has one.
+priv fn End.take_ticket(mut e: End, peer: iroh.EndpointId, alpns: Vec<str>) -> Option<Ticket> {
+    for a in alpns {
+        let k = e.tickets.len()
+        while k > 0 {
+            k -= 1
+            if e.tickets[k].peer == peer && e.tickets[k].alpn == a { return e.tickets.try_remove(k) }
+        }
+    }
+    .None
+}
+
+/// Keeps the tickets that the peer of line `i` gave us. The oldest go when there are too many.
+fn End.keep_tickets(mut e: End, i: u64) needs { bquic.native.Native } {
+    while move e.lines[i].quic.next_ticket() is .Some(secret) {
+        let .Some(peer) = e.lines[i].peer else { return }
+        if e.most_tickets == 0 { continue }
+        if e.tickets.len() >= e.most_tickets { let _ = e.tickets.try_remove(0) }
+        e.tickets.push(Ticket { peer, alpn: e.lines[i].quic.negotiated_alpn() ?? "", secret: move secret })
+    }
+}
+
+/// Begins the one connection of an early dial. It has no way yet: `widen_early` gives it some.
+priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) needs { bquic.native.Native, std.sys.Random } fails { iroh.Error } {
+    let .Some(plan) = e.plan(raw) else { return }
+    let seed = e.key.to_bytes()
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, plan.alpns, e.exchange), t.peer.to_bytes()) catch { q => fail of_quic(q) }
+    defer tls.close()
+    let punch = punch_new(false)?
+    let c = bquic.Connection.client_with_ticket(tls, "", plan.transport, made_up(0), made_up(raw), now, t.secret) catch { q => fail of_quic(q) }
+    let early = c.can_send_early()
+    e.lines.push_linear(Line {
+        raw, quic: move c, peer: .Some(t.peer), route: .Relayed, via: 0, near: made_up(0), incoming: false, proven: false, up: false, alpn: t.alpn.clone(),
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, early, wide: .Some([]),
+    })
+    let i = e.lines.len_linear() - 1
+    e.lines[i].cids = e.lines[i].quic.local_scids()
+}
+
+/// The early dial `raw`, while nobody has answered it.
+fn End.early_dial(e: End, raw: u64) -> Option<u64> { e.lines.view_linear().find_index({ l => l.raw == raw && l.wide is .Some(_) }) }
+
+/// More addresses for the early dial `i`.
+fn End.widen_early(mut e: End, i: u64, to: iroh.EndpointAddr, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    let wide = e.lines[i].wide.clone() ?? []
+    for a in to.direct { if wide.len() < MAX_WAYS && sock_for(e, a) is .Some(_) && !wide.contains(a) { wide.push(a) } }
+    e.lines[i].wide = .Some(move wide)
+    if to.relay is .Some(theirs) && e.lines[i].via == 0 { e.lines[i].via = e.link_to(theirs, now)? }
+    e.flush(i, now)
+}
+
+/// Whether line `i` can send. An early dial keeps its packets until it has a way, or its peer would hear of it a second later.
+fn End.can_leave(e: End, i: u64) -> bool {
+    let l = e.lines.view_linear()[i]
+    if l.wide is .Some(w) { !w.is_empty() || e.is_linked(l.via) } else { true }
+}
+
+/// The early dial `i` got its first answer: from this address of ours and that of the peer, or through the relay. It stays there.
+fn End.answered(mut e: End, i: u64, direct: Option<(std.sys.SocketAddr, std.sys.SocketAddr)>) needs { bquic.native.Native } {
+    let wide = std.mem.replace(mut e.lines[i].wide, .None) ?? []
+    if direct is .Some((near, far)) {
+        if (try e.lines[i].quic.answered_from(near, far)).is_ok() { e.lines[i].route = .Direct(far) }
+    } else if !wide.is_empty() { e.lines[i].punch.known = .Some(wide[0]) }
+}
+
+/// A caller sent something before its handshake is over: the app hears of the connection now.
+fn End.show_early(mut e: End, i: u64) needs { bquic.native.Native } {
+    if e.lines[i].up || e.lines[i].early { return }
+    e.lines[i].early = true
+    e.events.push(.Early { conn: iroh.Conn { raw: e.lines[i].raw }, peer: e.lines[i].peer, alpn: e.lines[i].quic.negotiated_alpn() ?? "" })
+}
+
+/// Forgets plans that are carried out, and early dials that nobody can name a way for.
+fn End.end_plans(mut e: End) needs { bquic.native.Native } {
+    let old = std.mem.take(mut e.plans)
+    for p in old {
+        if e.find(p.raw) is .Some(_) { continue }
+        if e.is_trying(p.raw) { e.plans.push(p.clone()) } else if e.early_dial(p.raw) is .Some(i) { e.drop_line(i, .None) }
+    }
+}

@@ -380,3 +380,58 @@ test "messages that find no room wait for it, or push out the oldest" {
         iroh.Endpoint.close(b)?
     }
 }
+
+/// How many of `all` streams, two of which may be open at once, get through when `a` ends them or gives up and `b` reads them, late or
+/// not, or stops them.
+priv fn streams_through(a: iroh.Binding, b: iroh.Binding, conn: iroh.Conn, all: u64, how: str) -> u64 needs { iroh.Endpoint } fails { iroh.Error } {
+    let (begun, over) = (0u64, 0u64)
+    let theirs: Vec<(iroh.Stream, u64)> = []
+    let end = std.perf.now_ns() + 20 * SECOND
+    let turn: u64 = 0
+    while over < all && std.perf.now_ns() < end {
+        turn += 1
+        if begun < all && (try iroh.Endpoint.open_one_way(conn)) is .Ok(s) {
+            begun += 1
+            let _ = iroh.Endpoint.write(s, [7u8; 1_000])?
+            if how == "reset" { iroh.Endpoint.reset(s, 3)? } else { iroh.Endpoint.finish(s)? }
+        }
+        let _ = iroh.Endpoint.next(a, 1)?
+        if iroh.Endpoint.next(b, 1)? is .Some(.OpenedOneWay { stream }) { theirs.push((stream, turn)) }
+        // Nobody reads what was reset: it may not even have shown.
+        if how == "reset" {
+            over = begun
+            continue
+        }
+        let left: Vec<(iroh.Stream, u64)> = []
+        for t in theirs {
+            if how == "late" && turn < t.1 + 5 {
+                left.push(t)
+                continue
+            }
+            if how == "stop" {
+                iroh.Endpoint.stop(t.0, 3)?
+                over += 1
+                continue
+            }
+            let got = std.bytes.Bytes.new()
+            match try iroh.Endpoint.read(t.0, mut got, 10_000) {
+                .Ok(r) => if r.fin { over += 1 } else { left.push(t) },
+                // From the round before.
+                .Err(.Reset { .. }) => (),
+                .Err(e) => fail e.clone(),
+            }
+        }
+        theirs = move left
+    }
+    over
+}
+
+test "a stream that is over makes room for another, however it ended" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_one_way_streams: 2 }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        for how in ["read", "late", "stop", "reset", "read"] { assert streams_through(a, b, conn, 100, how)? == 100 }
+    }
+}

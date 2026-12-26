@@ -25,9 +25,9 @@ priv struct Pipe {
 priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows.
-priv struct MemConn { ends: [u64; 2], open: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2] }
+priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2] }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup> }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup>, take_early: bool, tickets: u64 }
 
 priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
 
@@ -73,7 +73,7 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone() })
+    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone(), take_early: config.take_early, tickets: config.tickets })
     Binding { raw: n.ends.len() - 1 }
 }
 
@@ -112,8 +112,11 @@ priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bo
     false
 }
 
-priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } {
+/// `Connected` is there at once, so an early dial has nothing to win here. Its events come all the same.
+priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial) -> Conn fails { Error } {
     let from = n.end(at)?
+    check_alpns(how.alpns)?
+    if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
     if to.relay == .None && to.direct.is_empty() && n.ends[from].lookup is .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
@@ -123,16 +126,54 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, alpn: str
         if n.ends[i].open && n.ends[i].addr.id == to.id && reaches(n.ends[from].addr, known, n.ends[i].addr) { target = .Some(i) }
     }
     let there = target ?? from
-    let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !n.ends[there].alpns.contains(alpn) { .Some(.NoProtocol) } else { .None }
-    n.conns.push(MemConn { ends: [from, there], open: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2] })
+    let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !how.alpns.any({ a => n.ends[there].alpns.contains(a) }) { .Some(.NoProtocol) } else { .None }
+    let early = how.early && n.ends[from].tickets > 0 && n.ends[there].take_early && n.conns.any({ c => c.up && c.ends == [from, there] })
+    n.conns.push(MemConn { ends: [from, there], open: refused is .None, up: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2] })
     if refused is .Some(why) {
         n.tell(conn, .Closed { conn, why: why.clone() })
         return conn
     }
     let peer = n.ends[from].addr.id
+    let alpn = ""
+    for a in how.alpns { if alpn == "" && n.ends[there].alpns.contains(a) { alpn = a.clone() } }
+    if early {
+        n.tell(conn, .EarlyOver { conn, taken: true })
+        n.tell(conn.other(), .Early { conn: conn.other(), peer: .None, alpn: alpn.clone() })
+    }
     n.tell(conn, .Connected { conn, peer: to.id, alpn: alpn.clone(), incoming: false, post_quantum: true })
     n.tell(conn.other(), .Connected { conn: conn.other(), peer, alpn: alpn.clone(), incoming: true, post_quantum: true })
     conn
+}
+
+priv fn Network.peer(n: Network, at: Binding, id: EndpointId) -> Option<PeerStatus> fails { Error } {
+    let me = n.end(at)?
+    for c in n.conns {
+        for side in 0..2 {
+            if c.ends[side] != me || c.ends[0] == c.ends[1] || n.ends[c.ends[1 - side]].addr.id != id { continue }
+            let there = n.ends[c.ends[1 - side]].addr.clone()
+            let all: Vec<PeerAddress> = []
+            for a in there.direct { all.push(PeerAddress { direct: .Some(a), relay: .None, in_use: false, source: "" }) }
+            if there.relay is .Some(r) { all.push(PeerAddress { direct: .None, relay: .Some(r.clone()), in_use: false, source: "" }) }
+            return .Some(PeerStatus { id, addresses: all })
+        }
+    }
+    .None
+}
+
+priv fn Network.relays(n: Network, at: Binding) -> Vec<RelayStatus> fails { Error } {
+    let .Some(url) = n.ends[n.end(at)?].addr.relay else { return [] }
+    [RelayStatus { url: url.clone(), ours: true, up: true, took_ns: .None, why: .None }]
+}
+
+priv fn Network.counters(n: Network, at: Binding) -> Counters fails { Error } {
+    let me = n.end(at)?
+    let all = Counters {}
+    for c in n.conns {
+        if c.ends[0] == me { all.dialled += 1 }
+        if c.ends[0] == me && !c.up { all.failed += 1 }
+        if c.ends[1] == me && c.up { all.accepted += 1 }
+    }
+    all
 }
 
 priv fn forget(mut events: Vec<Event>, conn: Conn) { events.retain() { e => !e.is_of(conn) } }
@@ -294,10 +335,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         [PathStatus { id: 0, direct: .None, in_use: true, rtt_ns: 0, least_rtt_ns: 0, window: 0, under_way: 0, sent: 0, sent_bytes: 0, received: 0, received_bytes: 0, lost: 0, lost_bytes: 0, packet: 0, slowed: 0 }]
     }
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error } {
-        std.sync.Shared.with_mutex(net) { mut n =>
-            let .Some(url) = n.ends[n.end(at)?].addr.relay else { return [] }
-            [RelayStatus { url: url.clone(), ours: true, up: true, took_ns: .None, why: .None }]
-        }
+        std.sync.Shared.with_mutex(net) { mut n => n.relays(at)? }
     }
     fn set_alpns(at: Binding, alpns: Vec<str>) fails { Error } {
         check_alpns(alpns)?
@@ -316,7 +354,20 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(ns)) catch { e => fail .Io { why: "${e.kind}" } }
     }
     fn found(_at: Binding, _host: str, _addrs: Vec<str>) fails { Error } {}
-    fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, alpn)? } }
+    fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, Dial { alpns: [alpn.clone()] })? } }
+    fn connect_with(at: Binding, to: EndpointAddr, how: Dial) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, how)? } }
+    /// Nothing is packed into frames here.
+    fn frames(conn: Conn) -> Vec<FrameCount> fails { Error } {
+        std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
+        []
+    }
+    fn report(at: Binding) -> NetReport fails { Error } {
+        let relays = std.sync.Shared.with_mutex(net) { mut n => n.relays(at)? }
+        NetReport { udp_v4: false, udp_v6: false, public_v4: .None, public_v6: .None, varies: .None, mapped: .None, captive: .None, relays }
+    }
+    fn peer(at: Binding, id: EndpointId) -> Option<PeerStatus> fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.peer(at, id)? } }
+    /// Only how many connections there were.
+    fn counters(at: Binding) -> Counters fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.counters(at)? } }
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close_conn(conn, code, reason)? } }
     fn open(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, false)? } }
     fn open_one_way(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, true)? } }

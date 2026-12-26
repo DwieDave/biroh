@@ -148,6 +148,16 @@ pub struct Dial {
     pub settings: Option<LineSettings> = .None
 }
 
+/// The settings of one connection as those of an endpoint, for `Config.check` and the layers.
+pub fn LineSettings.config(s: LineSettings, alpns: Vec<str>, max_packet: u64) -> Config {
+    Config {
+        alpns: alpns.clone(), max_packet, congestion: s.congestion, max_paths: s.max_paths, max_stream_window: s.max_stream_window, max_streams: s.max_streams,
+        max_one_way_streams: s.max_one_way_streams, max_unread: s.max_unread, idle_ms: s.idle_ms, keep_alive_ms: s.keep_alive_ms, send_window: s.send_window,
+        first_rtt_ms: s.first_rtt_ms, first_packet: s.first_packet, find_packet_size: s.find_packet_size, datagram_send_buffer: s.datagram_send_buffer,
+        datagram_receive_buffer: s.datagram_receive_buffer,
+    }
+}
+
 /// Somebody who wants to connect and waits for `answer_knock`.
 @derive(Copy, Eq, Hash, Show)
 pub struct Knock { pub raw: u64 }
@@ -343,7 +353,10 @@ pub enum Event {
     /// With `ask_first`: somebody wants to connect. `from` is none through the relay, and `peer` is set there: the relay vouches for it,
     /// it has not proved it to us yet. `proved`: it is at `from`, by an answer to `Retry` or a token from before.
     Knocking { knock: Knock, from: Option<std.sys.SocketAddr>, peer: Option<EndpointId>, alpns: Vec<str>, proved: bool },
-    /// Whether the peer took what we sent before `Connected`. If not, it is sent again by itself.
+    /// With `take_early`: a caller we met before has sent something with its first packets. Its streams can be read and answered from now on, but it
+    /// may all be a copy that somebody sends again, until `Connected` says who it is. `peer` is who the relay says it is, or none.
+    Early { conn: Conn, peer: Option<EndpointId>, alpn: str },
+    /// Whether the peer took what we sent early. If not, it is sent again by itself. Comes just before `Connected`.
     EarlyOver { conn: Conn, taken: bool },
     /// With `own_lookup`: where is `peer`? `known` is the answer. There may be several, or none.
     Seek { peer: EndpointId },
@@ -352,7 +365,7 @@ pub enum Event {
 /// Whether the event is about `conn` or one of its streams.
 pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
-        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .EarlyOver { conn: c, .. } => c == conn,
+        .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .Early { conn: c, .. } | .EarlyOver { conn: c, .. } => c == conn,
         .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
         .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } | .Knocking { .. } | .Seek { .. } => false,
     }
@@ -438,7 +451,7 @@ pub shareable service Endpoint {
     /// How each relay is doing, ours first.
     fn relays(at: Binding) -> Vec<RelayStatus> fails { Error };
     /// The peer may know our addresses now, so that a connection it made through the relay finds a direct
-    /// path. Until then it is anyone who knows our id.
+    /// path. Until then it is anyone who knows our id. Before `Connected` this does nothing.
     fn trust(_conn: Conn) {}
     /// This machine's network is another now, or may be: what was set up for a path is made anew.
     fn network_changed(_at: Binding) {}
@@ -497,6 +510,8 @@ pub shareable service Endpoint {
     fn report(_at: Binding) -> NetReport fails { Error } { fail not_yet() }
     /// What is known of a peer, connected or not.
     fn peer(_at: Binding, _id: EndpointId) -> Option<PeerStatus> fails { Error } { fail not_yet() }
+    /// What this connection's packets held, for whoever looks for a fault.
+    fn frames(_conn: Conn) -> Vec<FrameCount> fails { Error } { fail not_yet() }
     /// What has happened since `bind`.
     fn counters(_at: Binding) -> Counters fails { Error } { fail not_yet() }
     /// Appends what was recorded of a connection since the last call, as qlog (JSON text sequences). False when there is nothing.

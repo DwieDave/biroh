@@ -1,0 +1,203 @@
+namespace iroh.live
+
+/// One of these takes what comes early.
+priv fn taking(seed: u8, take_early: bool) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+    bind_as(seed, iroh.Config { alpns: [NET.clone(), "second/1"], listen: [std.sys.SocketAddr.localhost(0)], take_early })?
+}
+
+/// Has a connection from `a` to `b` come and go, so that `a` has tickets.
+priv fn be_known(a: iroh.Binding, b: iroh.Binding, to: iroh.EndpointAddr) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error } {
+    let conn = iroh.Endpoint.connect(a, to, NET)?
+    assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+    let _ = both(a, b, 200, { _, _ => false })?
+    iroh.Endpoint.close_conn(conn, 0, "")?
+    let _ = both(a, b, 100, { _, _ => false })?
+}
+
+/// What both say for `ms`, in order: `a>` or `b>` and the event's name.
+priv fn told(a: iroh.Binding, b: iroh.Binding, ms: u64, enough: str) -> Vec<str> needs { iroh.Endpoint } fails { iroh.Error } {
+    let all: Vec<str> = []
+    for _ in 0..ms / 10 + 1 {
+        for at in [a, b] {
+            let .Some(e) = iroh.Endpoint.next(at, 5)? else { continue }
+            let what = match e {
+                .Early { peer, .. } => if peer == .None { "early" } else { "early, known" },
+                .Connected { alpn, .. } => "connected $alpn",
+                .EarlyOver { taken, .. } => if taken { "taken" } else { "not taken" },
+                .Opened { .. } => "opened",
+                .Closed { .. } => "closed",
+                .Moved { .. } => "moved",
+                _ => continue,
+            }
+            all.push("${if at == a { "a" } else { "b" }}> $what")
+        }
+        if all.contains(enough) { break }
+    }
+    all
+}
+
+priv fn at_once() -> iroh.Dial { iroh.Dial { alpns: [NET.clone()], early: true } }
+
+/// Dials early and says something at once. Whether the peer took it, and what the peer answered to it while nobody knew yet.
+priv fn dial_early(a: iroh.Binding, b: iroh.Binding, to: iroh.EndpointAddr, taken: bool) -> iroh.Conn needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let conn = iroh.Endpoint.connect_with(a, to, at_once())?
+    let stream = iroh.Endpoint.open(conn)?
+    say(stream, "early")?
+    let theirs: Option<iroh.Stream> = .None
+    let (shown, up) = (0u64, 0u64)
+    let over: Option<bool> = .None
+    for _ in 0..500 {
+        if iroh.Endpoint.next(b, 5)? is .Some(e) {
+            if e is .Early { alpn, .. } {
+                assert up == 0 && alpn == NET
+                shown += 1
+            }
+            if e is .Connected { .. } { up += 1 }
+            if e is .Opened { stream: s } {
+                // It can be answered before the peer has proved anything.
+                theirs = .Some(s)
+                say(s, "back")?
+            }
+        }
+        if iroh.Endpoint.next(a, 5)? is .Some(.EarlyOver { conn: c, taken: t }) {
+            assert c == conn && over == .None
+            over = .Some(t)
+        }
+        if over is .Some(_) && theirs is .Some(_) && up > 0 { break }
+    }
+    assert over == .Some(taken) && up == 1 && shown == (if taken { 1 } else { 0 })
+    let .Some(s) = theirs else { fail std.NotFound {} }
+    // Once, whether it was taken or had to go again.
+    assert hear(a, b, s, 5, 5_000)? == "early"
+    assert hear(a, b, stream, 4, 5_000)? == "back"
+    conn
+}
+
+test "who was here before is heard before the handshake is over, at whatever address the answer comes from" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b, other) = (taking(0x33, false)?, taking(0x77, true)?, taking(0x19, true)?)
+        let there = iroh.Endpoint.address(b)?.direct[0]
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?, iroh.Endpoint.address(other)?.direct[0], there] }
+        // Nobody can be early at a stranger's.
+        let first = iroh.Endpoint.connect_with(a, to, at_once())?
+        assert (try iroh.Endpoint.open(first)) == .Err(.NotOpen)
+        assert told(a, b, 5_000, "a> connected $NET")?.contains("a> connected $NET")
+        assert !told(a, b, 300, "")?.contains("a> not taken")
+        let conn = dial_early(a, b, to, true)?
+        assert iroh.Endpoint.stats(conn)?.direct == .Some(there)
+        assert iroh.Endpoint.next(other, 20)? == .None
+        // It is a connection like any other.
+        let stream = iroh.Endpoint.open(conn)?
+        say(stream, "later")?
+        let .Some(.Opened { stream: theirs }) = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })? else { fail std.NotFound {} }
+        assert hear(a, b, theirs, 5, 5_000)? == "later"
+        assert !told(a, b, 300, "")?.contains("b> closed")
+        // And what both can say about it.
+        let (mine, its) = (iroh.Endpoint.counters(a)?, iroh.Endpoint.counters(b)?)
+        assert mine.dialled == 2 && mine.failed == 0 && mine.direct == 2 && mine.sent_direct_bytes > 2_000 && mine.sent_relay_bytes == 0 && its.accepted == 2
+        let .Some(peer) = iroh.Endpoint.peer(a, id_of(0x77))? else { fail std.NotFound {} }
+        assert peer.addresses.contains(iroh.PeerAddress { direct: .Some(there), relay: .None, in_use: true, source: "" })
+        assert iroh.Endpoint.peer(a, id_of(0x55))? == .None
+        assert iroh.Endpoint.report(a)?.udp_v4 && !iroh.Endpoint.report(a)?.udp_v6
+        let streams = iroh.Endpoint.frames(conn)?.filter({ f => f.name == "stream" })
+        assert streams.len() == 1 && streams[0].sent >= 2 && streams[0].received >= 1
+    }
+}
+
+test "whoever names our protocol early has proved nothing yet, and gets nothing that needs it" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        let stream = iroh.Endpoint.open(iroh.Endpoint.connect_with(a, to, at_once())?)?
+        say(stream, "early")?
+        let _ = iroh.Endpoint.next(a, 0)?
+        // From here on `a` answers nothing, so that the handshake cannot end.
+        let early: Option<iroh.Conn> = .None
+        for _ in 0..200 {
+            if iroh.Endpoint.next(b, 10)? is .Some(.Early { conn, alpn, .. }) {
+                assert alpn == NET
+                early = .Some(conn)
+                break
+            }
+        }
+        let .Some(conn) = early else { fail std.NotFound {} }
+        let key = std.bytes.Bytes.new()
+        assert (try iroh.Endpoint.export_key(conn, "x", b"", 32, mut key)) == .Err(.NotOpen) && key.is_empty()
+        iroh.Endpoint.trust(conn)
+        // Once it has proved who it is, it does.
+        assert told(a, b, 5_000, "b> connected $NET")?.contains("b> connected $NET")
+        iroh.Endpoint.export_key(conn, "x", b"", 32, mut key)?
+        assert key.len() == 32
+    }
+}
+
+test "what a peer does not take early goes again by itself" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        // Its tickets no longer count.
+        iroh.Endpoint.set_alpns(b, [NET.clone()])?
+        let _ = dial_early(a, b, to, false)?
+    }
+}
+
+test "somebody who takes nothing early gives no ticket for it, and whoever keeps none has none" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b, c) = (taking(0x33, false)?, taking(0x77, false)?, taking(0x19, true)?)
+        be_known(a, b, iroh.Endpoint.address(b)?)?
+        let conn = iroh.Endpoint.connect_with(a, iroh.Endpoint.address(b)?, at_once())?
+        assert (try iroh.Endpoint.open(conn)) == .Err(.NotOpen)
+        assert told(a, b, 5_000, "a> connected $NET")?.contains("a> connected $NET")
+        let d = bind_as(0x20, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], tickets: 0 })?
+        be_known(d, c, iroh.Endpoint.address(c)?)?
+        assert (try iroh.Endpoint.open(iroh.Endpoint.connect_with(d, iroh.Endpoint.address(c)?, at_once())?)) == .Err(.NotOpen)
+    }
+}
+
+test "an early dial that nobody answers ends once" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        be_known(a, b, iroh.Endpoint.address(b)?)?
+        let conn = iroh.Endpoint.connect_with(a, iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?] }, at_once())?
+        say(iroh.Endpoint.open(conn)?, "early")?
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        assert (try iroh.Endpoint.open(conn)) == .Err(.NotOpen)
+        assert told(a, b, 300, "")? == []
+    }
+}
+
+test "a dial has protocols to choose from and settings of its own" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, false)?)
+        let to = iroh.Endpoint.address(b)?
+        let _ = iroh.Endpoint.connect_with(a, to, iroh.Dial { alpns: ["nobody/9", "second/1"], settings: .Some(iroh.LineSettings { max_streams: 1, idle_ms: 5_000, keep_alive_ms: 1_000 }) })?
+        assert told(a, b, 5_000, "b> connected second/1")?.contains("b> connected second/1")
+        assert (try iroh.Endpoint.connect_with(a, to, iroh.Dial { alpns: [] })) is .Err(.Invalid { .. })
+        assert (try iroh.Endpoint.connect_with(a, to, iroh.Dial { alpns: [NET.clone()], settings: .Some(iroh.LineSettings { idle_ms: 10 }) })) is .Err(.Invalid { .. })
+    }
+}
+
+test "an early dial goes through the relay as well" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            provide { Live } {
+                let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://${at.relay.text()}" }), take_early: true }
+                let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+                for x in [a, b] { let _ = wait_for(x, { e => e is .Address(y) && y.relay != .None })? }
+                let to = iroh.Endpoint.address(b)?
+                be_known(a, b, to)?
+                let conn = dial_early(a, b, to, true)?
+                assert iroh.Endpoint.stats(conn)?.direct == .None
+            }
+        }
+    }
+}

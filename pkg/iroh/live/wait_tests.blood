@@ -394,3 +394,63 @@ test "a message that looks like an offer is the app's, or is refused where offer
         }
     }
 }
+
+/// Answers one stream each of `n` callers, before they have proved anything where it can. How many it could.
+priv fn wait_early_echo(b: iroh.wait.Node, n: u64) -> u64 needs { iroh.Endpoint, iroh.wait.Board } fails { iroh.wait.Error } {
+    let early: u64 = 0
+    for _ in 0..n {
+        let c = b.accept_early()?
+        if !c.proved { early += 1 }
+        let s = b.accept_stream(c.conn)?
+        let all = b.read_to_end(s, 1_000)?
+        b.write_all(s, all.view_of())?
+        b.finish(s)?
+        let peer = b.connected(c.conn)?
+        if peer.alpn != c.alpn { fail .Ended }
+        let _ = b.closed(c.conn)?
+    }
+    early
+}
+
+/// Asks before it is connected, if it can. What came back, and whether it was early.
+priv fn wait_early_ask(a: iroh.wait.Node, to: iroh.EndpointAddr) -> (str, bool) needs { iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks } fails { iroh.wait.Error } {
+    let conn = a.dial(to, iroh.Dial { alpns: [NET.clone()], early: true })?
+    defer a.close(conn, 0, "")
+    let s = a.open(conn)?
+    a.write_all(s, "hello")?
+    a.finish(s)?
+    let back = a.read_to_end(s, 1_000)?
+    let got = back.to_str() catch { std.Malformed { .. } => fail .Ended }
+    let taken = a.early_taken(conn)?
+    // For the ticket.
+    std.tasks.sleep(std.time.millis(100)) ?? ()
+    (got, taken)
+}
+
+test "a question goes out before the connection is up, and is answered" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let a = wait_bound()?
+        let b = iroh.wait.Node.bind_new(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], take_early: true })?
+        let to = b.address()?
+        scope {
+            let a_work = fork { a.work()? }
+            defer { let _ = a_work.join() }
+            defer a.shut()
+            let b_work = fork { b.work()? }
+            defer { let _ = b_work.join() }
+            defer b.shut()
+            let served = fork { wait_early_echo(b, 3)? }
+            let said: Vec<Option<(str, bool)>> = []
+            for _ in 0..3 {
+                said.push(try wait_early_ask(a, to))
+                // Nobody would answer the next one.
+                if said.contains(.None) { b.shut() }
+            }
+            let early = served.join()
+            // Nobody knows us the first time.
+            assert said == [.Some(("hello", false)), .Some(("hello", true)), .Some(("hello", true))]
+            // Here the handshake is often over before anybody has looked.
+            assert early? <= 2
+        }
+    }
+}

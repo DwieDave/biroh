@@ -370,6 +370,74 @@ priv fn answer_twice() -> bool needs { std.sys.Host, bquic.native.Native } fails
     }
 }
 
+/// iroh's second connection to us, which takes what comes early: what it says of that, and what we heard before we knew it.
+priv fn iroh_is_early() -> (str, bool) needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let .Some(path) = peer_path() else { return ("taken", true) }
+    provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], take_early: true })?
+        defer iroh.Endpoint.close(at) ?? ()
+        let here = iroh.Endpoint.address(at)?
+        let caller = spawn(path, ["connect", std.text.show(here.id), "--addr", here.direct[0].text(), "--early"])?
+        defer caller.abort()
+        let (shown, ended) = (false, 0u64)
+        let texts: Map<u64, std.bytes.Bytes> = Map.new()
+        for _ in 0..200 {
+            let e = iroh.Endpoint.next(at, 50)?
+            if e is .Some(.Early { alpn, .. }) && alpn == NET { shown = true }
+            if e is .Some(.Closed { .. }) { ended += 1 }
+            let stream: Option<iroh.Stream> = match e { .Some(.Opened { stream: s }) => .Some(s), .Some(.Readable { stream: s }) => .Some(s), _ => .None }
+            if stream is .Some(s) {
+                let got = texts.remove(s.raw) ?? std.bytes.Bytes.new()
+                let r = iroh.Endpoint.read(s, mut got, 65_536) ?? iroh.Read { len: 0, fin: false }
+                if r.fin && !got.is_empty() {
+                    let _ = iroh.Endpoint.write(s, got.view_of())?
+                    iroh.Endpoint.finish(s)?
+                } else { texts.insert(s.raw, move got) }
+            }
+            if ended == 2 { break }
+        }
+        let printed = std.bytes.Bytes.new()
+        let how = said(mut caller, mut printed, "early")?
+        (if printed.to_str()?.contains("echo early from rust") { how } else { "$how, without an echo" }, shown)
+    }
+}
+
+/// Whether iroh took what we said early on our second connection to it, and what came back.
+priv fn early_at_iroh() -> (bool, str) needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let .Some(path) = peer_path() else { return (true, "early to rust") }
+    let host = spawn(path, ["serve"])?
+    defer host.abort()
+    let heard = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut host, mut heard, "id")?) catch { _ => fail Missing { what: "an id", instead: heard.to_str()? } }
+    let to = iroh.EndpointAddr { id, direct: [std.sys.SocketAddr.parse(said(mut host, mut heard, "addr")?)?] }
+    provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        defer iroh.Endpoint.close(at) ?? ()
+        let first = iroh.Endpoint.connect(at, to, NET)?
+        let _ = wait_for(at, { e => e is .Connected { .. } })?
+        // Its tickets come after the handshake, before any answer.
+        let _ = echo(at, first, "hello")?
+        iroh.Endpoint.close_conn(first, 0, "done")?
+        let conn = iroh.Endpoint.connect_with(at, to, iroh.Dial { alpns: [NET.clone()], early: true })?
+        let stream = iroh.Endpoint.open(conn)?
+        let _ = iroh.Endpoint.write(stream, b"early to rust")?
+        iroh.Endpoint.finish(stream)?
+        let taken = wait_for(at, { e => e is .EarlyOver { .. } })? is .EarlyOver { taken: true, .. }
+        let got = std.bytes.Bytes.new()
+        let end = std.perf.now_ns() + 10 * SECOND
+        while std.perf.now_ns() < end && !iroh.Endpoint.read(stream, mut got, 65_536)?.fin { let _ = iroh.Endpoint.next(at, 50)? }
+        (taken, got.to_str()?)
+    }
+}
+
+test "iroh is early at ours, and we at iroh's" {
+    provide { std.sys.Host, bquic.native.Native } {
+        // Whether we heard it before the handshake was over hangs on how the packets came, but it has to be taken.
+        assert iroh_is_early()?.0 == "taken"
+        assert early_at_iroh()? == (true, "early to rust")
+    }
+}
+
 test "iroh calls again as soon as it has hung up, and finds no ticket of ours" {
     provide { std.sys.Host, bquic.native.Native } { assert answer_twice()? }
 }
