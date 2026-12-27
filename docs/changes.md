@@ -17,7 +17,7 @@ The new default against 0.2.2's, on the other lines we measured:
 - 20 Mbit/s with a very short queue, 20 packets: the transfer is 19 % slower, in 27 of 30 pairs. The median message comes back 3 % sooner and the slowest 36 % sooner.
 - No line between, two programs on one Mac: the transfer is 5 % slower, in 10 of 10 rounds, and the median message comes back 14 % sooner.
 
-It takes more memory than 0.2: a sender 10.6 MB at most on a line of 100 ms, where 0.2 took 8.1, and a receiver that stops reading 11.0 instead of 7.7. Those were measured on different days, not side by side.
+It takes more memory than 0.2: on a line of 100 ms a receiver 7.1 MB at most, where 0.2 took 6.3, a sender 10.6 instead of 8.1, and a receiver that stops reading 11.0 instead of 7.7. Those were measured on different days, not side by side.
 
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 

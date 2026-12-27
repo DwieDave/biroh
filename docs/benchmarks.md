@@ -69,7 +69,7 @@ A transfer of 12 seconds over a line of 100 ms, with messages beside it. 20 roun
 | the receiver before anybody calls, MB | 4.9 | 4.8 | 10.0 | -51.4 %, 20 of 20, ahead |
 | the receiver, most, MB | 7.1 | 7.1 | 13.0 | -45.1 %, 20 of 20, ahead |
 | the sender, most, MB | 10.6 | 10.6 | 15.3 | -30.6 %, 20 of 20, ahead |
-| a receiver that stops reading for 3 s, most, MB | 11.0 | 10.9 | 14.2 | -22.1 %, 20 of 20, ahead |
+| a receiver that stops reading for 3 s, most, MB | 11.0 | 11.0 | 14.2 | -22.1 %, 20 of 20, ahead |
 | its sender, most, MB | 10.6 | 10.6 | 15.4 | -30.9 %, 20 of 20, ahead |
 
 On the calm Mac the slowest message took 100.5 ms there, iroh's 113, and the transfer was 4 % faster, both in 20 of 20 rounds.
