@@ -24,7 +24,7 @@ An endpoint's id is its public key. biroh generates, parses and stores keys and 
 
 ## From the relay to a direct path
 
-A connection has several paths at once, as in iroh. Both ends exchange their addresses and look for a direct path, the fastest one carries the data, and the relay stays open behind it. Streams carry on, and `Event.Moved` tells you.
+A connection has several paths at once, as in iroh. Both ends exchange their addresses and look for a direct path, the fastest one carries the data, and the relay stays open behind it. Streams carry on, and `Event.Moved` tells you. What the peer sends over the new path can come before it: the order of `Event.Opened` and `Event.Moved` is not promised, so don't throw other events away while you wait for one.
 
 - When the direct path dies with data under way, the relay takes over in well under a second. A quiet connection asks after 5 seconds.
 - `paths` lists every path, with its round trip and what it carried and lost.
