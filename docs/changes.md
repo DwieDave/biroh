@@ -2,19 +2,22 @@
 
 ## 0.3.0
 
-**Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s and 40 ms with a long queue, a message sent during a transfer of 40 seconds came back after 456 ms in the median, with v0.2.2 after 107. The slowest took 569 ms instead of 283. The transfer itself was 4 % faster. That was on a busy Mac with a simulated line, on 26 December 2026. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
+**Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s and 40 ms with a long queue, a message sent during a transfer of 40 seconds came back after 460 ms in the median, with v0.2.2 after 117. The slowest took 583 ms instead of 309. The transfer itself was 5 % faster. That was on a busy Mac with a simulated line, on 26 December 2026. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
 
 ```blood
 iroh.Config { alpns: ["example/1"], congestion: .Bbr }
 ```
 
-With it, the median message comes back 10 % sooner on that line than with 0.2.2, and the transfer is as fast. **On a line of 100 ms the transfer with `.Bbr` is slower than with 0.2.2:** by 4.8 % over 40 seconds, in 19 of 20 pairs of runs, and by 6.4 % over 12 seconds, in 26 of 30.
+With it, the median message comes back 6 % sooner on that line than with 0.2.2, and the transfer is as fast. **On a line of 100 ms the transfer with `.Bbr` is slower than with 0.2.2** when it takes long: by 6 % over 40 seconds, in 16 of 20 pairs of runs. Over 12 seconds there was no clear difference.
 
 The new default against 0.2.2's, on the other lines we measured:
 
-- 100 ms: the transfer is 2 to 4 % faster, and messages take as long.
-- 20 Mbit/s with a short queue: the transfer is 4 % faster, and the median message takes 10 to 17 % longer.
-- 20 Mbit/s with a very short queue, 20 packets: the transfer is 26 % slower, in 29 of 30 pairs, and the median message comes back 5 % sooner.
+- 100 ms: the transfer is 3 to 5 % faster, and messages take about as long.
+- 20 Mbit/s with a short queue: the transfer is 4 % faster, and the median message takes 24 to 37 % longer. Over 12 seconds the slowest also takes 7.5 % longer, in 23 of 30 pairs, and over 40 seconds there was no clear difference.
+- 20 Mbit/s with a very short queue, 20 packets: the transfer is 19 % slower, in 27 of 30 pairs. The median message comes back 3 % sooner and the slowest 36 % sooner.
+- No line between, two programs on one Mac: the transfer is 5 % slower, in 10 of 10 rounds, and the median message comes back 14 % sooner.
+
+It takes more memory than 0.2: on a line of 100 ms a receiver 7.1 MB at most, where 0.2 took 6.3, a sender 10.6 instead of 8.1, and a receiver that stops reading 11.0 instead of 7.7. Those were measured on different days, not side by side.
 
 QUIC is now [bquic](https://github.com/DwieDave/bquic), written in Blood. ngtcp2 and the package `quic` are gone.
 
@@ -29,6 +32,7 @@ New:
 - `stats`, `paths` and `relays` tell how a connection, each of its paths and each relay is doing.
 - More to set, for all connections or for one that is up: see [settings](connections.md#settings).
 - `export_key`, `add_address`, `set_alpns`. `close_conn` also gives up a dial.
+- On Linux on arm64 there is nothing to build first any more. The libraries come with bquic, as on the other systems.
 
 What a program written for 0.2 has to change:
 
@@ -36,6 +40,11 @@ What a program written for 0.2 has to change:
 - `quic.Native` is `bquic.native.Native`.
 - `iroh.Event` has more cases: `OpenedOneWay`, `Delivered`, `Datagram` and `DatagramWritable`. A `match` without `_` has to name them.
 - A layer of your own for `iroh.Endpoint` has to have the new calls.
+
+Known:
+
+- A connection that iroh opened through a relay did not go direct within ten seconds after it was trusted, in 1 of 694 runs of our test. The cause is not known yet. When no direct path comes, the relay goes on carrying the connection. Our test for that cuts UDP off.
+- A message alone takes about 0.02 ms longer through our https relay than through iroh's, 0.194 ms against 0.175 in the median. During a transfer it takes half as long. See the [benchmarks](benchmarks.md#our-https-relay-and-irohs).
 
 ## 0.2.2
 

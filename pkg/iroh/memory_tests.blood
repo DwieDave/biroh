@@ -187,7 +187,7 @@ test "the test layer refuses what a real endpoint refuses" {
         for wrong in [
             Config { alpns: [ALPN], max_streams: 65_537 }, Config { alpns: [ALPN], max_one_way_streams: 65_537 }, Config { alpns: [ALPN], max_unread: .Some(1_249_999) }, Config { alpns: [ALPN], send_window: .Some(0) }
             Config { alpns: [ALPN], first_rtt_ms: 0 }, Config { alpns: [ALPN], first_packet: 1_199 }, Config { alpns: [ALPN], first_packet: 1_500, max_packet: 1_400 }
-            Config { alpns: [ALPN], idle_ms: 999 }, Config { alpns: [ALPN], idle_ms: 12_000 }, Config { alpns: [ALPN], keep_alive_ms: 30_000 }
+            Config { alpns: [ALPN], idle_ms: 999 }, Config { alpns: [ALPN], idle_ms: 5_000 }, Config { alpns: [ALPN], keep_alive_ms: 30_000 }
         ] { assert (try bound(2, wrong)) is .Err(.Invalid { .. }) }
         Endpoint.set_relay(at, .Some(Relay { url: "http://relay.example", proxy: .Some(way) }))?
     }

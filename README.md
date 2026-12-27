@@ -11,7 +11,7 @@ You need Blood 0.0.23. Put this into `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.3.0", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
     Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.3.0", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.1", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
+    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.2", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -84,18 +84,19 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 ## Speed
 | During a large transfer | biroh | with `.Bbr` | iroh 1.7.0 |
 |---|--:|--:|--:|
-| Short message and its echo, 20 Mbit/s line with a long queue | 456 ms | 95 ms | 477 ms |
-| The same with a short queue | 112 ms | 100 ms | 114 ms |
-| The same on a 100 ms line | 106 ms | 106 ms | 109 ms |
-| The transfer itself, 100 ms line | 9.4 MB/s | 8.8 MB/s | 9.3 MB/s |
+| Short message and its echo, no line between | 0.31 ms | 0.29 ms | 3.4 ms |
+| The same on a 20 Mbit/s line with a long queue | 460 ms | 107 ms | 475 ms |
+| The same with a short queue | 112 ms | 86 ms | 114 ms |
+| The same on a 100 ms line | 112 ms | 110 ms | 116 ms |
+| The transfer itself, 100 ms line | 8.7 MB/s | 8.0 MB/s | 8.5 MB/s |
+| Most memory the sender used, 100 ms line | 10.6 MB | 10.6 MB | 15.3 MB |
 
-Medians of 14 to 20 runs of 40 seconds on one busy Mac with simulated lines, 26 December 2026. "biroh" is the default, CUBIC. Its 112 ms against 114 are no clear lead, it won 9 of 14 pairs. [All results](docs/benchmarks.md) say how, and where biroh is slower.
+Medians of 20 runs on one Mac with simulated lines, 26 and 27 December 2026. The first and the last row were measured on a calm Mac, the others on a busy one, with transfers of 40 seconds. "biroh" is the default, CUBIC. Its 112 ms against 114 are no clear lead, it won 13 of 20 pairs. A message alone takes longer through our https relay than through iroh's, 0.19 ms against 0.17. [All results](docs/benchmarks.md) say how, and where else biroh is slower.
 
-iroh's default is CUBIC too. **If you come from 0.2.2, messages wait longer during a large transfer:** 456 ms instead of 107 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
+iroh's default is CUBIC too. **If you come from 0.2.2, messages wait longer during a large transfer:** 460 ms instead of 117 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
 
 ## Platforms
-macOS 15 or later on Apple silicon and Linux on x86-64: nothing to build first, OpenSSL comes built with [bquic](https://github.com/DwieDave/bquic), our QUIC.
-**Linux on arm64: a program that depends on biroh doesn't link yet,** because bquic brings no OpenSSL for it. Until it does, [build both in a clone](docs/linux-arm64.md). Windows isn't supported.
+macOS 15 or later on Apple silicon, and Linux on x86-64 and arm64. There is nothing to build first, since [bquic](https://github.com/DwieDave/bquic), our QUIC, brings OpenSSL built for all three. Windows isn't supported.
 
 ## More
 - [Connections](docs/connections.md): addresses, settings and limits

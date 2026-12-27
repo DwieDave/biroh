@@ -128,7 +128,7 @@ pub struct LineSettings {
     pub max_one_way_streams: u64 = 128
     pub max_unread: Option<u64> = .None
     pub idle_ms: u64 = 30_000
-    pub keep_alive_ms: u64 = 12_000
+    pub keep_alive_ms: u64 = 5_000
     pub send_window: Option<u64> = .None
     pub first_rtt_ms: u64 = 333
     pub first_packet: u64 = 1_200
@@ -211,8 +211,9 @@ pub struct Config {
     /// A connection on which nothing comes for so long is lost, 1,000 to 600,000 ms. The shorter of both sides' counts.
     pub idle_ms: u64 = 30_000
     /// When nothing came for so long we ask whether the peer is still there, less than `idle_ms`. 0: never, and a quiet connection
-    /// ends. Connections with several paths ask on each of them every five seconds all the same.
-    pub keep_alive_ms: u64 = 12_000
+    /// ends. As often as iroh asks. Each time wakes the device: with a phone that runs on its battery, more is less. Connections with
+    /// several paths ask on each of them every five seconds all the same.
+    pub keep_alive_ms: u64 = 5_000
     /// How much all streams of a connection together may hold that is not sent, or sent and not acknowledged, beside what each may.
     /// Without it only each one's own limit counts.
     pub send_window: Option<u64> = .None
