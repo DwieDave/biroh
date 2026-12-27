@@ -40,7 +40,7 @@ What a program written for 0.2 has to change:
 
 Known:
 
-- A connection that iroh opened through a relay did not go direct within ten seconds after it was trusted, in 1 of 46 runs of our test; the cause is not known yet.
+- A connection that iroh opened through a relay did not go direct within ten seconds after it was trusted, in 1 of 694 runs of our test. The cause is not known yet.
 
 ## 0.2.2
 
