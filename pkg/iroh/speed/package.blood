@@ -1,13 +1,13 @@
 /// Measures the parts of a connection by themselves.
 Package {
     name: "iroh_speed"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "iroh_speed.main"
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
         Dep { name: "iroh.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.2", path: "pkg/bquic" }, allow_ffi: true }
-        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.2", path: "pkg/bquic/wire" }, allow_ffi: true }
-        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.1.2", path: "pkg/bquic/native" }, allow_ffi: true }
+        Dep { name: "bquic", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "1ca55073038a0da173a99766a7db6d44bb0eee72", path: "pkg/bquic" }, allow_ffi: true }
+        Dep { name: "bquic.wire", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "1ca55073038a0da173a99766a7db6d44bb0eee72", path: "pkg/bquic/wire" }, allow_ffi: true }
+        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", rev: "1ca55073038a0da173a99766a7db6d44bb0eee72", path: "pkg/bquic/native" }, allow_ffi: true }
     ]
 }

@@ -653,7 +653,7 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native
             for _ in 0..256 / bquic.BURST {
                 if (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
                 e.take_burst(b, s, mut count, now)
-                if b.len() < bquic.BURST { break }
+                if !b.is_full() { break }
             }
             e.burst = [move b]
             continue
@@ -681,7 +681,7 @@ priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.
             }
             if b.len() > 0 { e.owns[k].heard = now }
             e.take_burst(b, s, mut count, now)
-            if b.len() < bquic.BURST { break }
+            if !b.is_full() { break }
         }
         e.burst = [move b]
     }
