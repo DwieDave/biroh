@@ -43,7 +43,7 @@ What a program written for 0.2 has to change:
 
 Known:
 
-- A connection that iroh opened through a relay did not go direct within ten seconds after it was trusted, in 1 of 694 runs of our test. The cause is not known yet. When no direct path comes, the relay goes on carrying the connection. Our test for that cuts UDP off.
+- If a new direct path carries packets one way only, and within its first seconds both it and the relay fall silent for 15 to 30 seconds, the connection can end although the relay is back. Connect again when `Event.Closed` comes. A later bquic will keep the path that is known to work. We found this by reading the code and by simulating it in bquic, and have not seen it in biroh. It is new against 0.2.2, which had one path at a time.
 - A message alone takes about 0.02 ms longer through our https relay than through iroh's, 0.194 ms against 0.175 in the median. During a transfer it takes half as long. See the [benchmarks](benchmarks.md#our-https-relay-and-irohs).
 
 ## 0.2.2
