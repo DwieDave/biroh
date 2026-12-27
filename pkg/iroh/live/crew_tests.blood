@@ -330,3 +330,27 @@ test "a relay with several threads ends when it is cancelled, and lets everybody
         }
     }
 }
+
+test "small packets alone and many at once stay in order, whoever sends them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        scope {
+            // A worker for each. One that is alone is sent by the thread that read it, the many by the other one.
+            let work = fork { crew_at(2, true, there)? }
+            defer work.cancel()
+            let both = crew_guests(there.recv()?, true, [1, 2])?
+            defer raw_close_all(move both)
+            for i in 0..2 { let _ = both[i].news() }
+            for round in 0..300 {
+                let many = if round % 3 == 0 { 9u64 } else { 1 }
+                for i in 0..2 { for k in 0..many { both[i].put(packet_to(2 - i.to_u8(), "$round.$k"))? } }
+                assert all_until(mut both) { all => all[0].heard.len() >= many && all[1].heard.len() >= many }
+                for i in 0..2 {
+                    for k in 0..many { assert both[i].packets[k] == "$round.$k" }
+                    assert both[i].news().len() == many
+                }
+            }
+        }
+    }
+}

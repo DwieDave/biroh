@@ -2,7 +2,7 @@
 //!
 //!   iroh-interop identity                         fixed-key values, one "name value" per line
 //!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--udp] [--classic]   accept and echo until stdin closes
-//!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
+//!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S [--every MS]
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic] [--early] [--more]   send one line, print the echo
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
@@ -529,7 +529,7 @@ async fn echo_packets(mut client: Client) -> Res<()> {
 
 /// Keeps `window` packets of `size` bytes under way to `to` and back. Round trip times in
 /// microseconds, and how many never came back.
-async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: usize, until: Instant) -> Res<(Vec<u32>, usize)> {
+async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: usize, until: Instant, every: Duration) -> Res<(Vec<u32>, usize)> {
     let start = Instant::now();
     let packet = |now: Instant| {
         let mut data = vec![0u8; size.max(8)];
@@ -546,6 +546,9 @@ async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: us
                 RelayToClientMsg::Datagrams { datagrams, .. } => {
                     let sent = u64::from_le_bytes(datagrams.contents[..8].try_into()?);
                     times.push((((Instant::now() - start).as_nanos() as u64 - sent) / 1000) as u32);
+                    if !every.is_zero() {
+                        tokio::time::sleep(every).await;
+                    }
                     client.send(packet(Instant::now())).await?;
                 }
                 RelayToClientMsg::Ping(data) => client.send(ClientToRelayMsg::Pong(data)).await?,
@@ -563,7 +566,8 @@ async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: us
     Ok((times, lost))
 }
 
-async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64) -> Res<()> {
+/// With `every` each pair rests that long between its packets, as somebody who types does.
+async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64, every: Duration) -> Res<()> {
     let mut ready = Vec::new();
     for _ in 0..pairs {
         let echo_key = SecretKey::generate();
@@ -573,7 +577,7 @@ async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64
     }
     let start = Instant::now();
     let until = start + Duration::from_secs(seconds);
-    let running: Vec<_> = ready.into_iter().map(|(c, id)| tokio::spawn(round_trips(c, id, window, size, until))).collect();
+    let running: Vec<_> = ready.into_iter().map(|(c, id)| tokio::spawn(round_trips(c, id, window, size, until, every))).collect();
     let (mut times, mut lost) = (Vec::new(), 0);
     for task in running {
         let (t, l) = task.await??;
@@ -629,7 +633,8 @@ async fn main() -> Res<()> {
             let url = value("--relay").ok_or("--relay is missing")?.parse()?;
             let (to, seconds) = (Target { url, ca, token: value("--token") }, number("--seconds")? as u64);
             if what == "load" {
-                load(to, number("--pairs")?, number("--window")?, number("--size")?, seconds).await?
+                let every = value("--every").map(|ms| ms.parse()).transpose()?.unwrap_or(0);
+                load(to, number("--pairs")?, number("--window")?, number("--size")?, seconds, Duration::from_millis(every)).await?
             } else {
                 idle(to, number("--clients")?, seconds).await?
             }
