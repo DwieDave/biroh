@@ -174,6 +174,38 @@ priv fn iroh_is_found() -> bool needs { std.sys.Host, bquic.native.Native, std.t
     } } }
 }
 
+/// A Rust peer dials us over the relay, and no direct path comes though we trust it. As long as the tests wait for one, the connection
+/// stays on the relay, and carries both ways afterwards.
+priv fn stays_on_the_relay() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let .Some(path) = peer_path() else { return true }
+    provide { Plug } { provide { CutNet } { provide { Live } {
+        let host = spawn(path, ["serve", "--relay"])?
+        defer host.abort()
+        let heard = std.bytes.Bytes.new()
+        let url = said(mut host, mut heard, "relay")?
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] })?
+        let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+        Cable.cut(true)
+        let caller = spawn(path, ["connect", std.text.show(id_of(0x33)), "--relay", url, "--udp"])?
+        defer caller.abort()
+        let .Connected { conn, .. } = wait_for(at, { e => e is .Connected { .. } })? else { return false }
+        assert say_back(at)? == "hello from rust"
+        iroh.Endpoint.trust(conn)
+        for _ in 0..100 {
+            let e = iroh.Endpoint.next(at, 100)?
+            assert !(e is .Some(.Moved { .. })) && !(e is .Some(.Closed { .. }))
+        }
+        assert echo(at, conn, "still over the relay")? == "still over the relay"
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+        iroh.Endpoint.close(at)?
+        true
+    } } }
+}
+
+test "a connection from iroh that finds no direct path once we trust it carries both ways over the relay" {
+    provide { std.sys.Host, bquic.native.Native } { assert stays_on_the_relay()? }
+}
+
 test "a connection to iroh finds the direct path by itself, goes back to the relay when it is cut, and finds it again" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_is_found()? }
 }

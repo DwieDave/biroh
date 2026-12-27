@@ -282,6 +282,15 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
         println!("message {} {}", message.len(), !back.is_empty() && message.starts_with(&back));
     }
     if both {
+        // Meanwhile it says back what it hears, over whatever path there is.
+        let c = conn.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tx, mut rx)) = c.accept_bi().await {
+                let Ok(data) = rx.read_to_end(1 << 20).await else { break };
+                let _ = tx.write_all(&data).await;
+                let _ = tx.finish();
+            }
+        });
         while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

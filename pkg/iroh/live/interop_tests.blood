@@ -197,7 +197,11 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
         // It has not learned our address yet.
         for _ in 0..5 { assert !(iroh.Endpoint.next(at, 100)? is .Some(.Moved { .. })) }
         iroh.Endpoint.trust(conn)
-        assert wait_for(at, { e => e is .Moved { .. } })? is .Moved { direct: .Some(_), .. }
+        let moved = wait_for(at, { e => e is .Moved { .. } }) catch { Missing { instead, .. } => {
+            let still = echo(at, conn, "still there?")? == "still there?"
+            fail Missing { what: "a direct path (the relay carries both ways: $still)", instead }
+        }, e => fail e }
+        assert moved is .Moved { direct: .Some(_), .. }
         assert say_back(at)? == "hello without the relay"
     }
     let end = wait_for(at, { e => e is .Closed { .. } })?
