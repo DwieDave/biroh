@@ -7,7 +7,8 @@ priv const DISCOVERY: str = "/iroh-qad/0"
 
 /// Tells endpoints which address their packets come from, as iroh's relays do: iroh asks it, and whoever sets
 /// `iroh.Relay.discovery_port`. It runs beside a relay with the same certificate, in a task of its own.
-// No Retry, so a flood of made-up addresses can take all places for ten seconds. The relay itself does not depend on it.
+// From 256 unfinished handshakes on it answers with a Retry, so made-up addresses take no more places. The relay itself does not
+// depend on it.
 pub linear struct DiscoveryServer {
     priv quic: bquic.live.Server,
     pub addr: std.sys.SocketAddr,
