@@ -28,6 +28,10 @@ The tests of QUIC itself, and the build of OpenSSL, are in [bquic](https://githu
 
 GitHub often has no Mac free and gives that job up after 15 minutes, so a run may be red for that alone. For a release on macOS, `tools/check-macos.sh` counts, which does the same steps on your own Mac.
 
+## Two versions
+
+`tools/against-older.sh OLD NEW` lets two versions of biroh call each other, directly and through each other's relay over https. Both are programs built from `pkg/iroh/speed`. It takes a minute. It doesn't cover the move from the relay to a direct path.
+
 ## Test keys
 
 Secret scanners report `pkg/iroh/live/testdata/key.pem`. It is a test key, used on 127.0.0.1 only, and protects nothing.

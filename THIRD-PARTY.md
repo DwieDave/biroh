@@ -12,7 +12,7 @@ Everything else in this repository is under the MIT license in [`LICENSE`](LICEN
 
 ## Fetched when you build, not in the repository
 
-- [bquic](https://github.com/DwieDave/bquic) (MIT), pinned in [`package.lock`](package.lock), with OpenSSL (Apache-2.0) as built libraries. **Whoever ships a program with biroh ships both** and has to carry what [bquic's list](https://github.com/DwieDave/bquic/blob/v0.1.2/THIRD-PARTY.md) names.
+- [bquic](https://github.com/DwieDave/bquic) (MIT), pinned in [`package.lock`](package.lock), with OpenSSL (Apache-2.0) as built libraries. **Whoever ships a program with biroh ships both** and has to carry what [bquic's list](https://github.com/DwieDave/bquic/blob/v0.2.1/THIRD-PARTY.md) names.
 - Blood's packages `http`, `html`, `schedule`, `tls`, `tls.io` and `uint` (MIT), pinned in [`package.lock`](package.lock).
 - The crates of the test program `pkg/iroh/interop`, iroh among them, pinned in its `Cargo.lock`. They end up in that program only, and it is not part of the repository.
 

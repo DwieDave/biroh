@@ -1,5 +1,19 @@
 # Changes
 
+## 0.3.1
+
+bquic is v0.2.1 now. What that mends:
+
+- **A new direct path that works one way only.** When everything then falls silent for a while, the connection keeps the path that had worked and goes on when the relay is back. In 0.3.0 it could end.
+- **A program that was stopped for a few seconds,** such as an app in the background, goes on at once. In 0.3.0 a message that got lost then came back after 5 to 9 seconds.
+- **After a long gap in the line** a connection goes on within about two seconds. In 0.3.0 that could take as long again as the gap.
+- A peer that closes the connection gets an answer, so it is done after one round trip.
+- `.Bbr` finds back to its rate.
+
+bquic's own tests and simulations show the first two. We have not made them happen in biroh.
+
+What a program has to change: `DiscoveryServer.bind` needs `std.sys.Clock`. Whoever doesn't call it changes nothing but the versions, and the tag of `bquic.native` has to be v0.2.1.
+
 ## 0.3.0
 
 **Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s and 40 ms with a long queue, a message sent during a transfer of 40 seconds came back after 460 ms in the median, with v0.2.2 after 117. The slowest took 583 ms instead of 309. The transfer itself was 5 % faster. That was on a busy Mac with a simulated line, on 26 December 2026. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
@@ -43,7 +57,6 @@ What a program written for 0.2 has to change:
 
 Known:
 
-- If a new direct path carries packets one way only, and within its first seconds both it and the relay fall silent for 15 to 30 seconds, the connection can end although the relay is back. Connect again when `Event.Closed` comes. A later bquic will keep the path that is known to work. We found this by reading the code and by simulating it in bquic, and have not seen it in biroh. It is new against 0.2.2, which had one path at a time.
 - A message alone takes about 0.02 ms longer through our https relay than through iroh's, 0.194 ms against 0.175 in the median. During a transfer it takes half as long. See the [benchmarks](benchmarks.md#our-https-relay-and-irohs).
 
 ## 0.2.2
