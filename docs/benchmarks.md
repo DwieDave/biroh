@@ -3,8 +3,8 @@
 biroh 0.3 beside iroh 1.7.0. 0.3's default for `congestion` is `.Cubic`, as in iroh, and `.Bbr` is a setting, so the tables show both.
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro with 18 cores and Blood 0.0.23. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
-- **When:** the lines and the relay on 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed. The parts [without a line](#without-a-line-between) and [memory](#memory) are from the night after, on a calm Mac.
-- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the calm parts with the same commit and v0.1.2, the relay with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends several faults. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
+- **When:** the lines and the relay on 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed. The parts [without a line](#without-a-line-between), [through an https relay](#our-https-relay-and-irohs) and [memory](#memory) are from the night after, on a calm Mac.
+- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the calm parts with the same commit and v0.1.2, the [relay under load](#the-relay-under-load) with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends several faults. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
 
 ## A message during a large transfer
 
@@ -56,9 +56,21 @@ biroh's packets were held to 1,452 bytes with `max_packet`, which is also the mo
 | median message alone, ms | 0.083 | 0.084 | 0.141 | -41.5 %, 20 of 20, ahead | -40.4 %, 20 of 20, ahead |
 | 99 % of them within, ms | 0.15 | 0.16 | 0.28 | -45.9 %, 20 of 20, ahead | -47.0 %, 19 of 20, ahead |
 
-These rows don't have the slowest message of a run. In ten more rounds of the same night, the slowest message alone took about as long as iroh's.
+These rows don't have the slowest message of a run. In ten more rounds of the same night, the slowest message alone took about as long as iroh's. Those rounds also have v0.2.2 beside them.
 
-<!-- From measured-sending.json: messages over an https relay. -->
+## Our https relay and iroh's
+
+Here only the relay changes. Both ends are biroh in every column, on the same Mac as the relay, and every message goes through it over https. So these rows compare our relay with `iroh-relay` 1.7.0 and say nothing about iroh's endpoints, which we didn't measure over a relay. 20 rounds in the same night, load 3 to 6.
+
+| | our relay | our relay, ends with `.Bbr` | iroh's relay | ours against iroh's | with `.Bbr` against iroh's |
+|---|--:|--:|--:|---|---|
+| median message alone, ms | 0.194 | 0.196 | 0.175 | +8.6 %, 4 of 20, **behind** | +8.6 %, 3 of 20, **behind** |
+| 99 % of them within, ms | 0.33 | 0.37 | 0.36 | -6.3 %, 11 of 20, level | +3.6 %, 8 of 20, level |
+| median message during a transfer, ms | 0.293 | 0.292 | 0.578 | -49.5 %, 20 of 20, ahead | -49.6 %, 20 of 20, ahead |
+| 99 % of them within, ms | 0.53 | 0.55 | 1.08 | -51.1 %, 20 of 20, ahead | -49.4 %, 20 of 20, ahead |
+| transfer, MB/s | 1,977 | 2,054 | 1,681 | +17.3 %, 20 of 20, ahead | +22.5 %, 20 of 20, ahead |
+
+**A message alone takes longer through our relay than through iroh's,** by about 0.02 ms in the median. A second run of 20 rounds in the same night says the same: 0.196 against 0.178 ms, +10.4 %, 0 of 20. We tried a change to the relay that mends this and left it out, because a message during a transfer then took twice as long.
 
 ## Memory
 
@@ -74,7 +86,7 @@ A transfer of 12 seconds over a line of 100 ms, with messages beside it. 20 roun
 
 On the calm Mac the slowest message took 100.5 ms there, iroh's 113, and the transfer was 4 % faster, both in 20 of 20 rounds.
 
-Every value of these two parts is in [`measured-sending.json`](../pkg/iroh/speed/measured-sending.json).
+Every value of these three parts is in [`measured-sending.json`](../pkg/iroh/speed/measured-sending.json).
 
 ## The relay under load
 
