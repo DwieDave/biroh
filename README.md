@@ -84,12 +84,14 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 ## Speed
 | During a large transfer | biroh | with `.Bbr` | iroh 1.7.0 |
 |---|--:|--:|--:|
-| Short message and its echo, 20 Mbit/s line with a long queue | 460 ms | 107 ms | 475 ms |
+| Short message and its echo, no line between | 0.31 ms | 0.29 ms | 3.4 ms |
+| The same on a 20 Mbit/s line with a long queue | 460 ms | 107 ms | 475 ms |
 | The same with a short queue | 112 ms | 86 ms | 114 ms |
 | The same on a 100 ms line | 112 ms | 110 ms | 116 ms |
 | The transfer itself, 100 ms line | 8.7 MB/s | 8.0 MB/s | 8.5 MB/s |
+| Most memory the sender used, 100 ms line | 10.6 MB | 10.6 MB | 15.3 MB |
 
-Medians of 20 runs of 40 seconds on one busy Mac with simulated lines, 26 December 2026. "biroh" is the default, CUBIC. Its 112 ms against 114 are no clear lead, it won 13 of 20 pairs. [All results](docs/benchmarks.md) say how, and where biroh is slower.
+Medians of 20 runs on one Mac with simulated lines, 26 and 27 December 2026. The first and the last row were measured on a calm Mac, the others on a busy one, with transfers of 40 seconds. "biroh" is the default, CUBIC. Its 112 ms against 114 are no clear lead, it won 13 of 20 pairs. [All results](docs/benchmarks.md) say how, and where biroh is slower.
 
 iroh's default is CUBIC too. **If you come from 0.2.2, messages wait longer during a large transfer:** 460 ms instead of 117 in the median, on the line with the long queue. `congestion: .Bbr` in `iroh.Config` makes them quick again. [This is what it trades](docs/connections.md#speed-settings).
 

@@ -3,8 +3,8 @@
 biroh 0.3 beside iroh 1.7.0. 0.3's default for `congestion` is `.Cubic`, as in iroh, and `.Bbr` is a setting, so the tables show both.
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro with 18 cores and Blood 0.0.23. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
-- **When:** 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed.
-- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the relay with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends several faults. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
+- **When:** the lines and the relay on 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed. The parts [without a line](#without-a-line-between) and [memory](#memory) are from the night after, on a calm Mac.
+- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the calm parts with the same commit and v0.1.2, the relay with `379640d` and v0.1.0. 0.3.0 comes with bquic v0.1.2, which mends several faults. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
 
 ## A message during a large transfer
 
@@ -42,7 +42,39 @@ Every side ran at the same moment, each over a simulated line of its own. A cell
 
 The Mac's load in the runs that count was 28 to 69 on four of the lines. It went up to 83 with the long queue over 40 seconds, to 98 with the short one over 40 seconds and to 99 with the very short one. Every value is in [`measured-pairs.json`](../pkg/iroh/speed/measured-pairs.json), which also has v0.2.2 in the same pairs. What changes for whoever comes from there is in the [changes](changes.md#030).
 
-<!-- From measured-sending.json: messages direct, messages over an https relay, memory. -->
+## Without a line between
+
+Both programs run on the same Mac and talk over loopback, which shows what the programs themselves cost. 20 rounds with the sides in turns, load 3 to 6. A cell is the median of the rounds. The comparison is made as above.
+
+biroh's packets were held to 1,452 bytes with `max_packet`, which is also the most that iroh looks for. Without that, biroh takes up to 8,940 on loopback, and its transfer would look better than on a real line. The lines above were measured with the same limit.
+
+| | biroh | with `.Bbr` | iroh 1.7.0 | biroh against iroh | with `.Bbr` against iroh |
+|---|--:|--:|--:|---|---|
+| median message during a transfer, ms | 0.305 | 0.285 | 3.36 | -90.7 %, 20 of 20, ahead | -90.4 %, 20 of 20, ahead |
+| 99 % of them within, ms | 0.60 | 0.58 | 12.3 | -95.4 %, 20 of 20, ahead | -95.0 %, 20 of 20, ahead |
+| transfer, MB/s | 1,059 | 1,056 | 321 | +230 %, 20 of 20, ahead | +229 %, 20 of 20, ahead |
+| median message alone, ms | 0.083 | 0.084 | 0.141 | -41.5 %, 20 of 20, ahead | -40.4 %, 20 of 20, ahead |
+| 99 % of them within, ms | 0.15 | 0.16 | 0.28 | -45.9 %, 20 of 20, ahead | -47.0 %, 19 of 20, ahead |
+
+These rows don't have the slowest message of a run. In ten more rounds of the same night, the slowest message alone took about as long as iroh's.
+
+<!-- From measured-sending.json: messages over an https relay. -->
+
+## Memory
+
+A transfer of 12 seconds over a line of 100 ms, with messages beside it. 20 rounds on the calm Mac, load 3 to 6.
+
+| | biroh | with `.Bbr` | iroh 1.7.0 | biroh against iroh |
+|---|--:|--:|--:|---|
+| the receiver before anybody calls, MB | 4.9 | 4.8 | 10.0 | -51.4 %, 20 of 20, ahead |
+| the receiver, most, MB | 7.1 | 7.1 | 13.0 | -45.1 %, 20 of 20, ahead |
+| the sender, most, MB | 10.6 | 10.6 | 15.3 | -30.6 %, 20 of 20, ahead |
+| a receiver that stops reading for 3 s, most, MB | 11.0 | 10.9 | 14.2 | -22.1 %, 20 of 20, ahead |
+| its sender, most, MB | 10.6 | 10.6 | 15.4 | -30.9 %, 20 of 20, ahead |
+
+On the calm Mac the slowest message took 100.5 ms there, iroh's 113, and the transfer was 4 % faster, both in 20 of 20 rounds.
+
+Every value of these two parts is in [`measured-sending.json`](../pkg/iroh/speed/measured-sending.json).
 
 ## The relay under load
 
