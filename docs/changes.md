@@ -8,11 +8,14 @@ bquic is v0.2.1 now. What that mends:
 - **A program that was stopped for a few seconds,** such as an app in the background, goes on at once. In 0.3.0 a message that got lost then came back after 5 to 9 seconds.
 - **After a long gap in the line** a connection goes on within about two seconds. In 0.3.0 that could take as long again as the gap.
 - A peer that closes the connection gets an answer, so it is done after one round trip.
+- A flood of packets from made-up addresses no longer takes all places of a `DiscoveryServer`.
 - `.Bbr` finds back to its rate.
 
 bquic's own tests and simulations show the first two. We have not made them happen in biroh.
 
 What a program has to change: `DiscoveryServer.bind` needs `std.sys.Clock`. Whoever doesn't call it changes nothing but the versions, and the tag of `bquic.native` has to be v0.2.1.
+
+0.3.0 and 0.3.1 can call each other. We tried that directly and over each other's relay. We have no test in which the two move from the relay to a direct path.
 
 ## 0.3.0
 

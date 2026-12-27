@@ -36,7 +36,7 @@ Two endpoints behind different home routers (NAT) can meet directly only if some
 
 If you name several, an endpoint stays with the first that answered until that one falls silent, because behind some NATs each of them sees another port.
 
-A `DiscoveryServer` can be filled up. It has 4,096 places and doesn't check where a first packet came from. Somebody who sends enough of them from made-up addresses takes all places for 10 seconds, again and again. Until that ends, no new endpoint learns its public address. The relay goes on.
+A `DiscoveryServer` has 4,096 places. When 256 callers haven't finished their handshake, each new one first has to show that it really is at its address, so a flood from made-up addresses can't take all places. That doesn't hold back callers at real addresses. While all places are taken, no new endpoint learns its public address. The relay goes on.
 
 ## Certificates
 
