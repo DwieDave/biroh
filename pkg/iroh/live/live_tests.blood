@@ -635,3 +635,85 @@ test "what happens on a connection is recorded to its end, for whoever asks for 
         iroh.Endpoint.close(b)?
     }
 }
+
+/// `a` only listens while `b` prints. Somebody on the way sends one packet of `a`'s on from another address, and nothing that goes there arrives.
+/// How many of 40 lines, one each 100 ms after two seconds of rest, `a` has within twenty seconds, and the longest pause in ms. Nothing if `a`
+/// found a way past whoever stands between, so that there was no packet to send on.
+priv fn heard_beside_a_copy(paths: u64, alive: u64) -> Option<(u64, u64)> needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_paths: paths, keep_alive_ms: alive }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (home, there) = (iroh.Endpoint.address(a)?.direct[0], iroh.Endpoint.address(b)?.direct[0])
+    let first = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move second)
+    std.sys.Net.set_nonblocking(first, true)?
+    std.sys.Net.set_nonblocking(second, true)?
+    let port = std.sys.Net.local_port(first)?
+    let _ = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), direct: [std.sys.SocketAddr.localhost(port)] }, NET)?
+    let (up, rounds, sent) = (0u64, 0u64, 0u64)
+    let ours: Option<iroh.Stream> = .None
+    let theirs: Option<iroh.Stream> = .None
+    let caller: Option<iroh.Conn> = .None
+    let copied = false
+    let got = std.bytes.Bytes.new()
+    let due: u64 = 0
+    let (last, pause) = (0u64, 0u64)
+    let end = std.perf.now_ns() + 20 * SECOND
+    while std.perf.now_ns() < end && got.len() < 400 {
+        for at in [a, b] {
+            match iroh.Endpoint.next(at, 1)? {
+                .Some(.Connected { conn, .. }) => {
+                    up += 1
+                    if at == b { caller = .Some(conn) }
+                },
+                .Some(.Opened { stream }) => if at == a { theirs = .Some(stream) },
+                _ => (),
+            }
+        }
+        if up == 2 { rounds += 1 }
+        if rounds > 30 && ours is .None && caller is .Some(c) { ours = .Some(iroh.Endpoint.open(c)?) }
+        if ours is .Some(s) && sent < 40 && std.perf.now_ns() > due {
+            due = std.perf.now_ns() + if sent == 0 { 2_500_000_000 } else { 100_000_000 }
+            say(s, "0123456789")?
+            sent += 1
+        }
+        if theirs is .Some(s) {
+            let had = got.len()
+            let _ = iroh.Endpoint.read(s, mut got, 65_536)?
+            if got.len() > had {
+                if had > 10 { pause = std.num.max(pause, std.perf.now_ns() - last) }
+                last = std.perf.now_ns()
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_from(first, mut buf, 65_536)) is .Ok(from) {
+            if from.addr == home {
+                // One of its short packets, once both have settled.
+                if sent > 1 && !copied && buf.len() < 60 {
+                    copied = true
+                    let _ = std.sys.Net.send_to(second, there, buf.view_of()) ?? 0
+                } else { let _ = std.sys.Net.send_to(first, there, buf.view_of()) ?? 0 }
+            } else { let _ = std.sys.Net.send_to(first, home, buf.view_of()) ?? 0 }
+            buf.clear()
+        }
+        buf.clear()
+        while (try std.sys.Net.recv_from(second, mut buf, 65_536)) is .Ok(_) { buf.clear() }
+    }
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    if copied { .Some((got.len() / 10, pause / 1_000_000)) } else { .None }
+}
+
+test "whoever only listens goes on hearing when somebody sends a packet of theirs on from elsewhere" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for paths in [1u64, 8] {
+            let heard: Option<(u64, u64)> = .None
+            for _ in 0..5 { if heard is .None { heard = heard_beside_a_copy(paths, 0)? } }
+            let .Some((lines, pause)) = heard else { fail std.NotFound {} }
+            assert lines == 40
+            // The lines come a tenth of a second apart. With bquic 0.1.1 it was five seconds.
+            assert pause < 1_500
+        }
+    }
+}
