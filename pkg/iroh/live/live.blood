@@ -23,6 +23,8 @@ const QUIET_ROOM_NS: u64 = 5_000_000_000
 priv const PAUSE_NS: u64 = 15_000
 /// The length of the connection ids `quic` makes.
 priv const CID_LEN: u64 = bquic.CID_LEN
+/// So many packets of a socket are taken in at once. Whatever the app has to say waits that long.
+priv const TURN: u64 = 256
 /// In the poller: the sockets for one address. Those for everyone have 1.
 priv const OWN: u64 = 2
 
@@ -90,6 +92,9 @@ priv struct Sock {
     scouted: u64,
 }
 
+/// A burst of socket `s` that was more than one turn's. Packets from `at` on are left.
+struct Rest { s: u64, at: u64, b: bquic.Burst }
+
 linear struct End {
     raw: u64,
     key: iroh.SecretKey,
@@ -134,6 +139,8 @@ linear struct End {
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
     burst: Vec<bquic.Burst>,
+    /// What is still to be taken in, one of a socket at most.
+    rests: Vec<Rest>,
     /// When there last was a packet of a connection in it.
     used: u64,
     /// A connection has more to send at once.
@@ -240,7 +247,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: transport(config), exchange: config.key_exchange, tls: move tls, retry,
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), dials: [], events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -649,13 +656,7 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native
     for s in 0..e.socks.len_linear() {
         // Nothing there, or an old packet's bad news, which its line's timers handle, ends both.
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
-            let b = e.burst.pop() ?? bquic.Burst.new()
-            for _ in 0..256 / bquic.BURST {
-                if (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
-                e.take_burst(b, s, mut count, now)
-                if !b.is_full() { break }
-            }
-            e.burst = [move b]
+            e.take_some(s, mut count, now)
             continue
         }
         let buf = std.bytes.Bytes.new()
@@ -668,30 +669,50 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native
     }
 }
 
+/// Takes in up to `TURN` packets of socket `s`. On Linux a burst can hold over a thousand. What is left of it is the next turn's.
+priv fn End.take_some(mut e: End, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let left: Option<Rest> = if e.rests.find_index({ r => r.s == s }) is .Some(k) { (try e.rests.swap_remove(k)).ok() } else { .None }
+    let Rest { at, b, .. } = left ?? Rest { s, at: 0, b: e.burst.pop() ?? bquic.Burst.new() }
+    let got: u64 = 0
+    while got < TURN {
+        if at == 0 && (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
+        let end = std.num.min(b.len(), at + TURN - got)
+        e.take_burst(b, at, end, s, mut count, now)
+        got += end - at
+        at = if end < b.len() { end } else { 0 }
+        if at == 0 && !b.is_full() { break }
+    }
+    if at > 0 {
+        e.rests.push(Rest { s, at, b })
+        e.more = true
+    } else { e.burst = [move b] }
+}
+
 /// Takes in what the sockets for one address have, as if it had come to the one for everyone.
 priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     for k in 0..e.owns.len_linear() {
         if e.owns[k].fd.is_empty_linear() { continue }
         let .Some(s) = sock_for(e, e.owns[k].to) else { continue }
         let b = e.burst.pop() ?? bquic.Burst.new()
-        for _ in 0..256 / bquic.BURST {
+        // Linux has none of these, so a burst holds no more than `BURST`.
+        for _ in 0..TURN / bquic.BURST {
             if (try b.receive(e.owns.view_linear()[k].fd.view_linear()[0])) is .Err(_) {
                 e.owns[k].broken = true
                 break
             }
             if b.len() > 0 { e.owns[k].heard = now }
-            e.take_burst(b, s, mut count, now)
+            e.take_burst(b, 0, b.len(), s, mut count, now)
             if !b.is_full() { break }
         }
         e.burst = [move b]
     }
 }
 
-/// Takes in packets that came to our address `s`.
-priv fn End.take_burst(mut e: End, b: bquic.Burst, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// Takes in packets `at` to `end`, which came to our address `s`.
+priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     // Two packets that are full. Only answers to what we send are shorter.
     if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 { e.flood = true }
-    for k in 0..b.len() { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
+    for k in at..end { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
 }
 
 /// Does what is due, and sends what there is to send.
@@ -895,7 +916,7 @@ priv fn State.before(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller,
     s.ends[i].tend(mut poller, mut count, now)
     s.count = count
     s.ends[i].waiting = true
-    if s.ends[i].more || !s.ends[i].events.is_empty() { return 0 }
+    if s.ends[i].more || !s.ends[i].rests.is_empty() || !s.ends[i].events.is_empty() { return 0 }
     // The round took time of its own.
     s.ends[i].idle_ns(limit, std.sys.Clock.now())
 }
@@ -908,7 +929,7 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
     let count = s.count
     let now = std.sys.Clock.now()
     s.ends[i].waiting = false
-    if ready.any({ r => r.token.raw == 1 }) { s.ends[i].take_in(mut count, now) }
+    if ready.any({ r => r.token.raw == 1 }) || !s.ends[i].rests.is_empty() { s.ends[i].take_in(mut count, now) }
     if ready.any({ r => r.token.raw == OWN }) { s.ends[i].take_own(mut count, now) }
     if ready.any({ r => r.token.raw >= iroh.OURS }) {
         s.ends[i].notice(ready)
