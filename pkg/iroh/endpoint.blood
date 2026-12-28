@@ -348,7 +348,8 @@ pub shareable service Endpoint {
     fn trust(_conn: Conn) {}
     /// This machine's network is another now, or may be: what was set up for a path is made anew.
     fn network_changed(_at: Binding) {}
-    /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side.
+    /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side. If the goodbye gets
+    /// lost, a peer that sends is told again, as long as the binding is open.
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error };
     fn open(conn: Conn) -> Stream fails { Error };
     /// Opens a stream that only we write to.
@@ -386,6 +387,9 @@ pub shareable service Endpoint {
     /// and `context`, of at most 65,535. For keys of the app's own.
     fn export_key(conn: Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { Error };
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
-    /// read what was sent last, for a second at most.
+    /// read what was sent last, for a second at most. A peer whose goodbye gets lost notices only after its `idle_ms`.
     fn close(at: Binding) fails { Error };
+    /// The same, but first says goodbye to every peer and waits until each has answered, or can't be reached, for `ms` at most, never
+    /// more than a minute. 3,000 is what iroh takes. Whoever sends meanwhile is told again.
+    fn close_within(at: Binding, ms: u64) fails { Error };
 }

@@ -196,7 +196,7 @@ priv fn listen(what: str, how: str, args: Vec<str>, config: iroh.Config) needs {
     let ears = Ears { poller: [], events: [] }
     if by_work { ears.poller.push(iroh.Endpoint.lend(at)?) }
     if what == "take" { take(at, mut ears, args.contains("pauses"))? } else { keys(at, how, mut ears, if args.contains("longer") { 40 } else if args.contains("long") { 12 } else { 5 })? }
-    iroh.Endpoint.close(at)?
+    iroh.Endpoint.close_within(at, 3_000)?
     if by_work { std.sys.Poll.close(mut ears.poller[0])? }
 }
 
@@ -219,7 +219,7 @@ priv fn give(how: str, rounds: u64, config: iroh.Config) needs { iroh.Endpoint }
     // Until the last bytes are through.
     let end = std.perf.now_ns() + 3_000_000_000
     while std.perf.now_ns() < end { let _ = iroh.Endpoint.next(at, 100)? }
-    iroh.Endpoint.close(at)?
+    iroh.Endpoint.close_within(at, 3_000)?
 }
 
 priv fn relay(how: str, args: Vec<str>) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error, std.Malformed, std.Overflow } {

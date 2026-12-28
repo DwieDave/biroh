@@ -366,4 +366,6 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn send_datagram(conn: Conn, message: [u8], _drop_oldest: bool) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }
     fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read_datagram(conn, mut into)? } }
     fn close(at: Binding) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
+    /// No goodbye gets lost here.
+    fn close_within(at: Binding, _ms: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
 }

@@ -109,6 +109,7 @@ priv layer Broken: iroh.Endpoint {
     fn reset(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn stop(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn close(_at: iroh.Binding) fails { iroh.Error } {}
+    fn close_within(_at: iroh.Binding, _ms: u64) fails { iroh.Error } {}
 }
 
 test "why the network work ended is said, and whoever waits is told that it did" {

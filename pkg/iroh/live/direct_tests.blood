@@ -914,3 +914,118 @@ test "packets grow to what both ends allow and no further" {
         }
     }
 }
+
+/// Takes away what waits for `e`, and says how many packets that were.
+priv fn lose(mut e: End) -> u64 needs { std.sys.Net } {
+    let (buf, n) = (std.bytes.Bytes.new(), 0u64)
+    for s in e.socks.view_linear() { while (try std.sys.Net.recv_from(s.fd, mut buf, 65_536)) is .Ok(_) { n += 1 } }
+    for o in e.owns.view_linear() { for fd in o.fd.view_linear() { while (try std.sys.Net.recv_from(fd, mut buf, 65_536)) is .Ok(_) { n += 1 } } }
+    n
+}
+
+/// `a` says goodbye and `b` does not get it, but says something itself, unless `silent`: after how many ms `b` knows, 9,999 if not within two seconds,
+/// and how many connections `a` still keeps two seconds later.
+priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let count: u64 = 50
+    if silent {
+        // Whoever has just met still has things to say by itself.
+        for _ in 0..300 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+        }
+    }
+    let _ = lose(mut b)
+    End.close_line(mut a, 0, 7, "enough", std.sys.Clock.now())
+    if lose(mut b) == 0 { return (9_998, 0) }
+    if !silent { b.lines[0].quic.send_datagram("are you there?") ?? () }
+    let (start, took) = (std.sys.Clock.now(), 9_999u64)
+    while std.sys.Clock.now() < start + 2 * SECOND {
+        alone(mut b, 5, mut count)?
+        alone(mut a, 5, mut count)?
+        if took == 9_999 && b.lines.is_empty_linear() { took = (std.sys.Clock.now() - start) / MILLI }
+        if took < 9_999 && a.leaving.is_empty_linear() { break }
+    }
+    (took, a.leaving.len_linear())
+}
+
+/// How often `a` says goodbye again when 10,000 packets come for a connection that it has closed.
+priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let (now, count, packet) = (std.sys.Clock.now(), 50u64, std.bytes.Bytes.new())
+    b.lines[0].quic.send_datagram("again and again") ?? ()
+    let _ = b.lines[0].quic.write_packet(mut packet, now) ?? 0
+    End.close_line(mut a, 0, 0, "", now)
+    let _ = lose(mut b)
+    let (near, far) = (a.socks[0].near, b.socks[0].near)
+    for _ in 0..10_000 { End.receive(mut a, packet.view_of(), .None, 0, near, far, mut count, now) }
+    lose(mut b)
+}
+
+/// Which connections `a` still knows of three that it has closed, when it may keep two.
+priv fn last_to_leave(mut a: End, mut b: End) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let count: u64 = 50
+    for raw in [11u64, 12, 13] {
+        let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", raw, std.sys.Clock.now())?
+        for _ in 0..200 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+            if a.lines.view_linear().any({ l => l.raw == raw && l.up }) { break }
+        }
+    }
+    while a.lines.len_linear() > 0 { End.close_line(mut a, 0, 0, "", std.sys.Clock.now()) }
+    let order: Vec<u64> = []
+    for l in a.leaving.view_linear() { order.push(l.raw) }
+    End.keep_leaving(mut a, 2)
+    let left: Vec<u64> = []
+    for l in a.leaving.view_linear() { left.push(l.raw) }
+    if order.len() == 3 && left == order.slice(1, 3) { left } else { [] }
+}
+
+/// Two endpoints on this machine.
+priv fn two_here() -> (End, End) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+    defer {
+        k1.wipe()
+        k2.wipe()
+    }
+    let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+    let a = end_bind(k1, config, 1)?
+    let b = end_bind(k2, config, 2) catch { x => {
+        end_close(move a, std.sys.Clock.now())
+        fail x
+    } }
+    (move a, move b)
+}
+
+test "a goodbye that got lost is said again to a peer that still sends, and nothing is kept of it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try goodbye_lost(mut a, mut b, false)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (took, left) = got?
+        assert took < 1_000 && left == 0
+    }
+}
+
+test "10,000 packets to a closed connection get a handful of answers" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try answers_to_flood(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let n = got?
+        assert n > 0 && n <= 15
+    }
+}
+
+test "of too many that leave the oldest is forgotten first" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try last_to_leave(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert (got?).len() == 2
+    }
+}
