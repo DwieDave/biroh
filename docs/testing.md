@@ -2,10 +2,10 @@
 
 ```sh
 blood pkg fetch
-blood test
+blood test --skip-tag iroh
 ```
 
-The first line gets the packages that `package.lock` names. Once is enough. The tests talk to 127.0.0.1 only.
+The first line gets the packages that `package.lock` names. Once is enough. The second leaves out the tests against iroh. The tests talk to 127.0.0.1 only.
 
 ## Against iroh
 
@@ -16,7 +16,7 @@ These tests need a small Rust program with iroh 1.7.0, in `pkg/iroh/interop`:
 IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 ```
 
-Without the program they pass and test nothing. With `IROH_INTEROP` set they fail if it isn't there.
+Without the program they fail. To leave them out, run `blood test --skip-tag iroh`.
 
 One more test talks to number zero's public servers, with keys made for it. It runs only with `IROH_N0=1`.
 

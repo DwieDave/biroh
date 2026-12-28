@@ -299,7 +299,7 @@ test "one-way streams, a message, and what the other side has or refuses, over t
 priv fn wait_iroh(relayed: bool, dials_us: bool) -> str
     needs { std.sys.Host, iroh.Endpoint, iroh.wait.Board, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Missing, iroh.wait.Error, iroh.Error }
 {
-    let .Some(path) = peer_path() else { return "" }
+    let path = peer_path()?
     let host = spawn(path, if relayed { ["serve", "--relay"] } else { ["serve"] })?
     defer host.abort()
     let heard = std.bytes.Bytes.new()
@@ -360,6 +360,7 @@ priv fn wait_iroh(relayed: bool, dials_us: bool) -> str
     }
 }
 
+@tag("iroh")
 test "one-way streams and messages between iroh and us, whoever dials, directly and through a relay" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
         for relayed in [false, true] {

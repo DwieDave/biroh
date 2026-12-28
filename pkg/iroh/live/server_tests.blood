@@ -539,7 +539,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native
         assert hear(a, b, stream, long.len(), 10_000)? == long
         iroh.Endpoint.close(b)?
 
-        let .Some(path) = peer_path() else { return true }
+        let path = peer_path()?
         let there = spawn(path, ["serve", "--at", url.clone(), "--ca", ca.clone()])?
         defer there.abort()
         let seen = std.bytes.Bytes.new()
@@ -562,6 +562,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native
     true
 }
 
+@tag("iroh")
 test "our endpoints and iroh's talk through our https relay, in every combination" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
         let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?

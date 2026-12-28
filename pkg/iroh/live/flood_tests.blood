@@ -136,13 +136,14 @@ test "first packets alone do not keep a device from being reached" {
     }
 }
 
+@tag("iroh")
 test "iroh reaches us while strangers hold the places for first packets" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
         defer iroh.Endpoint.close(at) ?? ()
         // All but those with a place, so iroh, from the same host and just as unknown, is asked as well.
         assert flood(at, 64)? == 64 - MAX_OF_ONE
-        if peer_path() is .Some(path) { assert take_call(at, path, ["--addr", iroh.Endpoint.address(at)?.direct[0].text()])? }
+        assert take_call(at, peer_path()?, ["--addr", iroh.Endpoint.address(at)?.direct[0].text()])?
     }
 }
 

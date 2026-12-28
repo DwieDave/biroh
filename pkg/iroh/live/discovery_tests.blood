@@ -120,9 +120,9 @@ test "a dead address is left for the next one, and a new address of ours is noti
     }
 }
 
-/// Asks iroh's relay, then has iroh ask ours. True when both heard the truth, or when there is no iroh to try it with.
+/// Asks iroh's relay, then has iroh ask ours. True when both heard the truth.
 priv fn both_ways() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, Missing, std.NotFound, iroh.Error } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     let host = spawn(path, ["serve", "--relay", "--tls"])?
     defer host.abort()
     let heard = std.bytes.Bytes.new()
@@ -152,13 +152,14 @@ priv fn both_ways() -> bool needs { std.sys.Host, bquic.native.Native, std.test.
     said(mut caller, mut printed, "seen")? == bound
 }
 
+@tag("iroh")
 test "iroh's relay tells us our address, and our server tells iroh" {
     provide { std.sys.Host, bquic.native.Native } { assert both_ways()? }
 }
 
-/// Whether iroh's endpoint, not a relay's host, says rightly where our packets come from, or there is no iroh to try it with.
+/// Whether iroh's endpoint, not a relay's host, says rightly where our packets come from.
 priv fn told_by_peer() -> bool needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.KeyError, bquic.Error } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     let host = spawn(path, ["serve", "--observe"])?
     defer host.abort()
     let heard = std.bytes.Bytes.new()
@@ -190,6 +191,7 @@ priv fn told_by_peer() -> bool needs { std.sys.Host, bquic.native.Native } fails
     c.seen_at() is .Some(at) && unmapped(at) == near
 }
 
+@tag("iroh")
 test "iroh's endpoint tells us our address, too, if both want that" {
     provide { std.sys.Host, bquic.native.Native } { assert told_by_peer()? }
 }
