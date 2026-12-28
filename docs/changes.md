@@ -22,6 +22,7 @@ Known:
 - On Linux a short message beside a large download may wait until up to four full receives are worked through, together up to 4,608 packets. We found this by reading the code and have not measured it.
 - **A message alone comes back later than with 0.3.0** when there is no line between: after 0.091 ms instead of 0.088 in the median, and 99 % come back within 0.25 ms instead of 0.17. For iroh we measured 0.141 and 0.28 ms, in another run. During a transfer the message comes back 7.5 % sooner than with 0.3.0, and the transfer is 13 % faster. See the [benchmarks](benchmarks.md#without-a-line-between).
 - What 0.3.0 says about a message alone through our https relay still holds.
+- **A peer may learn late that you closed a connection.** We say so in one packet and then forget the connection, in 0.3.0 too. When that packet gets lost, the peer notices only after `idle_ms` of silence, 30 seconds unless you set it. We saw that now and then under load, at the end of a transfer. What had arrived by then is not lost. iroh repeats the packet, and 0.3.2 will too.
 
 ## 0.3.0
 
