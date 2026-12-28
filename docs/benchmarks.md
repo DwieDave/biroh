@@ -3,8 +3,8 @@
 biroh 0.3 beside iroh 1.7.0. 0.3's default for `congestion` is `.Cubic`, as in iroh, and `.Bbr` is a setting, so the tables show both.
 
 - **Where:** one Mac talking to itself, an Apple M5 Pro with 18 cores and Blood 0.0.23. The "lines" are a small program, [`line.c`](../pkg/iroh/speed/line.c), that holds packets back. None of this is a real network.
-- **When:** the lines and the relay on 26 December 2026, by day, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed. The parts [without a line](#without-a-line-between), [through an https relay](#our-https-relay-and-irohs) and [memory](#memory) are from the night after, on a calm Mac.
-- **What:** the lines with biroh at commit `1a47c04` and bquic v0.1.1, the calm parts with the same commit and v0.1.2, the [relay under load](#the-relay-under-load) with `379640d` and v0.1.0. 0.3.0 came with bquic v0.1.2, and 0.3.1 comes with v0.2.1. The `.Bbr` columns were measured before 0.3.1. Its rate has been mended since: over 40 s on the 100 ms line, bquic's own program now carries 8.38 MB/s where it carried 7.72, and iroh 8.30 beside it (20 pairs). iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
+- **When:** the lines and the relay on 26 December 2026, the lines over 40 seconds on 27 December, while other work ran on the same Mac. That makes everything slower and the numbers rougher. It is the same for both sides, so read the comparison and not the speed. The parts [without a line](#without-a-line-between), [through an https relay](#our-https-relay-and-irohs) and [memory](#memory) are from the night after, on a calm Mac.
+- **What:** the lines over 40 seconds with biroh 0.3.1, those over 12 seconds with commit `1a47c04` and bquic v0.1.1, the calm parts with the same commit and v0.1.2, the [relay under load](#the-relay-under-load) with `379640d` and v0.1.0. 0.3.0 came with bquic v0.1.2, and 0.3.1 comes with v0.2.1. iroh's endpoints are `pkg/iroh/interop`, its relay is `iroh-relay` 1.7.0.
 
 ## A message during a large transfer
 
@@ -12,35 +12,42 @@ One connection carries a transfer. Beside it, short messages go to the other end
 
 Every side ran at the same moment, each over a simulated line of its own. A cell is the median of these runs. The last two columns compare the runs of the same moment: the median of the differences as a share of the other side's median, how many of the pairs biroh won, and the verdict. **Ahead** or **behind** means that a two-sided sign test is clear at 5 % and that the difference is at least 0.5 %. Everything else is level.
 
+**Over 40 seconds, with 0.3.1:**
+
 | line | | biroh | with `.Bbr` | iroh 1.7.0 | biroh against iroh | with `.Bbr` against iroh |
 |---|---|--:|--:|--:|---|---|
-| 20 Mbit/s, 40 ms, long queue (1.25 MB), 12 s | median message, ms | 433 | 94.7 | 459 | -6.5 %, 25 of 30, ahead | -79.2 %, 30 of 30, ahead |
+| 20 Mbit/s, 40 ms, long queue (1.25 MB) | median message, ms | 456 | 128.1 | 477 | -5.7 %, 16 of 16, ahead | -74.7 %, 16 of 16, ahead |
+|  | slowest message, ms | 602 | 353 | 636 | -4.9 %, 12 of 16, level | -45.1 %, 15 of 16, ahead |
+|  | transfer, MB/s | 2.442 | 2.316 | 2.442 | 0.0 %, 2 of 16, level | -4.9 %, 0 of 16, **behind** |
+| 20 Mbit/s, 40 ms, short queue (250 kB) | median message, ms | 113.6 | 89.6 | 114.3 | -1.6 %, 12 of 20, level | -22.1 %, 20 of 20, ahead |
+|  | slowest message, ms | 251 | 247 | 244 | +0.3 %, 9 of 20, level | -8.7 %, 14 of 20, level |
+|  | transfer, MB/s | 2.354 | 2.316 | 2.345 | +0.1 %, 12 of 20, level | -1.8 %, 2 of 20, **behind** |
+| 100 ms | median message, ms | 111.9 | 111.3 | 117.9 | -3.2 %, 20 of 20, ahead | -3.3 %, 20 of 20, ahead |
+|  | slowest message, ms | 327 | 345 | 335 | +2.9 %, 9 of 20, level | +4.1 %, 6 of 20, level |
+|  | transfer, MB/s | 8.78 | 8.79 | 8.56 | +2.7 %, 17 of 20, ahead | +2.7 %, 17 of 20, ahead |
+
+**Over 12 seconds, measured before 0.3.1,** with `1a47c04` and bquic v0.1.1:
+
+| line | | biroh | with `.Bbr` | iroh 1.7.0 | biroh against iroh | with `.Bbr` against iroh |
+|---|---|--:|--:|--:|---|---|
+| 20 Mbit/s, 40 ms, long queue (1.25 MB) | median message, ms | 433 | 94.7 | 459 | -6.5 %, 25 of 30, ahead | -79.2 %, 30 of 30, ahead |
 |  | slowest message, ms | 520 | 216 | 541 | -4.2 %, 21 of 30, ahead | -62.0 %, 30 of 30, ahead |
 |  | transfer, MB/s | 2.442 | 2.306 | 2.442 | 0.0 %, 3 of 30, level | -5.6 %, 0 of 30, **behind** |
-| the same, 40 s | median message, ms | 460 | 107.2 | 475 | -2.9 %, 20 of 20, ahead | -78.1 %, 20 of 20, ahead |
-|  | slowest message, ms | 583 | 315 | 620 | -5.6 %, 15 of 20, ahead | -51.1 %, 20 of 20, ahead |
-|  | transfer, MB/s | 2.442 | 2.333 | 2.442 | 0.0 %, 6 of 20, level | -4.4 %, 0 of 20, **behind** |
-| 20 Mbit/s, 40 ms, short queue (250 kB), 12 s | median message, ms | 115.0 | 83.7 | 116.5 | -2.2 %, 20 of 30, level | -30.3 %, 30 of 30, ahead |
+| 20 Mbit/s, 40 ms, short queue (250 kB) | median message, ms | 115.0 | 83.7 | 116.5 | -2.2 %, 20 of 30, level | -30.3 %, 30 of 30, ahead |
 |  | slowest message, ms | 210 | 178.7 | 227 | -2.1 %, 18 of 30, level | -19.5 %, 28 of 30, ahead |
 |  | transfer, MB/s | 2.414 | 2.331 | 2.407 | 0.0 %, 15 of 30, level | -3.2 %, 0 of 30, **behind** |
-| the same, 40 s | median message, ms | 111.6 | 86.0 | 113.9 | -1.2 %, 13 of 20, level | -22.1 %, 19 of 20, ahead |
-|  | slowest message, ms | 257 | 263 | 281 | -5.1 %, 14 of 20, level | -8.3 %, 16 of 20, ahead |
-|  | transfer, MB/s | 2.354 | 2.248 | 2.342 | +0.47 %, 15 of 20, level | -3.1 %, 0 of 20, **behind** |
-| 20 Mbit/s, 100 ms, very short queue (30 kB), 12 s | median message, ms | 103.8 | 104.9 | 108.1 | -3.6 %, 30 of 30, ahead | -2.6 %, 29 of 30, ahead |
+| 20 Mbit/s, 100 ms, very short queue (30 kB) | median message, ms | 103.8 | 104.9 | 108.1 | -3.6 %, 30 of 30, ahead | -2.6 %, 29 of 30, ahead |
 |  | slowest message, ms | 198.8 | 210 | 207 | -6.4 %, 19 of 30, level | -1.6 %, 16 of 30, level |
 |  | transfer, MB/s | 1.074 | 1.556 | 1.006 | +3.5 %, 17 of 30, level | +31.9 %, 28 of 30, ahead |
-| 100 ms, 12 s | median message, ms | 102.7 | 102.9 | 104.2 | -1.1 %, 29 of 30, ahead | -1.3 %, 28 of 30, ahead |
+| 100 ms | median message, ms | 102.7 | 102.9 | 104.2 | -1.1 %, 29 of 30, ahead | -1.3 %, 28 of 30, ahead |
 |  | slowest message, ms | 223 | 208 | 217 | +2.8 %, 14 of 30, level | -4.1 %, 17 of 30, level |
 |  | transfer, MB/s | 10.64 | 9.97 | 10.28 | +3.9 %, 28 of 30, ahead | -2.9 %, 11 of 30, level |
-| 100 ms, 40 s | median message, ms | 112.3 | 110.2 | 116.2 | -3.2 %, 20 of 20, ahead | -4.4 %, 20 of 20, ahead |
-|  | slowest message, ms | 343 | 360 | 361 | -1.5 %, 12 of 20, level | +5.0 %, 8 of 20, level |
-|  | transfer, MB/s | 8.74 | 7.96 | 8.52 | +1.8 %, 18 of 20, ahead | -7.4 %, 1 of 20, **behind** |
 
-- **The default is behind iroh in none of the 21 rows.** It is ahead in 9 and level in 12. Two of the level rows owe that to the 0.5 %, both transfers. With a long queue over 12 seconds biroh won 3 pairs of 30 and lost 13, with 14 equal and a difference of 0.00 %. With a short queue over 40 seconds it won 15 of 20 and lost 4, by 0.47 %. We added the 0.5 % after the first rows, because of such a case.
-- **`.Bbr` is behind with its transfer on five of the seven lines,** by 3 to 7 %, and level on the sixth. With a queue of only 20 packets it is 32 % faster.
-- **The weakest rows** are those of the very short queue. 8 of its 38 groups were left out because the Mac was too busy. So were 2 of 22 on each of the lines over 40 seconds.
+- **The default is behind iroh in none of the 21 rows.** It is ahead in 8 and level in 13. One of the level rows owes that to the 0.5 %, the transfer with a long queue over 12 seconds: biroh won 3 pairs of 30 and lost 13, with 14 equal and a difference of 0.00 %. We added the 0.5 % after the first rows, because of such a case.
+- **`.Bbr` is behind with its transfer on every line of 20 Mbit/s,** by 2 to 6 %, except where only 20 packets can wait: there it is 32 % faster. On the line of 100 ms it is 3 % ahead over 40 seconds with 0.3.1, and was level over 12 seconds before.
+- **The weakest rows** are those of the long queue over 40 seconds and of the very short queue. 14 of 30 groups and 8 of 38 were left out because the Mac was too busy. So were 4 of 24 on the line of 100 ms over 40 seconds, and 2 of 22 with the short queue.
 
-The Mac's load in the runs that count was 28 to 69 on four of the lines. It went up to 83 with the long queue over 40 seconds, to 98 with the short one over 40 seconds and to 99 with the very short one. Every value is in [`measured-pairs.json`](../pkg/iroh/speed/measured-pairs.json), which also has v0.2.2 in the same pairs. What changes for whoever comes from there is in the [changes](changes.md#030).
+The Mac's load in the runs that count was 28 to 95 over 40 seconds. Over 12 seconds it was 28 to 54 on three of the lines, and 42 to 99 with the very short queue. Every value is in [`measured-pairs.json`](../pkg/iroh/speed/measured-pairs.json), which also has v0.2.2 in the same pairs, and 0.3.0 with its default in those over 40 seconds. What changes for whoever comes from there is in the [changes](changes.md).
 
 ## Without a line between
 
@@ -57,6 +64,16 @@ biroh's packets were held to 1,452 bytes with `max_packet`, which is also the mo
 | 99 % of them within, ms | 0.15 | 0.16 | 0.28 | -45.9 %, 20 of 20, ahead | -47.0 %, 19 of 20, ahead |
 
 These rows don't have the slowest message of a run. In ten more rounds of the same night, the slowest message alone took about as long as iroh's. Those rounds also have v0.2.2 beside them.
+
+**0.3.1 beside 0.3.0,** 20 rounds in turns on a calm Mac, load 5 to 16, both with the default. **Behind** here means behind 0.3.0. iroh's values are those of the table above, from another run.
+
+| | 0.3.1 | 0.3.0 | 0.3.1 against 0.3.0 | iroh 1.7.0 |
+|---|--:|--:|---|--:|
+| median message during a transfer, ms | 0.296 | 0.321 | -7.5 %, 17 of 20, ahead | 3.36 |
+| 99 % of them within, ms | 0.60 | 0.53 | +9.2 %, 8 of 20, level | 12.3 |
+| transfer, MB/s | 1,198 | 1,060 | +13 %, 17 of 20, ahead | 321 |
+| median message alone, ms | 0.091 | 0.088 | +2.3 %, 4 of 20, **behind** | 0.141 |
+| 99 % of them within, ms | 0.25 | 0.17 | +14 %, 5 of 20, **behind** | 0.28 |
 
 ## Our https relay and iroh's
 

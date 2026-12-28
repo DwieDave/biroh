@@ -9,7 +9,7 @@ bquic is v0.2.1 now. What that mends:
 - **After a long gap in the line** a connection goes on within about two seconds. In 0.3.0 that could take as long again as the gap.
 - A peer that closes the connection gets an answer, so it is done after one round trip.
 - A flood of packets from made-up addresses no longer takes all places of a `DiscoveryServer`.
-- `.Bbr` finds back to its rate.
+- **`.Bbr` finds back to its rate.** Over 40 seconds its transfer is now 2 to 3 % faster than 0.2.2's on all three lines we measured, and messages take about as long. On the line of 100 ms 0.3.0 was 6 % slower than 0.2.2.
 
 bquic's own tests and simulations show the first two. We have not made them happen in biroh.
 
@@ -20,6 +20,7 @@ What a program has to change: `DiscoveryServer.bind` needs `std.sys.Clock`. Whoe
 Known:
 
 - On Linux a short message beside a large download may wait until up to four full receives are worked through, together up to 4,608 packets. We found this by reading the code and have not measured it.
+- **A message alone comes back later than with 0.3.0** when there is no line between: after 0.091 ms instead of 0.088 in the median, and 99 % come back within 0.25 ms instead of 0.17. For iroh we measured 0.141 and 0.28 ms, in another run. During a transfer the message comes back 7.5 % sooner than with 0.3.0, and the transfer is 13 % faster. See the [benchmarks](benchmarks.md#without-a-line-between).
 - What 0.3.0 says about a message alone through our https relay still holds.
 
 ## 0.3.0
