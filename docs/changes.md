@@ -33,6 +33,8 @@ iroh.Config { alpns: ["example/1"], congestion: .Bbr }
 
 With it, the median message comes back 6 % sooner on that line than with 0.2.2, and the transfer is as fast. **On a line of 100 ms the transfer with `.Bbr` is slower than with 0.2.2** when it takes long: by 6 % over 40 seconds, in 16 of 20 pairs of runs. Over 12 seconds there was no clear difference.
 
+The values of the runs over 40 seconds in this section are in [`measured-pairs.json` of v0.3.0](https://github.com/DwieDave/biroh/blob/v0.3.0/pkg/iroh/speed/measured-pairs.json). The file here has those of 0.3.1.
+
 The new default against 0.2.2's, on the other lines we measured:
 
 - 100 ms: the transfer is 3 to 5 % faster, and messages take about as long.
