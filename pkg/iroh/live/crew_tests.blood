@@ -354,3 +354,90 @@ test "small packets alone and many at once stay in order, whoever sends them" {
         }
     }
 }
+
+/// Puts a client at one of two workers that a test runs by hand, and gives the far end of its connection.
+priv fn seat_by_hand(h: Hall, listener: std.os.Fd, n: u64) -> std.os.Fd needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move far)
+    let fd = std.sys.Net.accept(listener)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let (id, now) = (id_of(n.to_u8()), std.sys.Clock.now())
+    let seat = h.enter(id.to_bytes(), n)
+    let none: Vec<bquic.TlsPipe> = Vec.new_linear()
+    let sent = h.newcomers[(seat ?? Seat { worker: 0, n }).worker].try_send(Guest {
+        n, fd: move fd, host: .None, tls: move none, phase: .In, due: NEVER, heard: now, asked: 0, challenge: [0u8; 16], token: .None, id: id.to_bytes(), who: .Some(id),
+        rx: std.bytes.Bytes.new(), scanned: 0, part: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
+        wants_room: false, fresh: false, lent: false, told: Set.new(), seats: Set.new(),
+    })
+    match move sent {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let_go(move item)
+            fail std.NotFound {}
+        },
+    }
+    move far
+}
+
+/// So many clients of one worker each have a small packet for a client of the other, which sleeps. How many the first one sends
+/// itself, whether the other is woken, and for how many of its clients nothing waits once that has had its turn.
+priv fn shares(clients: u64) -> (u64, bool, u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Admission } fails { iroh.Error, std.sys.IoError, std.NotFound }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let h = Hall.new(2, 65_536, 1_024)?
+    defer h.close()
+    let pollers: Vec<std.sys.Poller> = Vec.new_linear()
+    defer std.Vec.drain_with(move pollers) { move p => std.sys.Poll.close(mut p) ?? () }
+    let crew: Vec<std.sync.Mutex<Worker>> = Vec.new_linear()
+    defer std.Vec.drain_with(move crew) { move w =>
+        let worker = std.sync.Mutex.into_inner(move w)
+        worker.close()
+    }
+    let ends: Vec<std.os.Fd> = Vec.new_linear()
+    defer std.Vec.drain_with(move ends) { move fd => std.sys.Net.close_quiet(move fd) }
+    for k in 0..2u64 {
+        pollers.push_linear(std.sys.Poll.open()?)
+        h.wakers.push_linear(pollers[k].waker(std.sys.Token { raw: 0 })?)
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [], said: false, held: .None, helped: 0 }))
+    }
+    // They go to the two in turns.
+    for n in 1..=2 * clients { ends.push_linear(seat_by_hand(h, listener, n)?) }
+    // Everybody sits down and hears that it is in. Then both sleep.
+    for _ in 0..2 {
+        for k in 0..2u64 {
+            let busy: Vec<u64> = []
+            crew[k].with { mut w =>
+                let _ = w.begin(mut pollers[k], h, mut busy)
+                w.go_round(mut pollers[k], crew, [], h, mut busy)
+                let _ = w.begin(mut pollers[k], h, mut busy)
+            }
+        }
+    }
+    let (ready, busy): (Vec<std.sys.PollEvent>, Vec<u64>) = ([], [])
+    crew[0].with { mut w =>
+        for i in 0..w.guests.len_linear() {
+            let n = w.guests[i].n
+            http.ws_encode_frame_into(mut w.guests[i].rx, true, http.WS_OPCODE_BINARY, packet_to((n + 1).to_u8(), "hello").view_of(), .Some([1, 2, 3, 4]))
+            ready.push(std.sys.PollEvent { token: std.sys.Token { raw: n }, readable: true, writable: false, hangup: false, error: false })
+        }
+        w.go_round(mut pollers[0], crew, ready, h, mut busy)
+    }
+    let (left, asleep) = h.desks[1].with { mut d => (d.fresh.len(), d.asleep) }
+    crew[1].with { mut w => w.go_round(mut pollers[1], crew, [], h, mut busy) }
+    let done = crew[1].with { mut w =>
+        let done: u64 = 0
+        for g in w.guests.view_linear() { if g.waiting() == 0 { done += 1 } }
+        done
+    }
+    (clients - left, !asleep, if h.desks[1].with({ mut d => d.fresh.is_empty() }) { done } else { 0 })
+}
+
+test "a worker sends a few packets a round for one that sleeps, and lets it sleep" {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .Some("t")) } { assert shares(HELP)? == (HELP, false, HELP) }
+}
+
+test "many clients with one small packet each do not make one worker do the work of two" {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .Some("t")) } { assert shares(20)? == (HELP, true, 20) }
+}

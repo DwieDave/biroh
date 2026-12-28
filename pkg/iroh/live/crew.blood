@@ -17,6 +17,9 @@ priv const WAKE: u64 = 0
 priv const IDLE_NS: u64 = SECOND
 /// Up to this a packet is sent for a worker that sleeps. More is worth its waking, as the two work side by side then.
 priv const SMALL: u64 = 1_500
+/// So many packets a worker sends for others in one round. With more to do they are woken, or many clients that each say little
+/// would have it do everybody's work.
+const HELP: u64 = 4
 
 /// A connection that is logged in: whose client it is, and its token there.
 @derive(Copy, Eq, Hash)
@@ -70,7 +73,7 @@ struct Hall {
     why: std.sync.Mutex<Option<iroh.Error>>,
 }
 
-priv linear struct Worker {
+linear struct Worker {
     k: u64,
     guests: Vec<Guest>,
     at: Map<u64, u64>,
@@ -82,6 +85,8 @@ priv linear struct Worker {
     said: bool,
     /// Has a packet, and its worker sleeps and is not woken yet.
     held: Option<Seat>,
+    /// How many it has sent for others in this round.
+    helped: u64,
 }
 
 /// Serves with `threads` threads beside this one, 64 at most, until its task scope is cancelled. Then all of them have ended, and
@@ -106,7 +111,7 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     for k in 0..threads {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
-        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [], said: false, held: .None }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [], said: false, held: .None, helped: 0 }))
         pollers.push_linear(std.sync.Mutex.new(move poller))
         match move made { .Ok(w) => h.wakers.push_linear(move w), .Err(e) => fail io(e) }
     }
@@ -310,7 +315,7 @@ priv fn Hall.pass_on(h: Hall, left: Vec<Seat>, id: [u8; 32], told: Set<Seat>) {
     for peer in told.items_view() { h.post(peer, http.WS_OPCODE_BINARY, message.view_of()) }
 }
 
-priv fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net } {
+fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net } {
     let Worker { guests, .. } = move w
     std.Vec.drain_with(move guests) { move g => let_go(move g) }
 }
@@ -335,7 +340,7 @@ priv fn take_turns(mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>
 }
 
 /// What others had for it. True: it may sleep.
-priv fn Worker.begin(mut w: Worker, mut poller: std.sys.Poller, h: Hall, mut busy: Vec<u64>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+fn Worker.begin(mut w: Worker, mut poller: std.sys.Poller, h: Hall, mut busy: Vec<u64>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let orders = std.mem.replace(mut w.late, [])
     let idle = h.desks[w.k].with { mut d =>
         std.Vec.drain_with(std.mem.replace(mut d.orders, [])) { move o => orders.push(move o) }
@@ -347,16 +352,18 @@ priv fn Worker.begin(mut w: Worker, mut poller: std.sys.Poller, h: Hall, mut bus
     idle
 }
 
-priv fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, ready: Vec<std.sys.PollEvent>, h: Hall, mut busy: Vec<u64>)
+fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, ready: Vec<std.sys.PollEvent>, h: Hall, mut busy: Vec<u64>)
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission }
 {
     let now = std.sys.Clock.now()
+    w.helped = 0
     for event in ready {
         if event.token.raw != WAKE && w.at.lookup(event.token.raw) is .Some(i) {
             busy.push(event.token.raw)
             w.hear(i, now, mut poller, h)
-            if std.mem.replace(mut w.held, .None) is .Some(seat) && !((crew[seat.worker].try_with { mut other => other.send_for(seat.n, h) }) ?? false) {
-                h.wakers[seat.worker].wake()
+            if std.mem.replace(mut w.held, .None) is .Some(seat) {
+                w.helped += 1
+                if !((crew[seat.worker].try_with { mut other => other.send_for(seat.n, h) }) ?? false) { h.wakers[seat.worker].wake() }
             }
         }
     }
@@ -463,7 +470,7 @@ priv fn Worker.take_message(mut w: Worker, i: u64, move message: Vec<u8>, h: Hal
             let .Some(peer) = h.newest(to) else { return }
             if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, w.guests[i].id)
-            let alone = !w.said && message.len() <= SMALL
+            let alone = !w.said && w.helped < HELP && message.len() <= SMALL
             w.said = true
             // It is not the only one, so its worker is worth waking.
             if std.mem.replace(mut w.held, .None) is .Some(seat) { h.wakers[seat.worker].wake() }
