@@ -49,6 +49,8 @@ Every side ran at the same moment, each over a simulated line of its own. A cell
 
 The Mac's load in the runs that count was 28 to 95 over 40 seconds. Over 12 seconds it was 28 to 54 on three of the lines, and 42 to 99 with the very short queue. Every value is in [`measured-pairs.json`](../pkg/iroh/speed/measured-pairs.json), which also has v0.2.2 in the same pairs, and 0.3.0 with its default in those over 40 seconds. What changes for whoever comes from there is in the [changes](changes.md).
 
+**The slowest message on the line of 100 ms, measured twice.** In the pairs above it came back later with 0.3.1 than with 0.3.0, by 9 %, in 15 of 20 pairs. So we ran this row again with 30 pairs, and beside them 30 with bquic v0.2.1 and v0.2.0 alone. The newer version was sooner in 16 of the 30 and in 17 of the 30, which is no difference. As a control, bquic v0.2.0 ran beside a second copy of itself, and the copy was sooner in 22 of 30. So this row swings that far by itself. The second run was on a calmer Mac, load 18 to 72, so it doesn't show what happens at a load of 90.
+
 ## Without a line between
 
 Both programs run on the same Mac and talk over loopback, which shows what the programs themselves cost. 20 rounds with the sides in turns, load 3 to 6. A cell is the median of the rounds. The comparison is made as above.
