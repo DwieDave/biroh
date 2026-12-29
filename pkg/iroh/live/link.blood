@@ -22,6 +22,15 @@ priv const BACKLOG: u64 = 1_048_576
 @derive(Copy, Eq)
 priv enum Stage { Waiting, Naming, Dialling, Upgrading, Ready }
 
+/// Since a change of network: `Asked` has pinged the relay, and waits until then for its answer.
+@derive(Copy, Eq)
+enum Doubt { None, New, Asked { until: u64 } }
+
+/// How long a relay may take for that, as in iroh.
+priv const PATIENCE_NS: u64 = 5 * SECOND
+/// The way to the relay began at an address that this machine no longer has.
+priv const MOVED: str = "our address on the way to the relay is gone"
+
 /// What a step of the link has to tell.
 priv enum Note {
     Up,
@@ -61,6 +70,7 @@ priv linear struct Link {
     /// When to dial again, or when to give up on the current try.
     due: u64,
     heard: u64,
+    doubt: Doubt,
     /// Rounds that failed since it last held for a while. A round goes through every address of the relay's name.
     fails: u64,
     /// Why it failed last, until it is up again.
@@ -99,7 +109,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
+        stage: .Waiting, due: 0, heard: 0, doubt: .None, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, head_only: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
 }
@@ -299,6 +309,8 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
             l.due = now + (SECOND << std.num.min(l.ousted, 6))
             l.ousted += 1
         }
+        // What was reached from there is not to blame, and is needed now.
+        if broken.why == MOVED { l.due = now }
         notes.push(.Down { why: broken.why.clone(), proxy: broken.proxy.clone() })
     }
 }
@@ -319,6 +331,7 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
         fail l.blame(if l.stage == .Dialling { .Unreachable { detail: "timed out" } } else { .Silent }, Broken { why: "the relay does not answer" })
     }
     if l.stage == .Ready && now >= l.heard + QUIET_NS { fail Broken { why: "the relay went silent" } }
+    if l.stage == .Ready && l.doubt != .None { l.make_sure(now)? }
     if l.stage == .Dialling {
         let .Some(fd) = l.fd else { return }
         if !l.ready { return }
@@ -394,11 +407,27 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.Clien
     if move old is .Some(left) { std.sys.Net.close_quiet(move left) }
     l.due = now + (if stage == .Dialling && l.turn + 1 < l.homes.len() { NEXT_NS } else { LOGIN_NS })
     l.heard = now
+    l.doubt = .None
     l.wants_room = true
     l.ready = false
     if l.fd is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + l.raw }, std.sys.Interest.of(.Readable).with(.Writable)) catch { e => fail io_broken(e) }
     }
+}
+
+/// The network is another. Whether the way to the relay still leads there shows only when somebody asks.
+priv fn Link.make_sure(mut l: Link, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { Broken } {
+    if l.doubt is .Asked { until } {
+        if now >= until { fail Broken { why: "the relay no longer answers since the network changed" } }
+        return
+    }
+    if l.fd is .Some(fd) && std.sys.Net.native_fd(fd) is .Some(_) && bquic.own_addr(fd) is .Some(at) {
+        if is_gone(at) { fail Broken { why: MOVED.clone() } }
+    }
+    l.doubt = .Asked { until: now + PATIENCE_NS }
+    let ping = std.bytes.Bytes.new()
+    iroh.push_ping(mut ping, [0u8; 8])
+    l.put(ping.view_of())?
 }
 
 /// Whether bytes wait for the socket.
@@ -513,9 +542,11 @@ fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes:
         .Denied { why } => fail Broken { why: "the relay denied access: $why" },
         .Packets { from, segment, at, .. } => if l.stage == .Ready { notes.push(.Packets { message: move message, from, segment, at }) },
         .Ping(ping) => iroh.push_pong(mut answer, ping),
+        // Only `make_sure` asks for one.
+        .Pong(_) => l.doubt = .None,
         .Replaced => fail Broken { why: iroh.OUSTED.clone() },
         // The relay hangs up when it restarts, and we dial again then.
-        .Restarting { .. } | .Gone(_) | .Pong(_) | .RateLimited | .Other => (),
+        .Restarting { .. } | .Gone(_) | .RateLimited | .Other => (),
     }
     if answer.len() > 0 { l.put(answer.view_of())? }
 }
