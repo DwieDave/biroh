@@ -304,7 +304,7 @@ test "packets go to the newest connection of an id, and who leaves is announced"
         run(mut relay, mut all)?
         raw_close(std.mem.replace(mut all[2], raw_open(relay, .None)?))
         assert until(mut relay, mut all) { _, all => !all[1].heard.is_empty() }?
-        assert all[1].news() == [iroh.RelayFrame.Other]
+        assert all[1].news() == [iroh.RelayFrame.Healthy]
         all[0].put(packet_to(0x33, "again"))?
         run(mut relay, mut all)?
         assert all[1].news().len() == 1
