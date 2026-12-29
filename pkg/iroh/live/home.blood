@@ -1,10 +1,18 @@
-/// Which of several relays is ours: the nearest, by how long each takes to answer over HTTP(S). Measured at the start,
+/// Which of several relays is ours: the nearest, by how long each takes to answer over HTTP(S), or by QUIC if its host does that and
+/// is faster there. Measured at the start,
 /// every five minutes, when the network changes and when ours goes away. The rules are iroh's.
 namespace iroh.live
 
 priv const SURVEY_NS: u64 = 300 * SECOND
 /// How long the relays get to answer.
 priv const ANSWER_NS: u64 = 3 * SECOND
+/// No more relays than that are measured by QUIC in a round.
+priv const MOST_GAUGES: u64 = 5
+/// After this the page of a relay's host is asked for, if nothing has come by UDP until then. How long its answer is waited for, and when it is
+/// asked for again if somebody else answered.
+priv const PORTAL_AFTER_NS: u64 = 200 * MILLI
+priv const PORTAL_ANSWER_NS: u64 = 2 * SECOND
+priv const PORTAL_AGAIN_NS: u64 = 25 * SECOND
 /// At least so long between two rounds, whatever happens.
 priv const REST_NS: u64 = 10 * SECOND
 
@@ -15,6 +23,8 @@ struct Survey {
     /// What this round and the one before measured, 0 for no answer.
     took: Vec<u64> = []
     before: Vec<u64> = []
+    /// What this round measured by QUIC: 0 for not asked, the highest for no answer.
+    by_quic: Vec<u64> = []
     /// Which one is ours.
     at: Option<u64> = .None
     /// When this round ends or, if none is under way, when the next begins. And when the last one began.
@@ -22,6 +32,33 @@ struct Survey {
     began: u64 = 0
     /// Why the last that failed did.
     why: str = ""
+    portal: Portal = Portal {}
+}
+
+/// Whether somebody answers in the place of others, as before the login of a hotel: a relay's host is asked for a page of which we know
+/// what it says.
+struct Portal {
+    /// None: not known.
+    captive: Option<bool> = .None
+    /// The link that asks, or 0, and what the right answer says.
+    via: u64 = 0
+    right: str = ""
+    /// When it was last looked into.
+    last: u64 = 0
+    /// When it is given up or, if none asks, when the next does.
+    due: u64 = 0
+    /// Only tests ask at another one.
+    port: u16 = 80
+}
+
+/// A connection by QUIC to the host of a relay, there only until its handshake is over: which one, at which address, and from which socket.
+linear struct Gauge { i: u64, to: std.sys.SocketAddr, s: u64, quic: bquic.Connection }
+
+fn drop_gauges(move all: Vec<Gauge>) needs { bquic.native.Native } {
+    std.Vec.drain_with(move all) { move g =>
+        let Gauge { quic, .. } = move g
+        quic.destroy()
+    }
 }
 
 /// The one to take: the fastest that is there, by its better one of the last two rounds. But whoever has one that is still
@@ -40,23 +77,80 @@ priv fn nearest(took: Vec<u64>, before: Vec<u64>, at: Option<u64>) -> Option<u64
     if at is .Some(i) && took[i] > 0 && best_ns > took[i] / 3 * 2 { at } else { best }
 }
 
+/// Whether a relay's host is still itself, if nothing comes by UDP. Only relays that the app has named are asked, in the open and without the token.
+priv fn End.portal_tick(mut e: End, now: u64) {
+    if e.ours.is_empty() || now < e.survey.portal.due { return }
+    if e.survey.portal.last == 0 {
+        e.survey.portal.last = now
+        e.survey.portal.due = now + PORTAL_AFTER_NS
+        return
+    }
+    let (had, known) = (e.survey.portal.captive, e.report())
+    let waited = e.survey.portal.via != 0
+    e.know_portal(.None, now)
+    if waited || known.udp_v4 || known.udp_v6 { return }
+    let .Some(r) = e.ours.get_cloned(e.survey.at ?? 0) else { return }
+    let .Ok(url) = try iroh.RelayUrl.parse(r.url) else { return }
+    // Nobody stands between us and this machine.
+    if url.is_local() { return }
+    let made = try page_new(iroh.Relay { url: "http://${url.host}:${e.survey.portal.port}", proxy: r.proxy.clone() }, "GET", "/generate_204", b"")
+    if move made is .Ok(l) {
+        // Relays take letters, digits, dots and dashes, and fewer than 64.
+        let word = if url.host.len() <= 60 && !url.host.starts_with("[") { url.host.clone() } else { "relay" }
+        l.head_only = true
+        l.request.clear()
+        l.request.push_str("GET /generate_204 HTTP/1.1\r\nHost: ${l.url.authority()}\r\nX-Iroh-Challenge: ts_$word\r\nConnection: close\r\n\r\n")
+        e.survey.portal.right = "response ts_$word"
+        e.survey.portal.due = now + PORTAL_ANSWER_NS
+        e.survey.portal.via = e.add_link(move l, now)
+        // Until there is an answer.
+        e.survey.portal.captive = had
+    }
+}
+
+priv fn End.know_portal(mut e: End, captive: Option<bool>, now: u64) {
+    e.survey.portal.via = 0
+    e.survey.portal.captive = captive
+    e.survey.portal.last = now
+    e.survey.portal.due = now + (if captive == .Some(true) { PORTAL_AGAIN_NS } else { SURVEY_NS })
+}
+
+/// Whoever is behind link `via` answered, or did not. False when this was about something else.
+fn End.take_portal(mut e: End, via: u64, got: Option<http.Reply>, now: u64) -> bool {
+    if via != e.survey.portal.via { return false }
+    let captive: Option<bool> = .None
+    if got is .Some(r) {
+        let said = r.headers.lines().any({ line => std.text.eq_ignore_ascii_case(line.trim(), "X-Iroh-Response: ${e.survey.portal.right}") })
+        captive = .Some(r.status != 204 || !said)
+    }
+    e.know_portal(captive, now)
+    true
+}
+
 /// Does what is due. Whoever has one relay measures nothing.
 fn End.survey_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    e.portal_tick(now)
+    if e.ours.len() < 2 || e.survey.asking.is_empty() { drop_gauges(move std.mem.replace(mut e.gauges, Vec.new_linear())) }
     if e.ours.len() < 2 { return }
     if !e.survey.asking.is_empty() {
-        if now >= e.survey.due { e.end_survey(now) }
+        if now >= e.survey.due { e.end_survey(now) } else { e.gauge_tick(now) }
         return
     }
     if now < e.survey.due { return }
     e.survey.before = std.mem.replace(mut e.survey.took, [])
+    e.survey.by_quic = []
     e.survey.due = now + ANSWER_NS
     e.survey.began = now
-    for i in 0..e.ours.len() {
-        e.survey.took.push(0)
-        // Those that would fail here were refused by `bind`.
-        let made = try page_new(e.ours[i], "GET", "/ping", b"")
-        if move made is .Ok(l) { e.survey.asking.push((e.add_link(move l, now), i)) }
-    }
+    for i in 0..e.ours.len() { e.ask_near(i, now) }
+}
+
+/// Asks relay `i`, the next that has no place in `took` yet, in this round.
+priv fn End.ask_near(mut e: End, i: u64, now: u64) {
+    e.survey.took.push(0)
+    e.survey.by_quic.push(0)
+    // Those that would fail here were refused by `bind` or `add_relay`.
+    let made = try page_new(e.ours[i], "GET", "/ping", b"")
+    if move made is .Ok(l) { e.survey.asking.push((e.add_link(move l, now), i)) }
 }
 
 /// The relay behind link `via` answered, or did not. False when nobody asked it for the survey.
@@ -76,8 +170,76 @@ fn End.take_survey(mut e: End, via: u64, took: Result<u64, str>, now: u64) -> bo
     true
 }
 
+/// Starts the connections by QUIC of this round, each once its relay's address is known, and does what is due on them.
+priv fn End.gauge_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    for (via, i) in e.survey.asking.clone() {
+        if e.survey.by_quic[i] != 0 || e.survey.by_quic.filter({ ns => ns > 0 }).len() == MOST_GAUGES { continue }
+        let r = e.ours[i].clone()
+        let (.Some(port), .Ok(url)) = (r.discovery_port, try iroh.RelayUrl.parse(r.url)) else { continue }
+        let homes: Vec<std.sys.SocketAddr> = if (try std.sys.SocketAddr.parse_ip(url.name(), port)) is .Ok(at) { [at] } else if r.proxy is .None && e.link(via) is .Some(k) { e.links[k].homes.clone() } else { [] }
+        // The first that one of our sockets can reach.
+        for home in homes {
+            let .Some(s) = e.socks.view_linear().find_index({ s => s.near.is_v4() == home.is_v4() }) else { continue }
+            let to = home.with_port(port)
+            e.survey.by_quic[i] = std.u64.MAX
+            let made: Option<bquic.Connection> = try e.scout_to(s, r, to, now)
+            if move made is .Some(quic) { e.gauges.push_linear(Gauge { i, to, s, quic: move quic }) }
+            break
+        }
+    }
+    let k: u64 = 0
+    while k < e.gauges.len_linear() { if (try e.send_gauge(k, now)) is .Ok(_) { k += 1 } else { e.drop_gauge(k) } }
+}
+
+priv fn End.send_gauge(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.sys.Net } fails { bquic.Error } {
+    if e.gauges[k].quic.next_expiry_ns() is .Some(at) && at <= now { e.gauges[k].quic.handle_expiry(now)? }
+    let packet = std.bytes.Bytes.new()
+    while e.gauges[k].quic.write_packet(mut packet, now)? > 0 {
+        let _ = std.sys.Net.send_to(e.socks[e.gauges[k].s].fd, e.gauges[k].to, packet.view_of()) ?? 0
+        packet.clear()
+    }
+}
+
+priv fn End.drop_gauge(mut e: End, k: u64) needs { bquic.native.Native } {
+    let made = try e.gauges.swap_remove(k)
+    if move made is .Ok(g) {
+        let Gauge { quic, .. } = move g
+        quic.destroy()
+    }
+}
+
+/// Takes in what came from `from` to socket `s`, if a relay is being measured there. A connection whose handshake is over has told all it is for.
+fn End.hear_gauge(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, now: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
+    let (known, k): (bool, u64) = (false, 0)
+    while k < e.gauges.len_linear() {
+        if e.gauges[k].s != s || e.gauges[k].to != from {
+            k += 1
+            continue
+        }
+        known = true
+        let near = e.socks[s].near
+        let heard = (try e.gauges[k].quic.read_packet(packet, near, from, now)) is .Ok(_) && (try e.send_gauge(k, now)) is .Ok(_)
+        if heard && !e.gauges[k].quic.is_handshake_completed() {
+            k += 1
+            continue
+        }
+        if heard {
+            let i = e.gauges[k].i
+            if i < e.survey.by_quic.len() { e.survey.by_quic[i] = std.num.max(e.gauges[k].quic.stats().min_rtt_ns, 1) }
+            // So that its host need not wait for more.
+            let bye = std.bytes.Bytes.new()
+            if (e.gauges[k].quic.close(0, "", mut bye, now) ?? 0) > 0 { let _ = std.sys.Net.send_to(e.socks[s].fd, from, bye.view_of()) ?? 0 }
+        }
+        e.drop_gauge(k)
+    }
+    known
+}
+
 priv fn End.end_survey(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net } {
     e.survey.asking = []
+    drop_gauges(move std.mem.replace(mut e.gauges, Vec.new_linear()))
+    // One that only QUIC reaches is there, but no use as a relay.
+    for i in 0..e.survey.took.len() { if e.survey.by_quic.get_cloned(i) is .Some(ns) && ns > 0 { e.survey.took[i] = std.num.min(e.survey.took[i], ns) } }
     e.survey.due = e.survey.began + SURVEY_NS
     let next = nearest(e.survey.took, e.survey.before, e.survey.at)
     match next {
@@ -90,7 +252,10 @@ priv fn End.end_survey(mut e: End, now: u64) needs { bquic.native.Native, std.sy
 }
 
 /// Measures again soon.
-fn End.look_around(mut e: End) { if e.survey.asking.is_empty() { e.survey.due = std.num.min(e.survey.due, e.survey.began + REST_NS) } }
+fn End.look_around(mut e: End) {
+    if e.survey.asking.is_empty() { e.survey.due = std.num.min(e.survey.due, e.survey.began + REST_NS) }
+    if e.survey.portal.via == 0 { e.survey.portal.due = std.num.min(e.survey.portal.due, e.survey.portal.last + REST_NS) }
+}
 
 /// Relay `i` is ours now. The one before stays as long as a connection goes through it.
 priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
@@ -104,4 +269,70 @@ priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { bquic.native.Native,
         e.relay_up = true
         e.tell_address()
     }
+}
+
+/// Where in `ours` the relay with this URL is, written as `RelayUrl.canonical` does.
+priv fn End.place_of(e: End, text: str) -> Option<u64> { e.ours.find_index({ r => (try iroh.RelayUrl.parse(r.url)) is .Ok(u) && u.canonical() == text }) }
+
+/// One more relay to choose from. With the URL of one that is there already it takes that one's place: a connection to it goes on,
+/// and the next one to it is made with the new settings.
+fn End.add_relay(mut e: End, relay: iroh.Relay, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let text = relay.check()?.canonical()
+    e.wake()
+    if e.place_of(text) is .Some(i) {
+        e.ours[i] = relay.clone()
+        for k in 0..e.links.len_linear() { if e.links[k].text == text && !e.links[k].is_page { link_set(mut e.links[k], relay) } }
+        if e.link(e.home) is .Some(k) && e.links[k].text == text { e.reflect_at(.Some(relay.clone())) }
+        return
+    }
+    let i = e.ours.len()
+    e.ours.push(relay.clone())
+    if i == 0 { return e.settle_at(0, now) }
+    // Whoever had one relay never measured it.
+    if i == 1 && e.survey.at == .None { e.survey.at = .Some(0) }
+    // Ours is lost, or nobody has answered yet: until there is one nobody can reach us, so this one is dialled before it is measured.
+    let lost = if e.link(e.home) is .Some(k) { !e.relay_up && e.links[k].fails > 0 } else { e.survey.asking.is_empty() }
+    if e.survey.asking.is_empty() {
+        if !e.survey.took.is_empty() { e.survey.took.push(0) }
+        e.survey.due = now
+    } else {
+        e.ask_near(i, now)
+        e.survey.due = now + ANSWER_NS
+    }
+    if lost { e.settle_at(i, now) }
+}
+
+/// One relay less. Connections that go through it stay there. If it was ours the nearest of the others takes its place.
+fn End.remove_relay(mut e: End, url: str, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let text = iroh.RelayUrl.parse(url)?.canonical()
+    e.wake()
+    let (was, gone) = (e.relay_up, false)
+    // They go by the place in `ours`.
+    drop_gauges(move std.mem.replace(mut e.gauges, Vec.new_linear()))
+    while e.place_of(text) is .Some(i) {
+        let _ = e.ours.try_remove(i)
+        let _ = e.survey.by_quic.try_remove(i)
+        let _ = e.survey.took.try_remove(i)
+        let _ = e.survey.before.try_remove(i)
+        let asking = std.mem.replace(mut e.survey.asking, [])
+        for (via, k) in asking { if k != i { e.survey.asking.push((via, if k > i { k - 1 } else { k })) } }
+        if e.survey.at is .Some(k) {
+            if k == i { gone = true }
+            e.survey.at = if k == i { .None } else { .Some(if k > i { k - 1 } else { k }) }
+        }
+        if e.link(e.home) is .Some(k) && e.links[k].text == text { gone = true }
+    }
+    if !gone { return }
+    // Coming back does not make it dial sooner.
+    if e.link(e.home) is .Some(k) && e.links[k].fails > 0 { e.links[k].pausing = true }
+    e.home = 0
+    e.relay_up = false
+    if e.ours.is_empty() {
+        e.survey = Survey {}
+        e.reflect_at(.None)
+    } else if e.ours.len() == 1 { e.settle_at(0, now) }
+    else if nearest(e.survey.took, e.survey.before, .None) is .Some(i) { e.settle_at(i, now) }
+    // Nobody knows which: whoever answers first.
+    else if e.survey.asking.is_empty() { e.survey.due = now }
+    if was && !e.relay_up { e.tell_address() }
 }

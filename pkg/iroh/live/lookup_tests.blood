@@ -231,6 +231,12 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id }, "mdns")?
         assert wait_for(a, { e => e.is_of(lost) })? == .Closed { conn: lost, why: .Lost { why: "no address for it: nobody knows where it is" } }
         assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
+        assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, more_relays: ["nonsense"] }, "x")) is .Err(.Invalid { .. })
+        // Another relay is an address as well, if only for those who have one.
+        let by_relay = iroh.Endpoint.connect(b, iroh.EndpointAddr { id: id_of(0x42) }, "x")?
+        assert wait_for(b, { e => e is .Seek { .. } })? == .Seek { peer: id_of(0x42) }
+        iroh.Endpoint.known(b, iroh.EndpointAddr { id: id_of(0x42), more_relays: ["http://127.0.0.1:1"] }, "mdns")?
+        assert wait_for(b, { e => e.is_of(by_relay) })? is .Closed { why: .Lost { why }, .. } && !why.contains("nobody knows")
     }
 }
 
@@ -301,6 +307,45 @@ test "an old record leaves room for a newer one, and the newest says what the pe
         assert sought(2, [(1, .Err("refused")), (2, old.clone())])?.ports.len() == 16
         let more = found(record_at(0x77, 100, 17, 2, .None)?)
         assert sought(2, [(1, old.clone()), (2, more)])?.ports.len() == 16
+    }
+}
+
+/// The relays that a dial through two lookup servers tries after they said these, one after the other: each its relays and its time.
+priv fn relays_tried(said: Vec<(Vec<str>, u64)>) -> Vec<str> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let (key, there) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+    defer key.wipe()
+    defer there.wipe()
+    let records: Vec<Vec<u8>> = []
+    for (relays, micros) in said {
+        let out = std.bytes.Bytes.new()
+        iroh.push_record(mut out, there, iroh.EndpointAddr { id: there.id(), more_relays: relays.clone() }, micros, .None)?
+        records.push(std.bytes.Bytes.into_vec(move out))
+    }
+    let config = found_by("http://127.0.0.1:1")
+    config.relay = .Some(iroh.Relay { url: "http://127.0.0.1:9" })
+    config.lookups.push(iroh.Lookup { url: "http://127.0.0.1:2" })
+    let e = end_bind(key, config, 1)?
+    let dialled = try end_connect(mut e, iroh.EndpointAddr { id: there.id() }, "x", 5, 0)
+    let vias = e.seeks[0].pages.map({ p => p.0 })
+    for k in 0..records.len() { let _ = e.take_page(vias[k], found(records[k]), 0) }
+    let all: Vec<str> = []
+    for d in e.dials { if e.link(d.via) is .Some(k) { all.push(e.links.view_linear()[k].text.clone()) } }
+    end_close(move e, 0)
+    let _ = dialled?
+    all
+}
+
+test "an old record with many relays leaves room for those of a newer one" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (old, new): (Vec<str>, Vec<str>) = ([], [])
+        for i in 0..5 {
+            old.push("http://127.0.0.1:${100 + i}/")
+            new.push("http://127.0.0.1:${200 + i}/")
+        }
+        assert relays_tried([(old.clone(), 1), (new.clone(), 2)])? == [old[0].clone(), old[1].clone(), old[2].clone(), new[0].clone()]
+        // What has been tried takes no room again, and whoever is alone gets all of it.
+        assert relays_tried([(old.clone(), 1), ([old[1].clone(), new[3].clone()], 2)])? == [old[0].clone(), old[1].clone(), old[2].clone(), new[3].clone()]
+        assert relays_tried([([old[0].clone()], 1), (new.clone(), 2)])? == [old[0].clone(), new[0].clone(), new[1].clone(), new[2].clone()]
     }
 }
 

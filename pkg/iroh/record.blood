@@ -40,8 +40,23 @@ pub fn check_lookups(all: Vec<Lookup>) fails { Error } {
 pub fn check_published(id: EndpointId, addr: Option<EndpointAddr>) fails { Error } {
     let .Some(a) = addr else { return }
     if a.id != id { fail .Invalid { why: "that is the address of another endpoint" } }
-    if a.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
-    for url in a.more_relays { let _ = RelayUrl.parse(url)? }
+    a.check_relays()?
+}
+
+/// What `known` refuses, on every layer.
+pub fn EndpointAddr.check_relays(a: EndpointAddr) fails { Error } { for url in a.relays() { let _ = RelayUrl.parse(url)? } }
+
+/// It names no way to the peer.
+pub fn EndpointAddr.is_nowhere(a: EndpointAddr) -> bool { a.relay == .None && a.more_relays.is_empty() && a.direct.is_empty() }
+
+/// The relays it names, its own first, each once and in the spelling by which relays are compared.
+pub fn EndpointAddr.relays(a: EndpointAddr) -> Vec<str> {
+    let all: Vec<str> = if a.relay is .Some(r) { [spelled(r)] } else { [] }
+    for r in a.more_relays {
+        let url = spelled(r)
+        if !all.contains(url) { all.push(move url) }
+    }
+    all
 }
 
 /// What a lookup server says of an endpoint whose address is `addr`.
@@ -365,7 +380,9 @@ pub fn Book.add(mut b: Book, addr: EndpointAddr, source: str) {
     let k = b.open(addr.id)
     // From the back, so that the first of them comes first again.
     let all: Vec<PeerAddress> = []
-    if addr.relay is .Some(url) { all.push(PeerAddress { direct: .None, relay: .Some(spelled(url)), in_use: false, source: source.clone() }) }
+    let relays = addr.relays()
+    relays.reverse()
+    for url in relays { all.push(PeerAddress { direct: .None, relay: .Some(url.clone()), in_use: false, source: source.clone() }) }
     let i = addr.direct.len()
     while i > 0 {
         i -= 1
@@ -412,14 +429,14 @@ pub fn Book.places(b: Book, id: EndpointId) -> Vec<PeerAddress> {
     all
 }
 
-/// Where to dial a peer: every direct address and the newest relay. None when there is neither.
+/// Where to dial a peer: every address, the newest first. None when there is none.
 pub fn Book.addr(b: Book, id: EndpointId) -> Option<EndpointAddr> {
     let addr = EndpointAddr { id }
     for p in b.places(id) {
         if p.direct is .Some(a) && !addr.direct.contains(a) { addr.direct.push(a) }
-        if addr.relay == .None { addr.relay = p.relay.clone() }
+        if p.relay is .Some(url) && !addr.relays().contains(url) { if addr.relay == .None { addr.relay = .Some(url.clone()) } else { addr.more_relays.push(url.clone()) } }
     }
-    if addr.relay == .None && addr.direct.is_empty() { .None } else { .Some(addr) }
+    if addr.is_nowhere() { .None } else { .Some(addr) }
 }
 
 /// Who said this address last, or nothing.

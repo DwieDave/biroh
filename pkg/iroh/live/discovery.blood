@@ -50,7 +50,7 @@ fn End.ask_anew(mut e: End) needs { bquic.native.Native } {
 }
 
 /// A connection from socket `i` to `to`, where the host of `r` tells our address.
-priv fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> bquic.Connection needs { bquic.native.Native } fails { bquic.Error, iroh.Error } {
+fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> bquic.Connection needs { bquic.native.Native } fails { bquic.Error, iroh.Error } {
     let host = iroh.RelayUrl.parse(r.url)?.name()
     // As iroh's client. Its packets also keep the NAT's mapping.
     let transport = bquic.TransportConfig { take_observed: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: bquic.MIN_INITIAL_UDP_PAYLOAD }

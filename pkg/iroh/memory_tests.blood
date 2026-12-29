@@ -272,6 +272,58 @@ test "an app hears once that a stream has something, until it has heard it" {
     }
 }
 
+test "relays come and go, and the first that is left is ours" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, relayed("https://one.example/"))?
+        let b = bound(2, relayed("https://one.example/"))?
+        let conn = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        Endpoint.add_relay(b, Relay { url: "https://two.example/" })?
+        assert Endpoint.address(b)?.relay == .Some("https://one.example/") && Endpoint.next(b, 0)? == .None
+        assert Endpoint.relays(b)?.len() == 2
+        Endpoint.remove_relay(b, "https://one.example/")?
+        assert Endpoint.next(b, 0)? is .Some(.Address(x)) && x.relay == .Some("https://two.example/")
+        Endpoint.remove_relay(b, "https://one.example/")?
+        Endpoint.remove_relay(b, "https://two.example/")?
+        assert Endpoint.address(b)?.relay == .None && Endpoint.relays(b)?.is_empty()
+        // The connection stays.
+        assert Endpoint.write(Endpoint.open(conn)?, "still here")? == 10
+        Endpoint.add_relay(b, Relay { url: "https://one.example/" })?
+        assert Endpoint.address(b)?.relay == .Some("https://one.example/")
+        assert (try Endpoint.remove_relay(b, "nonsense")) is .Err(.Invalid { .. })
+        assert (try Endpoint.add_relay(b, Relay { url: "http://relay.example", token: .Some("t") })) is .Err(.Invalid { .. })
+    }
+}
+
+test "a peer on another relay is found if that one is named too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, relayed("https://one.example/"))?
+        let there = Endpoint.address(bound(2, relayed("https://two.example/"))?)?
+        let to = EndpointAddr { id: there.id, relay: .Some("https://one.example/") }
+        assert dial_fails(a, to, ALPN)? == "timed out"
+        to.more_relays = ["https://three.example/", "https://two.example/"]
+        let conn = Endpoint.connect(a, to, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: c, .. }) && c == conn
+        to.relay = .None
+        let _ = Endpoint.connect(a, to, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
+        // And if a lookup server names it, or the app itself where it would be asked.
+        let config = relayed("https://two.example/")
+        config.lookup = .Some(Lookup { url: "https://lookup.example/" })
+        let b = bound(3, config)?
+        let id = Endpoint.address(b)?.id
+        Endpoint.set_published(b, "https://lookup.example/", .Some(EndpointAddr { id, relay: .Some("https://three.example/"), more_relays: to.more_relays.clone() }))?
+        config = seeking()
+        config.lookup = .Some(Lookup { url: "https://lookup.example/", publish: false })
+        config.listen = []
+        config.relay = .Some(Relay { url: "https://one.example/" })
+        let c = bound(4, config)?
+        assert finds(c, id)?
+        let _ = Endpoint.connect(c, EndpointAddr { id: there.id, more_relays: ["https://two.example/"] }, ALPN)?
+        assert Endpoint.next(c, 0)? is .Some(.Connected { .. })
+    }
+}
+
 /// Finds others by what the app says.
 priv fn seeking() -> Config {
     let c = listening()
@@ -305,6 +357,13 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         Endpoint.known(a, there, "mdns")?
         assert Endpoint.next(a, 0)? == .None
         assert (try Endpoint.known(a, EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
+        assert (try Endpoint.known(a, EndpointAddr { id: there.id, more_relays: ["nonsense"] }, "x")) is .Err(.Invalid { .. })
+        // Another relay is an address as well.
+        let c = Endpoint.address(bound(3, relayed("https://two.example/"))?)?
+        let last = Endpoint.connect(a, EndpointAddr { id: c.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Seek { .. })
+        Endpoint.known(a, EndpointAddr { id: c.id, more_relays: ["https://two.example/"] }, "mdns")?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: x, .. }) && x == last
     }
 }
 

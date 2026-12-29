@@ -240,6 +240,25 @@ test "a book adds what it is told, and forgets by who said it" {
     assert book.addr(id) == .None && book.len() == 0
 }
 
+test "a book keeps every relay of a peer with who said it, the newest first" {
+    let (id, book) = (someone(0x42), Book {})
+    let (one, two, three, four) = ("https://one.example/", "https://two.example/", "https://three.example/", "https://four.example/")
+    book.add(EndpointAddr { id, relay: .Some(one.clone()), more_relays: [two.clone(), "https://ONE.example"], direct: [port(1)] }, "mdns")
+    assert book.addr(id) == .Some(EndpointAddr { id, relay: .Some(one.clone()), more_relays: [two.clone()], direct: [port(1)] })
+    book.add(EndpointAddr { id, more_relays: [three.clone(), two.clone()] }, "gossip")
+    assert book.addr(id) == .Some(EndpointAddr { id, relay: .Some(three.clone()), more_relays: [two.clone(), one.clone()], direct: [port(1)] })
+    assert book.source_of(id, .None, .Some(two.clone())) == "gossip" && book.source_of(id, .None, .Some(one.clone())) == "mdns"
+    let seen = status_of(id, [], false, book, Book {})
+    assert seen is .Some(s) && [three.clone(), two.clone(), one.clone()].all({ r => s.addresses.any({ a => (a.relay ?? "") == r && a.source != "" }) })
+    book.forget(id, "gossip")
+    assert book.addr(id) == .Some(EndpointAddr { id, relay: .Some(one.clone()), more_relays: [two.clone()], direct: [port(1)] })
+    // A server's newer record takes the place of its older one, relays and all.
+    let heard = Book {}
+    heard.hear(Record { addr: EndpointAddr { id, relay: .Some(one), more_relays: [two] }, micros: 1 }, "a")
+    heard.hear(Record { addr: EndpointAddr { id, relay: .Some(four.clone()) }, micros: 2 }, "a")
+    assert heard.addr(id) == .Some(EndpointAddr { id, relay: .Some(four) })
+}
+
 test "a book has room for so much, and the oldest goes first" {
     let id = someone(0x42)
     let book = Book {}

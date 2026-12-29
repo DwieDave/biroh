@@ -74,6 +74,7 @@ fn End.lose(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
     if e.socks.view_linear().all({ s => s.mend == .Fine }) { return }
     // They go by a socket's place.
     e.rests = []
+    drop_gauges(move std.mem.replace(mut e.gauges, Vec.new_linear()))
     let all = std.mem.replace(mut e.socks, Vec.new_linear())
     std.Vec.drain_with(move all) { move s =>
         if s.mend == .Fine { e.socks.push_linear(move s) } else {

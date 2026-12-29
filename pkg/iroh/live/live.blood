@@ -134,6 +134,8 @@ linear struct End {
     /// What our relay is, or can be, and which of several it is.
     ours: Vec<iroh.Relay>,
     survey: Survey,
+    /// Relays that are being measured by QUIC.
+    gauges: Vec<Gauge>,
     /// From `trust_only`, for https and for discovery, or none: then the system's roots count.
     trusted: Vec<bquic.ClientTlsCtx>,
     servers: Vec<Server>,
@@ -299,7 +301,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, external, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -398,6 +400,7 @@ fn End.is_linked(e: End, raw: u64) -> bool { e.link(raw) is .Some(k) && e.links.
 /// Puts one QUIC packet of line `i` on its way. False: the socket did not take it.
 fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
     if e.lines[i].route == .Relayed { for to in e.lines[i].wide.clone() ?? [] { let _ = send_udp(mut e, to, packet) } }
+    e.send_beside(i, packet)
     e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet)
 }
 
@@ -446,6 +449,7 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
             e.counts.sent_direct_bytes += bytes
             for k in at..at + n { let _ = send_udp(mut e, a, b.packet(k)) }
         }
+        if e.lines[i].wide is .Some(_) { for k in at..at + n { e.send_beside(i, b.packet(k)) } }
         let .Some(peer) = e.lines[i].peer else { return }
         let .Some(l) = e.link(e.lines[i].via) else { return }
         e.counts.sent_relay_bytes += bytes
@@ -874,6 +878,8 @@ priv fn End.settle_delivery(mut e: End, i: u64, raw: u64, stopped: Option<u64>) 
 /// Takes in what socket `s` got.
 fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if take_probe(mut e, packet, from, now) { return }
+    // Its host may also be the one that is asked for our address.
+    if !e.gauges.is_empty_linear() && e.hear_gauge(s, packet, from, now) && !e.reflectors.contains(from) { return }
     if e.reflectors.contains(from) {
         if !e.socks[s].scout.is_empty_linear() { return e.hear_scout(s, packet, from, now) }
         if e.socks[s].asked is .Some(id) && iroh.read_address_answer(packet, id) is .Some(seen) {
@@ -1074,8 +1080,8 @@ priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64
             }
             e.start_by(via, now)
         },
-        .Page { reply, took } => if !e.take_page(via, .Ok(reply.clone()), now) { let _ = e.take_survey(via, if reply.status / 100 == 2 { .Ok(took) } else { .Err("HTTP ${reply.status}") }, now) },
-        .Down { why, proxy } => if e.take_page(via, .Err(iroh.tidy(why)), now) || e.take_survey(via, .Err(iroh.tidy(why)), now) { () } else if via == e.home {
+        .Page { reply, took } => if !e.take_portal(via, .Some(reply.clone()), now) && !e.take_page(via, .Ok(reply.clone()), now) { let _ = e.take_survey(via, if reply.status / 100 == 2 { .Ok(took) } else { .Err("HTTP ${reply.status}") }, now) },
+        .Down { why, proxy } => if e.take_portal(via, .None, now) || e.take_page(via, .Err(iroh.tidy(why)), now) || e.take_survey(via, .Err(iroh.tidy(why)), now) { () } else if via == e.home {
             e.look_around()
             let was = e.relay_up
             if was { e.counts.relay_lost += 1 }
@@ -1125,6 +1131,8 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     next = std.num.min(next, e.door.due())
     next = std.num.min(next, e.lookup_due())
     if e.ours.len() > 1 { next = std.num.min(next, e.survey.due) }
+    if !e.ours.is_empty() { next = std.num.min(next, e.survey.portal.due) }
+    for g in e.gauges.view_linear() { if g.quic.next_expiry_ns() is .Some(at) { next = std.num.min(next, at) } }
     if next > now { next - now } else { 0 }
 }
 
@@ -1297,7 +1305,8 @@ priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
     e.shut_door(now)
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, .. } = move e
+    drop_gauges(move gauges)
     key.wipe()
     tls.close()
     distrust(move trusted)
@@ -1415,6 +1424,10 @@ fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) ne
         s.ends[e].tell_address()
     }
 }
+
+priv fn State.add_relay(mut s: State, at: iroh.Binding, relay: iroh.Relay) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { iroh.Error } { s.ends[s.end(at.raw)?].add_relay(relay, std.sys.Clock.now())? }
+
+priv fn State.remove_relay(mut s: State, at: iroh.Binding, url: str) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { iroh.Error } { s.ends[s.end(at.raw)?].remove_relay(url, std.sys.Clock.now())? }
 
 priv fn State.stats(mut s: State, conn: iroh.Conn) -> iroh.ConnStats needs { bquic.native.Native } fails { iroh.Error } {
     let (e, i) = s.line(conn)?
@@ -1708,6 +1721,8 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn bind(key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.bind(key, config)? } }
     fn address(at: iroh.Binding) -> iroh.EndpointAddr fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.address(at)? } }
     fn set_relay(at: iroh.Binding, relay: Option<iroh.Relay>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.set_relay(at, relay)? } }
+    fn add_relay(at: iroh.Binding, relay: iroh.Relay) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.add_relay(at, relay)? } }
+    fn remove_relay(at: iroh.Binding, url: str) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.remove_relay(at, url)? } }
     fn stats(conn: iroh.Conn) -> iroh.ConnStats fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.stats(conn)? } }
     fn add_address(conn: iroh.Conn, addr: iroh.EndpointAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.add_address(conn, addr)? } }
     fn paths(conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.paths(conn)? } }
