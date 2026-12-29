@@ -108,9 +108,9 @@ priv fn End.portal_tick(mut e: End, now: u64) {
     if waited || known.udp_v4 || known.udp_v6 { return }
     let .Some(r) = e.ours.get_cloned(e.survey.at ?? 0) else { return }
     let .Ok(url) = try iroh.RelayUrl.parse(r.url) else { return }
-    // Nobody stands between us and this machine.
-    if url.is_local() { return }
-    let made = try page_new(iroh.Relay { url: "http://${url.host}:${e.survey.portal.port}", proxy: r.proxy.clone() }, "GET", "/generate_204", b"")
+    // Nobody stands between us and this machine. And a proxy is asked for the relay's own port only, where the answer would mean nothing.
+    if url.is_local() || r.proxy is .Some(_) { return }
+    let made = try page_new(iroh.Relay { url: "http://${url.host}:${e.survey.portal.port}" }, "GET", "/generate_204", b"")
     if move made is .Ok(l) {
         // Relays take letters, digits, dots and dashes, and fewer than 64.
         let word = if url.host.len() <= 60 && !url.host.starts_with("[") { url.host.clone() } else { "relay" }

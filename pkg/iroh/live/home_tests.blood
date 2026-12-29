@@ -508,6 +508,21 @@ test "without an answer nobody knows, and with UDP or a relay on this machine no
     }
 }
 
+test "behind a proxy nobody asks whether somebody answers in the place of the relay's host" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for proxy in [Option<str>.None, .Some("http://127.0.0.1:1")] {
+            let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+            defer key.wipe()
+            let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "https://relay.example" }), proxy: proxy.clone() }, 1)?
+            e.survey.portal.last = 1
+            e.survey_tick(SECOND)
+            let asks = e.survey.portal.via != 0
+            end_close(move e, std.sys.Clock.now())
+            assert asks == (proxy == .None)
+        }
+    }
+}
+
 /// One round that begins at `secs`, and in which the relays take so many ms. Which one is ours then.
 priv fn round_at(mut e: End, secs: u64, took: Vec<u64>) -> Option<u64> needs { bquic.native.Native, std.sys.Net } {
     let now = secs * SECOND
