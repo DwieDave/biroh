@@ -72,7 +72,8 @@ def once(relay_program, program, quiet):
         more = {"change": change, **({"quiet": None} if quiet else {})}
         hears = subprocess.Popen(words(program, "hear", relay, way.far.getsockname()[1], until, more), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         running.append(hears)
-        out, err = hears.communicate(timeout=STEADY + AFTER + 15)
+        try: out, err = hears.communicate(timeout=STEADY + AFTER + 15)
+        except subprocess.TimeoutExpired: return {"fair": False, "why": "the end that moves did not come to its end"}
         if hears.returncode: raise SystemExit(f"{program}: {err.strip()[-300:]}")
     finally:
         way.over = True

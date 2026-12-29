@@ -478,7 +478,8 @@ async fn hear(url: RelayUrl, far: u16, change: u64, until: u64, told: bool) -> R
         said += &format!("{} {} {}\n", part(0), part(8), wall());
     }
     print!("{said}");
-    ep.close().await;
+    // Here it once took over 15 s, and there is nothing left to measure.
+    let _ = tokio::time::timeout(Duration::from_secs(3), ep.close()).await;
     Ok(())
 }
 
