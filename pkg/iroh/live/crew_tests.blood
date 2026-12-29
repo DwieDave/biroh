@@ -89,7 +89,7 @@ test "with several threads packets go to the newest connection of an id, and who
                 assert all_settled(mut all)
                 raw_close(std.mem.replace(mut all[2], raw_at(at, "http://${at.text()}", .None)?))
                 assert all_until(mut all) { all => !all[1].heard.is_empty() }
-                assert all[1].news() == [iroh.RelayFrame.Other]
+                assert all[1].news() == [iroh.RelayFrame.Healthy]
                 all[0].put(packet_to(0x33, "again"))?
                 assert all_settled(mut all)
                 assert all[1].news().len() == 1

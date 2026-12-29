@@ -546,7 +546,7 @@ priv fn Worker.look_after(mut w: Worker, now: u64, mut poller: std.sys.Poller, h
     iroh.push_ping(mut ping, [0u8; 8])
     let i = 0
     while i < w.guests.len_linear() {
-        if now >= w.guests[i].last() + LOST_NS || !(w.guests[i].who is .Some(id) && Admission.stays(id)) {
+        if now >= w.guests[i].last() + LOST_NS || !(w.guests[i].who is .Some(id) && Admission.stays(id, w.guests[i].n)) {
             // Another one takes its place.
             w.part(i, mut poller, h)
             continue

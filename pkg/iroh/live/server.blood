@@ -6,8 +6,8 @@ namespace iroh.live
 priv const PROVE_NS: u64 = 10 * SECOND
 /// How long a client that was turned away has to read why.
 priv const LEAVE_NS: u64 = 2 * SECOND
-/// A client that says nothing for this long is asked whether it is there.
-const ASK_NS: u64 = 15 * SECOND
+/// A client that says nothing for this long is asked whether it is there. Clients ask after 15 seconds, so that rarely both do.
+const ASK_NS: u64 = 20 * SECOND
 /// And let go when it stays silent up to here.
 const LOST_NS: u64 = 30 * SECOND
 /// How often a client over its rate gets some of it back, as in iroh. And at least so long between two looks at who may speak again.
@@ -40,16 +40,15 @@ priv const BELL: u64 = std.u64.MAX
 
 /// Decides who may use a relay. It is asked between two packets of everybody else, so it must not wait.
 pub shareable service Admission {
-    /// `id` is proven, `token` is what the client's Authorization header bears. Fails with what the client
-    /// is told.
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused };
+    /// `id` is proven, `token` is what the client's Authorization header bears, and `n` is the number of this connection, which no other
+    /// gets: an endpoint may have several. Fails with what the client is told.
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused };
     /// True: it cannot say yet, and the client waits at the door, where nothing is read from it. It is asked again when
     /// `RelayServer.waker` wakes the relay, and every second. Once it says false `admit` is asked. After ten seconds the client is refused.
-    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool { false }
-    /// Whether one that was admitted may still be here. Asked every second.
-    fn stays(id: iroh.EndpointId) -> bool { true }
-    /// A connection of `id` is in, and has the number `n`, which no other gets. Each is told once, and before `left`. An endpoint may have
-    /// several.
+    fn undecided(id: iroh.EndpointId, token: Option<str>, n: u64) -> bool { false }
+    /// Whether this connection may still be here. Asked every second about each that was admitted.
+    fn stays(id: iroh.EndpointId, n: u64) -> bool { true }
+    /// Connection `n` of `id` is in. Each is told once, and before `left`.
     fn came(id: iroh.EndpointId, n: u64) {}
     /// Connection `n` of `id` is over, for whatever reason, also because the relay ends. Told once for each that came.
     fn left(id: iroh.EndpointId, n: u64) {}
@@ -101,7 +100,7 @@ pub struct Refused { pub why: str }
 
 /// Admits these ids, and whoever brings the token. Without either that is nobody.
 pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admission {
-    fn admit(id: iroh.EndpointId, given: Option<str>) fails { Refused } {
+    fn admit(id: iroh.EndpointId, given: Option<str>, n: u64) fails { Refused } {
         if ids.contains(id) { return }
         if token is .Some(t) && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
         fail Refused { why: "not admitted to this relay" }
@@ -110,7 +109,7 @@ pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admis
 
 /// Admits everybody but these. Without any that is everybody.
 pub layer Admission.Unlisted(ids: Vec<iroh.EndpointId>): Admission {
-    fn admit(id: iroh.EndpointId, given: Option<str>) fails { Refused } { if ids.contains(id) { fail Refused { why: "not admitted to this relay" } } }
+    fn admit(id: iroh.EndpointId, given: Option<str>, n: u64) fails { Refused } { if ids.contains(id) { fail Refused { why: "not admitted to this relay" } } }
 }
 
 /// What a relay has done since it was bound.
@@ -485,10 +484,10 @@ pub fn RelayServer.meter(s: RelayServer) -> Meter { Meter { rows: s.numbers.rows
 /// What of it can change while it runs. Whoever asks for them closes them.
 pub fn RelayServer.settings(s: RelayServer) -> RelaySettings { s.settings.share() }
 
-/// Ends every connection of an endpoint that may no longer be here.
-pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
+/// Ends every connection of an endpoint that may no longer be here, or only number `one` of them. With `run` that is up to `Admission.stays`.
+pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId, one: Option<u64> = .None) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     for n in s.who.get_cloned(key_of(id.to_bytes())) ?? [] {
-        if s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
+        if n == (one ?? n) && s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
     }
 }
 
@@ -655,7 +654,7 @@ priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { bquic.nativ
     let i = 0
     while i < s.guests.len_linear() {
         let late = now >= s.guests[i].due || (s.guests[i].phase == .In && now >= s.guests[i].last() + LOST_NS)
-        let out = s.guests[i].phase == .In && !(s.guests[i].who is .Some(id) && Admission.stays(id))
+        let out = s.guests[i].phase == .In && !(s.guests[i].who is .Some(id) && Admission.stays(id, s.guests[i].n))
         if late || out {
             // Another one takes its place.
             s.drop_guest(i)
@@ -1053,12 +1052,12 @@ priv fn RelayServer.ask_again(mut s: RelayServer, now: u64) needs { bquic.native
 priv fn RelayServer.decide(mut s: RelayServer, i: u64, id: iroh.EndpointId, now: u64) needs { Admission } {
     let answer = std.bytes.Bytes.new()
     let late = now >= s.guests[i].due
-    if !late && Admission.undecided(id, s.guests[i].token) {
+    if !late && Admission.undecided(id, s.guests[i].token, s.guests[i].n) {
         s.guests[i].phase = .Undecided
         s.undecided.push(s.guests[i].n)
         return
     }
-    let said: Result<(), Refused> = if late { .Err(Refused { why: "nobody has decided in time" }) } else { try Admission.admit(id, s.guests[i].token) }
+    let said: Result<(), Refused> = if late { .Err(Refused { why: "nobody has decided in time" }) } else { try Admission.admit(id, s.guests[i].token, s.guests[i].n) }
     if said is .Err(refused) {
         iroh.push_denied(mut answer, refused.why)
         s.say(i, answer.view_of())
