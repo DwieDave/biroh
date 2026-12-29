@@ -76,3 +76,18 @@ test "in memory only so many wait, and none longer than either end is there" {
         assert (try Endpoint.answer_knock(b, two, yes())) == .Err(Error.NotOpen)
     }
 }
+
+test "in memory whoever was here before has proved its address, if we give tokens" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        for give in [false, true] {
+            let config = asking()
+            config.give_tokens = give
+            let (a, b) = (bound(1, listening())?, bound(2, config)?)
+            let (conn, knock, proved) = call(a, b, ALPN)?
+            Endpoint.answer_knock(b, knock, yes())?
+            assert !proved && is_up(a, b, conn, knock)?
+            let (_, _, again) = call(a, b, ALPN)?
+            assert again == give
+        }
+    }
+}

@@ -16,12 +16,22 @@ priv const TOLD: u64 = 1_024
 /// Added to the steady clock for `bquic`, which refuses to make tokens with a time before 2020. Ours end with the binding, as their secret
 /// does, so nobody else reads their time, and a wall clock that jumps does them no harm.
 priv const YEAR_2020: u64 = 1_600_000_000_000_000_000
+/// A caller gets so many tokens for its next connections, enough for two at once.
+priv const TOKENS_EACH: u64 = 2
+/// So many tokens are known to be used, 16 bytes each and what a map needs. With more a caller has to prove itself as others do, until the
+/// oldest would no longer count.
+priv const TOKENS_USED: u64 = 65_536
+/// So many tokens that others gave us are kept, of 512 bytes at most.
+priv const TOKENS_KEPT: u64 = 256
 
 /// `peer` is who the relay of link `via` says it is. `shown`: the app knows.
 priv struct Waiting { raw: u64, who: bquic.Caller, peer: Option<iroh.EndpointId>, via: u64, shown: bool = false }
 
 /// What a caller was told, empty for nothing, and where it was.
 priv struct Answered { dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, packet: std.bytes.Bytes, until: u64 }
+
+/// From `peer`, which gave it to us at its address `at`.
+priv struct Kept { peer: iroh.EndpointId, at: std.sys.SocketAddr, token: std.bytes.Bytes }
 
 struct Door {
     asks: bool,
@@ -32,9 +42,14 @@ struct Door {
     answers: Vec<Answered> = [],
     /// We are closing, and nobody comes in any more.
     shut: bool = false,
+    /// We give tokens, and which of them were used.
+    gives: bool,
+    used: bquic.UsedTokens = bquic.UsedTokens.new(TOKENS_USED),
+    /// For the doors of others, oldest first.
+    tokens: Vec<Kept> = [],
 }
 
-fn Door.new(config: iroh.Config, secret: [u8; 32]) -> Door { Door { asks: config.ask_first, most: config.max_waiting, rules: bquic.TokenRules { secret } } }
+fn Door.new(config: iroh.Config, secret: [u8; 32]) -> Door { Door { asks: config.ask_first, most: config.max_waiting, rules: bquic.TokenRules { secret }, gives: config.give_tokens } }
 
 /// When the oldest is given up.
 fn Door.due(d: Door) -> u64 { if d.waiting.is_empty() { NEVER } else { d.waiting[0].who.came_ns() + TRY_NS } }
@@ -45,7 +60,7 @@ priv fn Door.find(d: Door, raw: u64) -> Option<u64> { d.waiting.find_index({ w =
 fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64) -> bool
     needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
-    if !e.door.asks { return false }
+    if !e.door.asks { return e.comes_by_token(packet, head, from, near, far, mut count, now) }
     // note: walks over all that wait, and over the answers, for each such packet.
     if e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) is .Some(k) {
         // An early dial sends the same to every address we have. The first that arrives counts.
@@ -70,6 +85,62 @@ fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Op
     true
 }
 
+/// What a caller's token says. One that spares it the Retry does so once.
+priv fn Door.look_at(mut d: Door, mut who: bquic.Caller, now: u64) -> bquic.Proof {
+    let proof = who.check(d.rules, YEAR_2020 + now) ?? .Nothing
+    if proof is .Token { id, until_ns } && (d.used.take(id, until_ns, YEAR_2020 + now) ?? false) { who.trust() }
+    proof
+}
+
+/// Without `ask_first`: a caller with a token of ours has a place among those that are where they say. False: it is one like any other.
+priv fn End.comes_by_token(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Option<iroh.EndpointId>, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random }
+{
+    if !e.door.gives || from != .None || head.token_len == 0 || !(head.kind is .Initial) || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD || !e.has_room(.None, far, true) { return false }
+    let called = try bquic.Caller.new(packet, .NotEct, near, far, now)
+    let .Ok(who) = move called else { return false }
+    let _ = e.door.look_at(mut who, now)
+    if !who.is_proven() { return false }
+    let dcid = who.dcid()
+    let made = try who.accept(e.tls, e.transport, now)
+    let .Ok(c) = move made else { return true }
+    count += 1
+    e.accept(move c, dcid, .None, 0, near, far, true, count, now)
+    true
+}
+
+/// Gives the caller of line `i`, whose handshake is over, tokens for the next time. Through the relay there is no address to prove.
+fn End.give_tokens(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
+    let .Direct(at) = e.lines[i].route else { return }
+    if !e.door.gives { return }
+    for _ in 0..TOKENS_EACH { if (try bquic.address_token(e.door.rules, at, YEAR_2020 + now)) is .Ok(t) { e.lines[i].quic.give_token(t.view_of()) ?? () } }
+}
+
+/// Keeps the tokens that the peer of line `i` gave us, which are good at the address where it is.
+fn End.keep_tokens(mut e: End, i: u64) {
+    while move e.lines[i].quic.next_token() is .Some(token) {
+        let .Some(peer) = e.lines[i].peer else { return }
+        let .Direct(at) = e.lines[i].route else { continue }
+        e.door.keep(peer, at, move token)
+    }
+}
+
+fn Door.keep(mut d: Door, peer: iroh.EndpointId, at: std.sys.SocketAddr, move token: std.bytes.Bytes) {
+    if d.tokens.len() >= TOKENS_KEPT { let _ = d.tokens.try_remove(0) }
+    d.tokens.push(Kept { peer, at, token: move token })
+}
+
+/// The newest token of `peer`, at that address if one is named. Empty for none. Each is shown once, or whoever watches the line could tell
+/// that both calls are ours.
+fn End.take_token(mut e: End, peer: iroh.EndpointId, at: Option<std.sys.SocketAddr>) -> std.bytes.Bytes {
+    let k = e.door.tokens.len()
+    while k > 0 {
+        k -= 1
+        if e.door.tokens[k].peer == peer && (at ?? e.door.tokens[k].at) == e.door.tokens[k].at && move e.door.tokens.try_remove(k) is .Some(t) { return t.token }
+    }
+    std.bytes.Bytes.new()
+}
+
 priv fn End.held_at_door(e: End) -> u64 {
     let n: u64 = 0
     for w in e.door.waiting { n += w.who.size() }
@@ -84,7 +155,7 @@ priv fn End.tell_caller(mut e: End, peer: Option<iroh.EndpointId>, via: u64, far
 priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let far = w.who.remote_addr()
     // An early dial shows its token from all of its addresses. A refusal at one that it is not for would end the whole dial.
-    if (try w.who.check(e.door.rules, YEAR_2020 + now)) is .Ok(.Stale) { return }
+    if e.door.look_at(mut w.who, now) == .Stale { return }
     let out = std.bytes.Bytes.new()
     let taken = e.door.waiting.len()
     for l in e.lines.view_linear() { if l.incoming && !l.up { taken += 1 } }
@@ -170,7 +241,7 @@ fn End.answer_knock(mut e: End, knock: iroh.Knock, answer: iroh.Answer, now: u64
         },
         .Retry => {
             if e.door.waiting[k].peer != .None { fail .Invalid { why: "through the relay there is no address to prove" } }
-            if !e.door.waiting[k].who.may_retry() { fail .Invalid { why: "it has proved its address already" } }
+            if e.door.waiting[k].who.is_proven() { fail .Invalid { why: "it has proved its address already" } }
             let _ = e.door.waiting[k].who.retry(e.door.rules, YEAR_2020 + now, mut out) catch { q => fail of_quic(q) }
         },
     }

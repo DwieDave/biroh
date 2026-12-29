@@ -707,3 +707,141 @@ test "a dial with 17 ways gets in while strangers hold the places for made-up ad
         }
     }
 }
+
+/// The next knock of `a` at `b`, which is let in and closed again. Whether it had proved its address, and how many knocks that took.
+priv fn comes_and_goes(a: iroh.Binding, b: iroh.Binding, how: iroh.Dial) -> (bool, u64) needs { iroh.Endpoint } fails { iroh.Error, Missing } {
+    let conn = iroh.Endpoint.connect_with(a, iroh.Endpoint.address(b)?, how)?
+    let who = next_knock(a, b)?
+    iroh.Endpoint.answer_knock(b, who.knock, yes())?
+    // Tickets and tokens come a moment after the handshake.
+    let more = answering(a, b, 300, "", yes())?
+    iroh.Endpoint.close_conn(conn, 0, "")?
+    let _ = answering(a, b, 100, "", yes())?
+    if times(more, "a> connected") != 1 { fail Missing { what: "a connection", instead: std.text.join(more, " ") } }
+    (who.proved, 1 + times(more, "b> knock") + times(more, "b> knock, proved"))
+}
+
+test "whoever was here before need not prove its address again, if we give tokens" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for give in [false, true] {
+            let config = asking()
+            config.give_tokens = give
+            config.take_early = true
+            let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, config)?)
+            assert comes_and_goes(a, b, iroh.Dial { alpns: [NET.clone()] })? == (false, 1)
+            for _ in 0..4 { assert comes_and_goes(a, b, iroh.Dial { alpns: [NET.clone()] })? == (give, 1) }
+            assert comes_and_goes(a, b, at_once())? == (give, 1)
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+        }
+    }
+}
+
+@tag("iroh")
+test "iroh shows the token we gave it" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = asking()
+        config.give_tokens = true
+        let at = bind_as(0x33, config)?
+        // It connects twice.
+        let caller = spawn(peer_path()?, ["connect", std.text.show(id_of(0x33)), "--addr", iroh.Endpoint.address(at)?.direct[0].text(), "--early"])?
+        defer caller.abort()
+        for again in [false, true] {
+            let .Knocking { knock, proved, .. } = wait_for(at, { e => e is .Knocking { .. } })? else { fail Missing { what: "a knock", instead: "" } }
+            assert proved == again
+            iroh.Endpoint.answer_knock(at, knock, yes())?
+            assert say_back(at)? == (if again { "early from rust" } else { "hello from rust" })
+        }
+        iroh.Endpoint.close(at)?
+    }
+}
+
+priv fn hello_with(tls: bquic.ClientTlsCtx, token: [u8], far: std.sys.SocketAddr, now: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } {
+    let c = bquic.Connection.client_returning(tls, "", transport(iroh.Config { alpns: [] }), far, std.sys.SocketAddr.localhost(4000), now, b"", token)?
+    defer c.destroy()
+    let all: Vec<std.bytes.Bytes> = []
+    loop {
+        let packet = std.bytes.Bytes.new()
+        if c.write_packet(mut packet, now + all.len() * MILLI)? == 0 { return all }
+        all.push(move packet)
+    }
+}
+
+/// Who of those that show a token counts as being where it says.
+priv fn shows_tokens(mut e: End) -> Vec<bool> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (home, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let one = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    let two = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    let old = bquic.address_token(e.door.rules, home, YEAR_2020)?
+    let foreign = bquic.address_token(bquic.TokenRules { secret: [3; 32] }, home, YEAR_2020 + now)?
+    // Another port is no other host, and whoever shows it elsewhere does not use it up.
+    for (token, far) in [(one.clone(), std.sys.SocketAddr.localhost(7001)), (one.clone(), home), (two.clone(), made_up_host(1)?), (two.clone(), home), (foreign.clone(), home)] {
+        hear_from(mut e, hello_with(tls, token.view_of(), far, now)?, .None, far, now)
+    }
+    // Two weeks later, by the clock that they are made with.
+    let later = now + 15 * 86_400 * SECOND
+    let proven = e.door.waiting.map() { w => w.who.is_proven() }
+    e.end_knocks(later)
+    hear_from(mut e, hello_with(tls, old.view_of(), home, later)?, .None, home, later)
+    proven.push(e.door.waiting[0].who.is_proven())
+    proven
+}
+
+test "a token counts once, for one host, for two weeks, and only if it is ours" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<Vec<bool>> = try shows_tokens(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some([true, false, false, true, false, false])
+    }
+}
+
+/// How many lines there are once strangers took all places they can have, after another one, after one with a token, and after that token again.
+priv fn passes_strangers(mut e: End) -> Vec<u64> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (home, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let token = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    for n in 0..64 {
+        let far = made_up_host(n)?
+        hear_from(mut e, hello_from(tls, far, now)?, .None, far, now)
+    }
+    let seen = [e.lines.view_linear().len()]
+    for shown in [std.bytes.Bytes.new(), token.clone(), token.clone()] {
+        hear_from(mut e, hello_with(tls, shown.view_of(), home, now)?, .None, home, now)
+        seen.push(e.lines.view_linear().len())
+    }
+    seen
+}
+
+test "without ask_first a token gets its caller in while strangers hold their places" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for give in [true, false] {
+            let e = end_with(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], give_tokens: give })?
+            let r: Option<Vec<u64>> = try passes_strangers(mut e)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some(if give { [64, 64, 65, 65] } else { [64, 64, 64, 64] })
+        }
+    }
+}
+
+test "of the tokens of others only so many are kept, and each is shown once, to whoever gave it, where it did" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let (here, there) = (std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2))
+        e.door.keep(id_of(2), here, std.bytes.Bytes.new())
+        for n in 0..256u64 {
+            let token = std.bytes.Bytes.new()
+            token.push_u64(n)
+            e.door.keep(id_of(1), here, move token)
+        }
+        let kept = e.door.tokens.len()
+        let first = e.door.tokens[0].peer == id_of(1)
+        let shown: Vec<str> = []
+        for (peer, at) in [(id_of(2), Option<std.sys.SocketAddr>.None), (id_of(1), .Some(there)), (id_of(1), .Some(here)), (id_of(1), .None)] { shown.push(e.take_token(peer, at).to_str() ?? "?") }
+        end_close(move e, std.sys.Clock.now())
+        assert kept == 256 && first && shown == ["", "", "255", "254"]
+    }
+}

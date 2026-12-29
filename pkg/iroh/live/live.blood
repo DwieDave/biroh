@@ -802,6 +802,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 e.lines[i].up = true
                 if !e.lines[i].incoming { e.lines[i].punch.at = now }
                 if e.lines[i].incoming { e.counts.accepted += 1 }
+                if e.lines[i].incoming { e.give_tokens(i, now) }
                 e.count_direct(i)
                 let alpn = e.lines[i].quic.negotiated_alpn() ?? ""
                 let post_quantum = e.lines[i].quic.negotiated_group() == .Some("X25519MLKEM768")

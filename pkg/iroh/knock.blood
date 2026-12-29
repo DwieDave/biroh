@@ -8,6 +8,8 @@ priv struct Ask { alpns: Vec<str>, early: bool, from: Option<std.sys.SocketAddr>
 /// `conn`, the accepting side of a dial, waits for its app.
 fn Network.knock(mut n: Network, conn: Conn, move ask: Ask) {
     let there = n.conns[conn.index()].ends[1]
+    // A connection from before left more tokens than anybody uses here.
+    if n.ends[there].give_tokens && ask.from.is_some() && n.conns.any({ c => c.up && c.ends == n.conns[conn.index()].ends }) { ask.proved = true }
     let waiting: u64 = 0
     for c in n.conns { if c.ends[1] == there && c.ask is .Some(_) { waiting += 1 } }
     n.conns[conn.index()].ask = .Some(move ask)

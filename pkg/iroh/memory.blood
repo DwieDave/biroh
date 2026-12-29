@@ -27,7 +27,7 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
 priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2], ask: Option<Ask> = .None, given_up: bool = false }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup>, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64 }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup>, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool }
 
 struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
 
@@ -75,7 +75,7 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone(), take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting })
+    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone(), take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
     Binding { raw: n.ends.len() - 1 }
 }
 
