@@ -365,3 +365,27 @@ test "only a relay that is named as old is offered older versions, one after the
         assert met_by(9, "400 Bad Request", true)? == Met { offered: [three, two, one], is_in: false }
     }
 }
+
+test "a link that is held asks for its name at once, and dials only when its time has come" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        for url in ["http://relay.example:1", "http://127.0.0.1:1"] {
+            let l = page_new(iroh.Relay { url: url.clone() }, "GET", "/ping", b"")?
+            defer link_close(move l, mut poller)
+            l.hold = SECOND
+            let notes: Vec<Note> = []
+            stepped(mut l, mut poller, key, 0, mut notes)
+            if url.contains("example") {
+                assert asked(notes) == 1
+                link_found(mut l, "relay.example", ["127.0.0.1"])
+            }
+            for now in [1u64, SECOND - 1] { stepped(mut l, mut poller, key, now, mut notes) }
+            assert l.stage == .Waiting && l.due == SECOND && l.homes.len() == 1 && l.fd is .None
+            stepped(mut l, mut poller, key, SECOND, mut notes)
+            assert l.fd is .Some(_) || downs(notes).len() == 1
+        }
+    }
+}

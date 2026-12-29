@@ -317,7 +317,8 @@ priv fn one_round(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, mu
         b.step(1)?
         e.take_in(mut count, std.sys.Clock.now())
     }
-    for (via, i) in e.survey.asking.clone() { let _ = e.take_survey(via, if i == mute { .Err("silent") } else { .Ok(SECOND) }, std.sys.Clock.now()) }
+    // Whoever is the nearest by QUIC alone is asked once more.
+    while !e.survey.asking.is_empty() { for (via, i) in e.survey.asking.clone() { let _ = e.take_survey(via, if i == mute { .Err("silent") } else { .Ok(SECOND) }, std.sys.Clock.now()) } }
     most
 }
 
@@ -342,13 +343,15 @@ test "a relay whose host answers by QUIC is as near as that says, if it is there
         let (first, left, at) = (e.survey.took.clone(), e.gauges.len_linear(), e.survey.at)
         // Now there is one that is ours, whose host is also asked for our address.
         let again = try one_round(mut e, mut a, mut b, 4)
-        let (second, seen) = (e.survey.took.clone(), e.socks[0].seen)
+        let (second, seen, then) = (e.survey.took.clone(), e.socks[0].seen, e.survey.at)
         end_close(move e, std.sys.Clock.now())
         assert most? == 4 && again? == 4 && left == 0
+        assert first[4] == 0
         for took in [first, second] {
-            assert took[0] == SECOND && took[1] > 0 && took[1] < SECOND && took[2] > 0 && took[2] < SECOND && took[3] == SECOND && took[4] == 0
+            assert took[0] == SECOND && took[1] > 0 && took[1] < SECOND && took[2] > 0 && took[2] < SECOND && took[3] == SECOND
         }
-        assert (at == .Some(1) || at == .Some(2)) && seen is .Some(_)
+        // The last one may have been the fastest by QUIC, but it is never ours.
+        assert [at, then].all({ i => i == .Some(1) || i == .Some(2) }) && seen is .Some(_)
     }
 }
 
@@ -508,5 +511,101 @@ test "the best time of the last five minutes counts, however many rounds there w
         let wrong = remembers(mut e)
         end_close(move e, std.sys.Clock.now())
         assert wrong == ""
+    }
+}
+
+/// Three relays with a port for QUIC, of which number 0 is ours. `up`: and we are connected to it.
+priv fn with_ours(up: bool) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let relays: Vec<iroh.Relay> = []
+    for k in 1..4u64 { relays.push(iroh.Relay { url: "https://127.0.0.1:$k", ca_sha256: .Some([7u8; 32]), discovery_port: .Some(9) }) }
+    let e = end_bind(key, iroh.Config { alpns: ["x"], relays, watch_network: false }, 1)?
+    e.survey.at = .Some(0)
+    let made = try e.link_to(e.ours[0].url, SECOND)
+    if made is .Ok(raw) { e.home = raw }
+    e.relay_up = up
+    e
+}
+
+/// A round that begins at `secs` and in which the relays answer by QUIC after so many ms, 0 for not at all.
+priv fn by_quic_at(mut e: End, secs: u64, took: Vec<u64>) needs { bquic.native.Native, std.sys.Net } {
+    e.survey.due = secs * SECOND
+    e.survey_tick(secs * SECOND)
+    for i in 0..took.len() { if took[i] > 0 { e.survey.by_quic[i] = took[i] * MILLI } }
+    e.survey_tick(secs * SECOND + 50 * MILLI)
+}
+
+/// Which relays are being asked by HTTPS.
+priv fn asked_now(e: End) -> Vec<u64> { e.survey.asking.map({ a => a.1 }) }
+
+/// And which of them without waiting.
+priv fn unheld(e: End) -> Vec<u64> { e.survey.asking.filter({ a => e.links.view_linear().any({ l => l.raw == a.0 && l.hold == 0 }) }).map({ a => a.1 }) }
+
+/// Relays that answer by QUIC, and by HTTPS only some of them. What went wrong.
+priv fn only_quic(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } {
+    let home = e.home
+    // Ours is the nearest, so nobody is asked by HTTPS at all.
+    by_quic_at(mut e, 1_000, [10, 30, 40])
+    if !e.survey.asking.is_empty() || e.home != home { return "it asks ${asked_now(e)}" }
+    // The nearest, then the next, and neither is there as a relay: we stay, and stay connected.
+    by_quic_at(mut e, 1_400, [90, 10, 20])
+    for (i, why) in [(1u64, "the nearest"), (2, "the next")] {
+        if asked_now(e) != [i] || e.home != home || !e.relay_up { return "$why is not asked: ${asked_now(e)}" }
+        let _ = e.take_survey(e.survey.asking[0].0, .Err("nobody"), 1_401 * SECOND)
+    }
+    if !e.survey.asking.is_empty() || e.survey.at != .Some(0) || e.home != home || !e.relay_up { return "ours is lost" }
+    // One says nothing at all, and the next is there.
+    by_quic_at(mut e, 1_800, [90, 10, 20])
+    e.survey_tick(1_800 * SECOND + 50 * MILLI + ANSWER_NS)
+    if asked_now(e) != [2] || e.home != home || !e.relay_up { return "after the silent one it asks ${asked_now(e)}" }
+    let _ = e.take_survey(e.survey.asking[0].0, .Ok(25 * MILLI), 1_804 * SECOND)
+    if e.survey.at != .Some(2) || e.home == home || e.survey.took[2] != 20 * MILLI { return "it did not move: ${e.survey.at}" }
+    ""
+}
+
+test "a relay that only QUIC reaches is no use: we take the next, or keep ours and stay connected" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_ours(true)?
+        let wrong = only_quic(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == ""
+        // Ours answers by QUIC and we have no connection to it: it has to show that it is there, like any other.
+        let lost = with_ours(false)?
+        by_quic_at(mut lost, 1_000, [10, 40, 90])
+        let first = asked_now(lost)
+        if !first.is_empty() { let _ = lost.take_survey(lost.survey.asking[0].0, .Err("nobody"), 1_001 * SECOND) }
+        let then = asked_now(lost)
+        end_close(move lost, std.sys.Clock.now())
+        assert first == [0] && then == [1]
+    }
+}
+
+test "the relays are asked by QUIC first, and by HTTPS after 200 ms where nothing came" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_ours(true)?
+        by_quic_at(mut e, 1_000, [30, 0, 0])
+        let asked = asked_now(e)
+        let held = e.links.view_linear().any({ l => l.is_page && l.hold == 1_000 * SECOND + 200 * MILLI }) && !e.links.view_linear().any({ l => l.is_page && l.hold != 1_000 * SECOND + 200 * MILLI })
+        end_close(move e, std.sys.Clock.now())
+        assert asked == [1, 2] && held
+        // None is ours yet: whoever is there first by QUIC is asked at once, one after the other, and the rest in their time.
+        let fresh = with_ours(true)?
+        fresh.survey.at = .None
+        by_quic_at(mut fresh, 1_000, [30, 20, 0])
+        let one = unheld(fresh)
+        if fresh.survey.asking.len() == 3 { let _ = fresh.take_survey(fresh.survey.asking[0].0, .Err("nobody"), 1_000 * SECOND + 60 * MILLI) }
+        fresh.survey_tick(1_000 * SECOND + 60 * MILLI)
+        let two = unheld(fresh)
+        if fresh.survey.asking.len() == 2 { let _ = fresh.take_survey(fresh.survey.asking[0].0, .Ok(20 * MILLI), 1_000 * SECOND + 80 * MILLI) }
+        let ours = fresh.survey.at
+        end_close(move fresh, std.sys.Clock.now())
+        assert one == [0] && two == [1] && ours == .Some(1)
+        // Without a port for QUIC there is nothing to wait for.
+        let plain = with_relays([1, 2])?
+        plain.survey_tick(1_000 * SECOND)
+        let waits = plain.links.view_linear().any({ l => l.hold > 0 })
+        end_close(move plain, std.sys.Clock.now())
+        assert !waits
     }
 }
