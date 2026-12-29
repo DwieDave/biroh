@@ -20,8 +20,9 @@ priv const REST_NS: u64 = 10 * SECOND
 struct Survey {
     /// This round's requests that are not answered yet: a link's number, and which relay it asks.
     asking: Vec<(u64, u64)> = []
-    /// What this round and the one before measured, 0 for no answer.
+    /// What this round measured, 0 for no answer. When those of the last five minutes began and what they did, and the best of that.
     took: Vec<u64> = []
+    rounds: Vec<(u64, Vec<u64>)> = []
     before: Vec<u64> = []
     /// What this round measured by QUIC: 0 for not asked, the highest for no answer.
     by_quic: Vec<u64> = []
@@ -61,7 +62,19 @@ fn drop_gauges(move all: Vec<Gauge>) needs { bquic.native.Native } {
     }
 }
 
-/// The one to take: the fastest that is there, by its better one of the last two rounds. But whoever has one that is still
+/// The shortest time of each relay in these rounds, 0 for none.
+priv fn best_of(rounds: Vec<(u64, Vec<u64>)>) -> Vec<u64> {
+    let best: Vec<u64> = []
+    for (_, took) in rounds {
+        for i in 0..took.len() {
+            if i == best.len() { best.push(0) }
+            if took[i] > 0 && (best[i] == 0 || took[i] < best[i]) { best[i] = took[i] }
+        }
+    }
+    best
+}
+
+/// The one to take: the fastest that is there, by its best time of the last five minutes. But whoever has one that is still
 /// there keeps it, unless the other takes at most two thirds of its time.
 priv fn nearest(took: Vec<u64>, before: Vec<u64>, at: Option<u64>) -> Option<u64> {
     let (best, best_ns): (Option<u64>, u64) = (.None, std.u64.MAX)
@@ -137,7 +150,10 @@ fn End.survey_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
         return
     }
     if now < e.survey.due { return }
-    e.survey.before = std.mem.replace(mut e.survey.took, [])
+    if !e.survey.took.is_empty() { e.survey.rounds.push((e.survey.began, std.mem.replace(mut e.survey.took, []))) }
+    // The regular round before this one still counts if this one is a little late.
+    e.survey.rounds.retain() { r => now <= r.0 + SURVEY_NS + REST_NS }
+    e.survey.before = best_of(e.survey.rounds)
     e.survey.by_quic = []
     e.survey.due = now + ANSWER_NS
     e.survey.began = now
@@ -315,6 +331,7 @@ fn End.remove_relay(mut e: End, url: str, now: u64) needs { bquic.native.Native,
         let _ = e.survey.by_quic.try_remove(i)
         let _ = e.survey.took.try_remove(i)
         let _ = e.survey.before.try_remove(i)
+        for r in mut e.survey.rounds { let _ = r.1.try_remove(i) }
         let asking = std.mem.replace(mut e.survey.asking, [])
         for (via, k) in asking { if k != i { e.survey.asking.push((via, if k > i { k - 1 } else { k })) } }
         if e.survey.at is .Some(k) {
