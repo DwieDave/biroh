@@ -1085,3 +1085,105 @@ test "in ten quiet minutes the relay stays, and one of the two asks every 15 sec
         assert stays && ours + theirs >= 38 && ours + theirs <= 41
     } }
 }
+
+/// From which port of ours a packet comes to `sink`, which is at `to`.
+priv fn port_to(mut e: End, sink: std.os.Fd, to: std.sys.SocketAddr) -> u16 needs { bquic.native.Native, std.sys.Net } fails { std.sys.IoError } {
+    if !send_udp(mut e, to, b"x") { return 0 }
+    let packet = std.bytes.Bytes.new()
+    std.sys.Net.recv_from(sink, mut packet, 100)?.addr.port()
+}
+
+/// Of the sockets of `e` the second is the one that fits `to`. What went wrong.
+priv fn picks(mut e: End, sink: std.os.Fd, to: std.sys.SocketAddr) -> str needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, iroh.Error } {
+    let (one, two) = (e.socks[0].near, e.socks[1].near)
+    // A stranger is answered from where it came to, and nothing is asked or kept for it.
+    let stray = std.bytes.Bytes.new()
+    stray.push_byte(0x40)
+    for _ in 0..99 { stray.push_byte(0) }
+    let _ = std.sys.Net.send_to(sink, std.sys.SocketAddr.localhost(one.port()), stray.view_of())?
+    let count: u64 = 0
+    alone(mut e, 50, mut count)?
+    let packet = std.bytes.Bytes.new()
+    std.sys.Net.set_nonblocking(sink, true)?
+    let answer = (try std.sys.Net.recv_from(sink, mut packet, 1_500)) is .Ok(info) && info.addr.port() == one.port()
+    std.sys.Net.set_nonblocking(sink, false)?
+    if !answer || !e.fits.is_empty() { return "a stranger" }
+
+    if port_to(mut e, sink, to)? != two.port() || e.fits != [(to, two)] { return "the first packet" }
+    // Whatever is kept counts, so the system is not asked for the second one.
+    e.fits = [(to, one)]
+    if port_to(mut e, sink, to)? != one.port() { return "the second packet" }
+    e.network_changed()
+    if !e.fits.is_empty() || port_to(mut e, sink, to)? != two.port() { return "after a change of network" }
+    e.renew()
+    alone(mut e, 50, mut count)?
+    if e.socks.len_linear() != 2 || !e.fits.is_empty() { return "after new sockets" }
+    ""
+}
+
+test "of two sockets of one family the one that fits the address sends" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sink)
+        let to = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sink)?)
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.localhost(0)], watch_network: false }, 1)?
+        let wrong: Option<str> = try picks(mut e, sink, to)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == .Some("")
+        // With one of each family nothing is kept.
+        let plain = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)], watch_network: false }, 1)?
+        let port = try port_to(mut plain, sink, to)
+        let (own, kept) = (plain.socks[0].near.port(), plain.fits.len())
+        end_close(move plain, std.sys.Clock.now())
+        assert port? == own && kept == 0
+    }
+}
+
+/// Whether `a` and `b` are connected within five seconds, when `a` dials the second address of `b` through a NAT that lets nothing in but what
+/// comes from there.
+priv fn through_a_nat(a: iroh.Binding, b: iroh.Binding) -> bool needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError } {
+    let there = iroh.Endpoint.address(b)?
+    let inside = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move inside)
+    let outside = std.sys.dial_udp(there.direct[1])?
+    defer std.sys.Net.close_quiet(move outside)
+    std.sys.Net.set_nonblocking(inside, true)?
+    std.sys.Net.set_nonblocking(outside, true)?
+    let _ = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id, direct: [std.sys.SocketAddr.localhost(std.sys.Net.local_port(inside)?)] }, NET)?
+    let (home, up): (Option<std.sys.SocketAddr>, u64) = (.None, 0)
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..2_500 {
+        for at in [a, b] {
+            let event = iroh.Endpoint.next(at, 1)?
+            if event is .Some(.Connected { .. }) { up += 1 }
+            if event is .Some(.Knocking { knock, proved, .. }) { iroh.Endpoint.answer_knock(at, knock, if proved { .Accept { settings: .None, alpns: .None } } else { .Retry })? }
+        }
+        if up == 2 { return true }
+        for _ in 0..20 {
+            packet.clear()
+            if (try std.sys.Net.recv_from(inside, mut packet, 2_048)) is .Ok(info) {
+                home = .Some(info.addr)
+                std.sys.Net.send(outside, packet.view_of()) ?? ()
+            }
+            packet.clear()
+            if (try std.sys.Net.recv_from(outside, mut packet, 2_048)) is .Ok(_) && home is .Some(to) { let _ = std.sys.Net.send_to(inside, to, packet.view_of()) ?? 0 }
+        }
+    }
+    false
+}
+
+test "whoever dials the second of two sockets of one family is answered from there" {
+    provide { std.sys.Host, bquic.native.Native } { provide { Live } {
+        let here = std.sys.SocketAddr.localhost(0)
+        for ask_first in [false, true] {
+            let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [here] })?
+            let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], listen: [here, here], ask_first })?
+            let up = through_a_nat(a, b)?
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+            assert up
+        }
+    } }
+}

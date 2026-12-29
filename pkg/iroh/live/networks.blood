@@ -73,8 +73,9 @@ fn End.lose(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
         e.renew()
     }
     if e.socks.view_linear().all({ s => s.mend == .Fine }) { return }
-    // They go by a socket's place.
+    // They go by a socket's place or address.
     e.rests = []
+    e.fits = []
     drop_gauges(move std.mem.replace(mut e.gauges, Vec.new_linear()))
     let all = std.mem.replace(mut e.socks, Vec.new_linear())
     std.Vec.drain_with(move all) { move s =>
@@ -130,6 +131,7 @@ fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
     }
     if news { e.tell_address() } else { e.look_again() }
     if !back { return }
+    e.fits = []
     // A line with one path that found no socket looks no more by itself.
     for i in 0..e.lines.len_linear() { if e.lines[i].up && !e.lines[i].quic.is_multipath() && e.lines[i].punch.at == NEVER { e.lines[i].punch.at = now } }
     e.more = true

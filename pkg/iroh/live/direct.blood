@@ -82,11 +82,54 @@ priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh
     }
 }
 
-priv fn sock_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.socks.view_linear().find_index({ s => s.near.is_v4() == to.is_v4() }) }
+/// So many addresses are kept in `End.fits` at most: enough for all connections there can be.
+priv const FITS_MOST: u64 = 1_024
 
-/// Sends one UDP packet. False: the socket did not take it, and it is lost.
-fn send_udp(mut e: End, to: std.sys.SocketAddr, packet: [u8]) -> bool needs { std.sys.Net } {
-    let .Some(i) = sock_for(e, to) else { return false }
+/// Whether several sockets could send to `to`. Nearly nobody has more than one of a family, and pays for nothing below.
+fn End.has_choice(e: End, to: std.sys.SocketAddr) -> bool {
+    let n: u64 = 0
+    for s in e.socks.view_linear() { if s.near.is_v4() == to.is_v4() { n += 1 } }
+    n > 1
+}
+
+/// The socket for `to`, if one can reach it: the one at `by`, or the one that is known to fit, or the first of its family.
+priv fn sock_for(e: End, to: std.sys.SocketAddr, by: Option<std.sys.SocketAddr> = .None) -> Option<u64> {
+    let first = e.socks.view_linear().find_index({ s => s.near.is_v4() == to.is_v4() })
+    if !e.has_choice(to) { return first }
+    if by is .Some(at) && e.socks.view_linear().find_index({ s => s.near == at }) is .Some(i) { return .Some(i) }
+    if e.fits.find_index({ f => f.0 == to }) is .Some(k) && e.socks.view_linear().find_index({ s => s.near == e.fits[k].1 }) is .Some(i) { return .Some(i) }
+    first
+}
+
+/// As `sock_for`. The first time that something goes to `to`, the system says from which address of ours it would send: the socket there fits,
+/// or else one that is at all our addresses.
+fn End.sock_to(mut e: End, to: std.sys.SocketAddr) -> Option<u64> needs { bquic.native.Native, std.sys.Net } {
+    if e.has_choice(to) && !e.fits.any({ f => f.0 == to }) {
+        let nobody = if to.is_v4() { std.sys.SocketAddr.unspecified(0).ip() } else { std.sys.SocketAddr.unspecified_v6(0).ip() }
+        let ip = way_out(to) ?? nobody
+        let all = e.socks.view_linear()
+        let fit = all.find_index({ s => s.near.ip() == ip }) ?? all.find_index({ s => s.near.ip() == nobody }) ?? sock_for(e, to) ?? 0
+        e.keep_fit(to, all[fit].near)
+    }
+    sock_for(e, to)
+}
+
+/// What goes to `to` goes from `near` now: from there the system would send, or the peer's packets came there.
+fn End.keep_fit(mut e: End, to: std.sys.SocketAddr, near: std.sys.SocketAddr) {
+    if e.fits.find_index({ f => f.0 == to }) is .Some(k) {
+        e.fits[k] = (to, near)
+        return
+    }
+    if e.fits.len() >= FITS_MOST { e.fits = [] }
+    e.fits.push((to, near))
+}
+
+/// The address of ours by which line `l` answers whoever called: until the peer has proved who it is nothing is kept for it.
+priv fn answers_by(l: view Line) -> Option<std.sys.SocketAddr> { if l.incoming && (!l.up || !l.quic.is_multipath()) { .Some(l.near) } else { .None } }
+
+/// Sends one UDP packet, an answer from where the other came to. False: the socket did not take it, and it is lost.
+fn send_udp(mut e: End, to: std.sys.SocketAddr, packet: [u8], by: Option<std.sys.SocketAddr> = .None) -> bool needs { bquic.native.Native, std.sys.Net } {
+    let .Some(i) = (if by is .Some(_) { sock_for(e, to, by) } else { e.sock_to(to) }) else { return false }
     let sent = try std.sys.Net.send_to(e.socks.view_linear()[i].fd, to, packet)
     if sent is .Err(x) { e.blame(i, x.kind) }
     sent.is_ok()
@@ -122,7 +165,7 @@ priv fn plug(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nat
         let .Direct(to) = e.lines[i].route else { continue }
         if !e.lines[i].up || !e.lines[i].punch.trusted || (e.lines[i].punch.theirs == .None && !e.lines[i].quic.is_multipath()) || e.owns.len_linear() >= OWN_MAX { continue }
         if e.owns.view_linear().any({ o => o.to == to }) { continue }
-        let .Some(s) = sock_for(e, to) else { continue }
+        let .Some(s) = e.sock_to(to) else { continue }
         let own = Own { to, fd: Vec.new_linear(), broken: false, stale: false, heard: now }
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
             let made = bquic.beside(e.socks.view_linear()[s].fd, to)
@@ -193,7 +236,7 @@ priv fn End.plan_rounds(mut e: End, i: u64, now: u64) {
     e.lines[i].punch.rounds = ROUNDS
 }
 
-priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { std.sys.Net } {
+priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { bquic.native.Native, std.sys.Net } {
     let .Some(theirs) = e.lines[i].punch.theirs else { return }
     e.lines[i].punch.number += 1
     let packet = iroh.Probe { answer: false, number: e.lines[i].punch.number }.encode(theirs.key)
@@ -201,7 +244,7 @@ priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { std.sys.Net } 
 }
 
 /// Sends a probe or an answer: on a path in use the way its packets go, so that it speaks for them.
-priv fn send_probe(mut e: End, to: std.sys.SocketAddr, packet: std.bytes.Bytes) needs { std.sys.Net } {
+priv fn send_probe(mut e: End, to: std.sys.SocketAddr, packet: std.bytes.Bytes) needs { bquic.native.Native, std.sys.Net } {
     if own_for(e, to) is .Some(k) {
         let sent = try std.sys.Net.send_from(e.owns.view_linear()[k].fd.view_linear()[0], packet, 0)
         if sent is .Err(x) && x.kind != .WouldBlock { e.owns[k].broken = true } else { return }
@@ -209,17 +252,18 @@ priv fn send_probe(mut e: End, to: std.sys.SocketAddr, packet: std.bytes.Bytes) 
     let _ = send_udp(mut e, to, packet.view_of())
 }
 
-priv fn probe_all(mut e: End, i: u64) needs { std.sys.Net } {
+priv fn probe_all(mut e: End, i: u64) needs { bquic.native.Native, std.sys.Net } {
     let .Some(theirs) = e.lines[i].punch.theirs.clone() else { return }
     for a in theirs.addrs { probe(mut e, i, a) }
 }
 
-/// Takes a probe that came from `from`. False when the packet is none.
-priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
+/// Takes a probe that came from `from` to `near`. False when the packet is none.
+priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, near: std.sys.SocketAddr, now: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
     let .Some(tag) = iroh.Probe.tag(packet) else { return false }
     let .Some(i) = e.lines.view_linear().find_index({ l => l.punch.key.tag == tag }) else { return true }
     let read = try iroh.Probe.decode(packet, e.lines[i].punch.key)
     let .Ok(p) = read else { return true }
+    if e.has_choice(from) { e.keep_fit(from, near) }
     let .Some(theirs) = e.lines[i].punch.theirs.clone() else { return true }
     if !p.answer {
         let answer = iroh.Probe { answer: true, number: p.number }.encode(theirs.key)
@@ -240,14 +284,14 @@ priv fn take_probe(mut e: End, packet: [u8], from: std.sys.SocketAddr, now: u64)
 }
 
 /// Has line `i` move from the relay to `to`, if it is ours to move. QUIC tests that path first.
-priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
+priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net } {
     if e.lines[i].incoming || e.lines[i].route != .Relayed || e.lines[i].punch.moving { return }
     if e.lines[i].quic.is_multipath() {
         e.lines[i].punch.known = .Some(to)
         e.lines[i].punch.at = now
         return
     }
-    let .Some(s) = sock_for(e, to) else { return }
+    let .Some(s) = e.sock_to(to) else { return }
     let near = e.socks.view_linear()[s].near
     if (try e.lines[i].quic.migrate(near, to, now)).is_ok() {
         e.lines[i].punch.moving = true
@@ -337,7 +381,7 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         if e.lines[i].punch.known == .Some(p.remote) { e.lines[i].punch.known = .None }
     }
     if !relayed && e.is_linked(e.lines[i].via) && (try e.lines[i].quic.open_path(made_up(0), relay, true, now)).is_err() { e.lines[i].punch.at = now + SECOND }
-    if e.lines[i].punch.known is .Some(to) && sock_for(e, to) is .Some(s) {
+    if e.lines[i].punch.known is .Some(to) && e.sock_to(to) is .Some(s) {
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
     }
@@ -400,7 +444,7 @@ priv fn End.waits_for_round(mut e: End, i: u64, now: u64) -> bool {
 }
 
 /// False when no rounds are left.
-priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
+priv fn next_round(mut e: End, i: u64) -> bool needs { bquic.native.Native, std.sys.Net } {
     if e.lines[i].punch.rounds == 0 { return false }
     e.lines[i].punch.rounds -= 1
     probe_all(mut e, i)
