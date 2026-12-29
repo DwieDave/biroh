@@ -459,6 +459,15 @@ priv fn next_round(mut e: End, i: u64) -> bool needs { bquic.native.Native, std.
     true
 }
 
+/// The last direct path of line `i` is gone, perhaps since the peer's network is another. It tells us of that only if it has a new address, so
+/// the next round begins now and not `LEAST_NS` after the last one. iroh waits. A peer cannot have us do that more often than with new addresses.
+fn End.lost_way(mut e: End, i: u64) {
+    if e.lines[i].punch.early >= EARLY_MOST || e.lines[i].punch.named > NAMED_MOST { return }
+    e.lines[i].punch.early += 1
+    e.lines[i].punch.begun = .None
+    e.lines[i].punch.again = true
+}
+
 /// Notices that QUIC has moved line `i`, on whichever side.
 priv fn settle(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     let .Some(far) = e.lines[i].quic.remote_addr() else { return }
@@ -469,7 +478,9 @@ priv fn settle(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     e.count_direct(i)
     if e.lines[i].up { e.events.push(.Moved { conn: iroh.Conn { raw: e.lines[i].raw }, direct: if route == .Relayed { .None } else { .Some(far) } }) }
     if e.lines[i].quic.is_multipath() {
-        if !e.lines[i].incoming { e.lines[i].punch.at = now }
+        if e.lines[i].incoming { return }
+        e.lines[i].punch.at = now
+        if route == .Relayed { e.lost_way(i) }
     } else if !e.lines[i].incoming && route != .Relayed {
         e.lines[i].punch.moving = false
         e.lines[i].punch.answered = e.lines[i].punch.number

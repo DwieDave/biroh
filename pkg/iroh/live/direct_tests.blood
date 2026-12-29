@@ -249,7 +249,7 @@ priv fn there_and_back(url: str, first: bool) -> (u64, u64, u64) needs { std.sys
             quick(p)?
         }
         for s in [p.ours, p.theirs] { say(s, "on")? }
-        let (back, heard) = direct_after(p, false, "on", if first { 6_000 } else { 1_000 })?
+        let (back, heard) = direct_after(p, false, "on", 6_000)?
         (there, back, heard)
     } } }
 }
@@ -266,9 +266,7 @@ test "a connection that was quiet is direct again right after either side change
             let url = "http://${up.recv()?.relay.text()}"
             for first in [true, false] {
                 let (there, back, heard) = there_and_back(url, first)?
-                assert there < 1_000 && heard < 1_000
-                // The other one knows this address already, so nothing new has it look sooner than `LEAST_NS` after the last time.
-                assert !first || back < 1_000
+                assert there < 1_000 && back < 1_000 && heard < 1_000
             }
         }
     }
@@ -987,6 +985,29 @@ test "whoever says that we have another address gets a peer no more early rounds
         end_close(move a, std.sys.Clock.now())
         end_close(move b, std.sys.Clock.now())
         assert got == .Some((EARLY_MOST, 1, EARLY_MOST, 0))
+    }
+}
+
+/// How many rounds of `a` may begin sooner than `LEAST_NS` after the one before when seven direct paths are lost one after another.
+priv fn rounds_after_loss(mut a: End) -> u64 {
+    let rounds: u64 = 0
+    for _ in 0..7 {
+        a.lines[0].punch.begun = .Some(SECOND)
+        a.lost_way(0)
+        if a.next_look(0) == 0 { rounds += 1 }
+    }
+    rounds
+}
+
+test "a peer that drops one direct path after another gets no more early rounds than with new addresses" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let met = try meet(mut a, mut b)
+        a.lines[0].punch.early = 0
+        let got = rounds_after_loss(mut a)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert met.is_ok() && got == EARLY_MOST
     }
 }
 
