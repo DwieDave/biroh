@@ -282,7 +282,8 @@ priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, st
             own += 1
         }
     }
-    if own == 0 { return "no socket of its own" }
+    // Linux has none.
+    if own == 0 && !std.os.linux() { return "no socket of its own" }
     cut(a.socks[0].fd, std.sys.SocketAddr.localhost(9))?
     let count: u64 = 50
     let start = std.sys.Clock.now()

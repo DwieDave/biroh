@@ -33,9 +33,10 @@ test "answers that nobody reads take a bounded place, and pings go on being read
         all[0].deaf = true
         let ping = std.bytes.Bytes.new()
         iroh.push_ping(mut ping, [7; 8])
-        let most: u64 = 0
-        // Of both kinds, 3 MB of answers.
-        for _ in 0..500 {
+        let (most, full): (u64, u64) = (0, 0)
+        // Of both kinds, as many as the system takes, which on Linux are more than 3 MB, and then 200 times more.
+        for _ in 0..10_000 {
+            if full == 200 { break }
             for _ in 0..200 {
                 all[0].put(ping)?
                 all[0].ws.send_ping(b"0123456789", [1, 2, 3, 4])?
@@ -45,8 +46,9 @@ test "answers that nobody reads take a bounded place, and pings go on being read
                 relay.step(0)?
             }
             most = std.num.max(most, relay.guests[0].waiting())
+            if most > 10_000 { full += 1 }
         }
-        assert most > 10_000 && most <= 20_014
+        assert full == 200 && most <= 20_014
         all[1].put(ping)?
         run(mut relay, mut all)?
         assert all[1].news() == [iroh.RelayFrame.Pong([7; 8])]
