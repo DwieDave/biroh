@@ -320,6 +320,11 @@ priv fn Scene.close(move s: Scene) needs { std.sys.Host, bquic.native.Native, ir
     std.sys.Net.close_quiet(move mail6)
 }
 
+/// How many of 256 passes are followed by another one for no reason. Nothing in here may depend on that: set it to 128 to see whether it does.
+priv const RESTLESS: u8 = 0
+
+priv fn gets_another() -> bool needs { std.sys.Random } { RESTLESS > 0 && (std.sys.Random.bytes(1) ?? [0])[0] < RESTLESS }
+
 /// Some made-up milliseconds, and what the two have to say.
 priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     Town.pass(s.tick)
@@ -328,6 +333,7 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
     let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
     // The system takes real time to hand over what was sent, and nothing may come late because of that. What is not there
     // after half a second is not coming.
+    let still = false
     for _ in 0..25_000 {
         if !Town.is_stalled() { for k in 0..s.relay.len_linear() { s.relay[k].step(0)? } }
         s.four.step(0)?
@@ -336,7 +342,14 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
         for e in events { news.push((true, e.clone())) }
         iroh.Endpoint.work(s.b, mut s.for_b, mut events, mut ready, 0)?
         for e in events { news.push((false, e.clone())) }
-        if !Town.is_flying() { return news }
+        // An endpoint sends some of its answers only in its next turn. Both get one more in which nothing came, or it would depend on how the
+        // packets happened to arrive whether an answer leaves in this step or in the next.
+        if !Town.is_flying() {
+            if still && !gets_another() { return news }
+            still = true
+            continue
+        }
+        still = false
         std.sys.Clock.sleep(std.time.nanos(20_000))
     }
     Town.lands(std.u64.MAX)
