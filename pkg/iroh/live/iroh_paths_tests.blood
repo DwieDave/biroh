@@ -794,3 +794,19 @@ test "a relay that is named by an IPv6 address tells us ours" {
         assert seen == .Some(near)
     }
 }
+
+test "an endpoint tells its app of its new addresses after each change of the network, without a relay too" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks } { provide { Town.Built } { provide { TownNet } { provide { Live } {
+        Town.number([std.sys.Ipv4Addr.from_octets([10, 0, 9, 2])])
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false })?
+        defer iroh.Endpoint.close(at) ?? ()
+        for net in 0..3u8 {
+            let ip = std.sys.Ipv4Addr.from_octets([10, 0, net, 2])
+            Town.number([ip])
+            iroh.Endpoint.network_changed(at)
+            let told = false
+            for _ in 0..100 { if iroh.Endpoint.next(at, 10)? is .Some(.Address(x)) && x.direct.len() == 1 && x.direct[0].ip() == std.sys.IpAddr.V4(ip) { told = true } }
+            assert told
+        }
+    } } } }
+}
