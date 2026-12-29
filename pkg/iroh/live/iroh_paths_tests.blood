@@ -1,0 +1,796 @@
+/// What iroh proves of direct paths, in a town of our own: routers, slow lines and losses between two endpoints, in made-up time.
+/// Every packet goes over 127.0.0.1 or ::1. One to an address that the town does not know goes nowhere.
+namespace iroh.live
+
+/// How a router names the packets of whoever is behind it, and whom it lets in.
+@derive(Copy, Eq, Show)
+priv enum Router {
+    /// None: everybody can be reached where they are.
+    Street,
+    /// One name for each socket, and whoever knows it gets in.
+    Open,
+    /// One name for each socket, and only who was written to from there gets in.
+    Home,
+    /// Another name for each address that is written to, and only that one gets in.
+    Strict,
+}
+
+/// A line to a network: how long a packet takes one way, bytes a second (0: any number), and how many of 1,000 get lost, in
+/// a row of `burst`.
+@derive(Copy)
+priv struct Road { ms: u64 = 0, rate: u64 = 0, lost: u64 = 0, burst: u64 = 1 }
+
+/// `lane`: how long a packet takes one way within the network.
+@derive(Copy)
+priv struct Quarter { router: Router, v4: bool = true, v6: bool = true, open: bool = true, lane: u64 = 0 }
+
+/// Socket `port` of ours, in which networks it is.
+priv struct House { v4: bool, port: u16, at: Vec<u64>, road: Road = Road {}, free: [u64; 2] = [0, 0], losing: [u64; 2] = [0, 0] }
+
+/// What router `net` calls a socket, to everybody or to one, and whom that wrote to.
+priv struct Name { net: u64, v4: bool, port: u16, to: Option<std.sys.SocketAddr>, public: std.sys.SocketAddr, wrote: Vec<std.sys.SocketAddr> }
+
+priv struct Parcel { due: u64, to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
+
+priv struct CityMap { now: u64, dice: u64, nets: Vec<Quarter>, houses: Vec<House>, names: Vec<Name>, parcels: Vec<Parcel>, lost: u64, hired: Vec<u16>, flying: u64, stalled: bool, numbers: Vec<std.sys.Ipv4Addr> }
+
+priv shareable service Town {
+    fn now() -> u64;
+    fn pass(ms: u64);
+    fn build(router: Router, v4: bool, v6: bool) -> u64;
+    /// Socket `at` is in these networks from now on.
+    fn move_in(at: std.sys.SocketAddr, nets: Vec<u64>);
+    fn pave(at: std.sys.SocketAddr, road: Road);
+    fn widen(net: u64, lane: u64);
+    /// Other losses than before, and how many packets were lost so far.
+    fn shake(dice: u64) -> u64;
+    fn post(v4: bool, from: u16, to: std.sys.SocketAddr, bytes: [u8]);
+    /// Nothing gets into this network or out of it, or it does again.
+    fn shut(net: u64, on: bool);
+    /// What the system says are this machine's addresses.
+    fn number(all: Vec<std.sys.Ipv4Addr>);
+    fn numbers() -> Vec<std.sys.Ipv4Addr>;
+    /// From this port packets really go where they are sent.
+    fn hire(port: u16);
+    fn is_hired(port: u16) -> bool;
+    /// So much was handed to the system or came out of it again. What is between did not arrive yet.
+    fn flies(n: u64);
+    fn lands(n: u64);
+    fn is_flying() -> bool;
+    /// The relay takes nothing, or it does again: what is sent to it does not count meanwhile.
+    fn stall(on: bool);
+    fn is_stalled() -> bool;
+    /// What is due by now.
+    fn collect() -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)>;
+}
+
+priv fn raze(move m: std.sync.Shared<std.sync.Mutex<CityMap>>) { std.sync.Shared.release_mutex<CityMap>(move m) }
+
+priv fn CityMap.house(m: CityMap, v4: bool, port: u16) -> Option<u64> { m.houses.find_index({ h => h.v4 == v4 && h.port == port }) }
+
+/// The networks of a socket: 0, the street, for one that nobody moved.
+priv fn CityMap.nets_of(m: CityMap, v4: bool, port: u16) -> Vec<u64> { if m.house(v4, port) is .Some(k) { m.houses[k].at.clone() } else { [0] } }
+
+priv fn at_home(v4: bool, port: u16) -> std.sys.SocketAddr { if v4 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.localhost_v6(port) } }
+
+priv fn is_here(at: std.sys.SocketAddr) -> bool { at.with_port(0) == at_home(at.is_v4(), 0) }
+
+/// What a packet from `port` to `to` is called outside of `net`.
+priv fn CityMap.name(mut m: CityMap, net: u64, v4: bool, port: u16, to: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if m.nets[net].router == .Street { return at_home(v4, port) }
+    let only: Option<std.sys.SocketAddr> = if m.nets[net].router == .Strict { .Some(to) } else { .None }
+    if m.names.find_index({ n => n.net == net && n.v4 == v4 && n.port == port && n.to == only }) is .Some(k) {
+        if !m.names[k].wrote.contains(to) { m.names[k].wrote.push(to) }
+        return m.names[k].public
+    }
+    // Ports that nobody can guess from the last one.
+    let outside = (20_000 + (m.names.len() * 7_919 + 13) % 40_000).to_u16()
+    let public = if v4 { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, net.to_u8()]), outside) } else {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, net.to_u8()]), outside)
+    }
+    m.names.push(Name { net, v4, port, to: only, public, wrote: [to] })
+    public
+}
+
+/// Whose socket a packet to `to` reaches that is called `from`.
+priv fn CityMap.reaches(m: CityMap, to: std.sys.SocketAddr, from: std.sys.SocketAddr) -> Option<u16> {
+    let v4 = to.is_v4()
+    if is_here(to) { return if m.nets_of(v4, to.port()).any({ n => m.nets[n].router == .Street && m.nets[n].open }) { .Some(to.port()) } else { .None } }
+    let .Some(k) = m.names.find_index({ n => n.public == to }) else { return .None }
+    let n = m.names[k]
+    if !m.nets[n.net].open || !m.nets_of(v4, n.port).contains(n.net) || (m.nets[n.net].router != .Open && !n.wrote.contains(from)) { return .None }
+    .Some(n.port)
+}
+
+/// One of 1,000, the same ones in every run.
+priv fn CityMap.roll(mut m: CityMap) -> u64 {
+    m.dice = (m.dice * 48_271) % 2_147_483_647
+    m.dice % 1_000
+}
+
+/// When a packet of `len` bytes that sets out at `at` is through the road of house `k`, outwards (0) or inwards (1). `.None`: it got lost.
+priv fn CityMap.travel(mut m: CityMap, k: u64, way: u64, at: u64, len: u64) -> Option<u64> {
+    let road = m.houses[k].road
+    if m.houses[k].losing[way] > 0 {
+        m.houses[k].losing[way] -= 1
+        return .None
+    }
+    if road.lost > 0 && m.roll() * road.burst < road.lost {
+        m.houses[k].losing[way] = road.burst - 1
+        return .None
+    }
+    if road.rate > 0 {
+        let begins = std.num.max(at, m.houses[k].free[way])
+        // As much waits before a line as it carries in one round trip.
+        if begins > at + std.num.max(2 * road.ms, 100) * MILLI { return .None }
+        m.houses[k].free[way] = begins + len * SECOND / road.rate
+        return .Some(m.houses[k].free[way] + road.ms * MILLI)
+    }
+    .Some(at + road.ms * MILLI)
+}
+
+priv fn CityMap.post(mut m: CityMap, v4: bool, from: u16, to: std.sys.SocketAddr, bytes: [u8]) {
+    let mine = m.nets_of(v4, from)
+    // Whoever is in the same network is reached without a router, and the road before the house does not count.
+    let beside = is_here(to) && mine.any({ n => m.nets[n].router != .Street && m.nets[n].open && (if v4 { m.nets[n].v4 } else { m.nets[n].v6 }) && m.nets_of(v4, to.port()).contains(n) })
+    if beside { return m.hand(m.now + m.nets[mine[mine.len() - 1]].lane * MILLI, at_home(v4, to.port()), at_home(v4, from), bytes) }
+    let .Some(net) = mine.get_cloned(0) else { return }
+    if !m.nets[net].open || (if v4 { !m.nets[net].v4 } else { !m.nets[net].v6 }) { return }
+    let called = m.name(net, v4, from, to)
+    let .Some(port) = m.reaches(to, called) else { return }
+    let at = m.now
+    for (who, way) in [(from, 0u64), (port, 1)] {
+        if m.house(v4, who) is .Some(k) {
+            let .Some(then) = m.travel(k, way, at, bytes.len()) else {
+                m.lost += 1
+                return
+            }
+            at = then
+        }
+    }
+    m.hand(at, at_home(v4, port), called, bytes)
+}
+
+/// The packet, behind the address that it comes from.
+priv fn CityMap.hand(mut m: CityMap, due: u64, to: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: [u8]) {
+    let text = from.text()
+    let all = std.bytes.Bytes.with_capacity(bytes.len() + 64)
+    all.push_byte(text.len().to_u8())
+    all.push_str(text)
+    all.push_bytes(bytes)
+    m.parcels.push(Parcel { due, to, bytes: move all })
+}
+
+priv fn first_street() -> CityMap { CityMap { now: 1_000 * SECOND, dice: 4_711, nets: [Quarter { router: .Street }], houses: [], names: [], parcels: [], lost: 0, hired: [], flying: 0, stalled: false, numbers: [] } }
+
+priv layer Town.Built: Town {
+    let map: std.sync.Shared<std.sync.Mutex<CityMap>> = std.sync.Shared.new_mutex<CityMap>(first_street())
+    defer raze(move map)
+    fn now() -> u64 { std.sync.Shared.with_mutex(map) { mut m => m.now } }
+    fn pass(ms: u64) { std.sync.Shared.with_mutex(map) { mut m => m.now += ms * MILLI } }
+    fn build(router: Router, v4: bool, v6: bool) -> u64 {
+        std.sync.Shared.with_mutex(map) { mut m =>
+            m.nets.push(Quarter { router, v4, v6 })
+            m.nets.len() - 1
+        }
+    }
+    fn move_in(at: std.sys.SocketAddr, nets: Vec<u64>) {
+        std.sync.Shared.with_mutex(map) { mut m =>
+            if m.house(at.is_v4(), at.port()) is .Some(k) { m.houses[k].at = nets.clone() } else { m.houses.push(House { v4: at.is_v4(), port: at.port(), at: nets.clone() }) }
+        }
+    }
+    fn pave(at: std.sys.SocketAddr, road: Road) { std.sync.Shared.with_mutex(map) { mut m => if m.house(at.is_v4(), at.port()) is .Some(k) { m.houses[k].road = road } } }
+    fn widen(net: u64, lane: u64) { std.sync.Shared.with_mutex(map) { mut m => m.nets[net].lane = lane } }
+    fn shake(dice: u64) -> u64 { std.sync.Shared.with_mutex(map) { mut m =>
+        m.dice = dice
+        m.lost
+    } }
+    fn post(v4: bool, from: u16, to: std.sys.SocketAddr, bytes: [u8]) { std.sync.Shared.with_mutex(map) { mut m => m.post(v4, from, to, bytes) } }
+    fn shut(net: u64, on: bool) { std.sync.Shared.with_mutex(map) { mut m => m.nets[net].open = !on } }
+    fn number(all: Vec<std.sys.Ipv4Addr>) { std.sync.Shared.with_mutex(map) { mut m => m.numbers = all.clone() } }
+    fn numbers() -> Vec<std.sys.Ipv4Addr> { std.sync.Shared.with_mutex(map) { mut m => m.numbers.clone() } }
+    fn flies(n: u64) { std.sync.Shared.with_mutex(map) { mut m => m.flying += n } }
+    fn lands(n: u64) { std.sync.Shared.with_mutex(map) { mut m => m.flying -= std.num.min(n, m.flying) } }
+    fn is_flying() -> bool { std.sync.Shared.with_mutex(map) { mut m => m.flying > 0 } }
+    fn stall(on: bool) { std.sync.Shared.with_mutex(map) { mut m => m.stalled = on } }
+    fn is_stalled() -> bool { std.sync.Shared.with_mutex(map) { mut m => m.stalled } }
+    fn hire(port: u16) { std.sync.Shared.with_mutex(map) { mut m => m.hired.push(port) } }
+    fn is_hired(port: u16) -> bool { std.sync.Shared.with_mutex(map) { mut m => m.hired.contains(port) } }
+    fn collect() -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)> {
+        std.sync.Shared.with_mutex(map) { mut m =>
+            let all = std.mem.take(mut m.parcels)
+            let due: Vec<(std.sys.SocketAddr, std.bytes.Bytes)> = []
+            for p in all { if p.due <= m.now { due.push((p.to, p.bytes.clone())) } else { m.parcels.push(Parcel { due: p.due, to: p.to, bytes: p.bytes.clone() }) } }
+            due
+        }
+    }
+}
+
+priv layer TownClock: std.sys.Clock needs { std.sys.Clock, Town } {
+    fn now() -> u64 { Town.now() }
+    ..
+}
+
+priv layer TownNet: std.sys.Net needs { std.sys.Net, Town } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let from = std.sys.Net.local_port(fd)?
+        if Town.is_hired(from) {
+            Town.flies(1)
+            return std.sys.Net.send_to(fd, addr, bytes)?
+        }
+        Town.post(addr.is_v4(), from, addr, bytes)
+        bytes.len()
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let raw = std.bytes.Bytes.new()
+        loop {
+            raw.clear()
+            let _ = std.sys.Net.recv_from(fd, mut raw, max)?
+            Town.lands(1)
+            let all = raw.view_of()
+            // Another test's, for whoever had this port before.
+            if all.is_empty() || all[0].to_u64() >= all.len() { continue }
+            let n = all[0].to_u64() + 1
+            let read = try std.sys.SocketAddr.parse_bytes(all[1..n])
+            let .Ok(from) = read else { continue }
+            into.push_bytes(all[n..all.len()])
+            return std.sys.DatagramInfo { addr: from, len: all.len() - n }
+        }
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_vectored2(fd, a, b)?
+        if !Town.is_stalled() { Town.flies(n) }
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        Town.lands(n)
+        n
+    }
+    /// Also whoever wants every address of this machine gets none but 127.0.0.1.
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, at_home(addr.is_v4(), addr.port()))? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { Town.numbers() }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// Two endpoints of ours, on one relay, and what everybody can reach.
+linear struct Scene { relay: Vec<RelayServer>, four: Reflector, six: Reflector, mail: std.os.Fd, mail6: std.os.Fd, a: iroh.Binding, b: iroh.Binding, for_a: std.sys.Poller, for_b: std.sys.Poller, tick: u64 }
+
+priv fn mailman(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, Town } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    Town.hire(std.sys.Net.local_port(fd)?)
+    fd
+}
+
+/// The endpoint with this seed, in these networks.
+priv fn settle_in(seed: u8, relay: iroh.Relay, nets: Vec<u64>, wide: bool) -> iroh.Binding needs { iroh.Endpoint, Town } fails { iroh.Error } {
+    let at = bind_as(seed, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()), listen: if wide { [std.sys.SocketAddr.unspecified(0)] } else { [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, watch_network: false })?
+    for x in houses_of(at)? { Town.move_in(x, nets) }
+    at
+}
+
+priv fn houses_of(at: iroh.Binding) -> Vec<std.sys.SocketAddr> needs { iroh.Endpoint, Town } fails { iroh.Error } {
+    let all: Vec<std.sys.SocketAddr> = []
+    for x in iroh.Endpoint.address(at)?.direct { let door = at_home(x.is_v4(), x.port())
+        // Behind a router there is another port as well.
+        if (is_here(x) || Town.numbers().any({ n => x.ip() == std.sys.IpAddr.V4(n) })) && !all.contains(door) { all.push(door) } }
+    all
+}
+
+priv fn end_relays(move all: Vec<RelayServer>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } { std.Vec.drain_with(move all) { move r => r.close() } }
+
+priv fn Scene.new(a: Vec<u64>, b: Vec<u64>) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } { Scene.with(a, b, std.sys.SocketAddr.localhost(0), false)? }
+
+/// `wide`: they listen on every address of their machine.
+priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide: bool) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } {
+    let at = RelayServer.bind(RelayServerConfig { listen: relay_at })?
+    let url = url_of(at)
+    let relay: Vec<RelayServer> = Vec.new_linear()
+    errdefer end_relays(move relay)
+    relay.push_linear(move at)
+    let four = Reflector.bind(std.sys.SocketAddr.localhost(0))?
+    errdefer four.close()
+    let six = Reflector.bind(std.sys.SocketAddr.localhost_v6(0))?
+    errdefer six.close()
+    let mail = mailman(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move mail)
+    let mail6 = mailman(std.sys.SocketAddr.localhost_v6(0))?
+    errdefer std.sys.Net.close_quiet(move mail6)
+    let ours = iroh.Relay { url, reflectors: [four.addr, six.addr] }
+    let (x, y) = (settle_in(0x33, ours, a, wide)?, settle_in(0x77, ours, b, wide)?)
+    let for_a = iroh.Endpoint.lend(x)?
+    errdefer std.sys.Poll.close(mut for_a) ?? ()
+    let for_b = iroh.Endpoint.lend(y)?
+    Scene { relay: move relay, four: move four, six: move six, mail: move mail, mail6: move mail6, a: x, b: y, for_a: move for_a, for_b: move for_b, tick: 5 }
+}
+
+priv fn Scene.close(move s: Scene) needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Admission } {
+    let Scene { relay, four, six, mail, mail6, a, b, for_a, for_b, .. } = move s
+    // First, since an endpoint waits a second for its relay to hang up, and here no second passes.
+    end_relays(move relay)
+    iroh.Endpoint.close(a) ?? ()
+    iroh.Endpoint.close(b) ?? ()
+    std.sys.Poll.close(mut for_a) ?? ()
+    std.sys.Poll.close(mut for_b) ?? ()
+    four.close()
+    six.close()
+    std.sys.Net.close_quiet(move mail)
+    std.sys.Net.close_quiet(move mail6)
+}
+
+/// Some made-up milliseconds, and what the two have to say.
+priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    Town.pass(s.tick)
+    for (to, bytes) in Town.collect() { let _ = if to.is_v4() { std.sys.Net.send_to(s.mail, to, bytes.view_of()) ?? 0 } else { std.sys.Net.send_to(s.mail6, to, bytes.view_of()) ?? 0 } }
+    let news: Vec<(bool, iroh.Event)> = []
+    let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+    // The system takes real time to hand over what was sent, and nothing may come late because of that. What is not there
+    // after half a second is not coming.
+    for _ in 0..25_000 {
+        if !Town.is_stalled() { for k in 0..s.relay.len_linear() { s.relay[k].step(0)? } }
+        s.four.step(0)?
+        s.six.step(0)?
+        iroh.Endpoint.work(s.a, mut s.for_a, mut events, mut ready, 0)?
+        for e in events { news.push((true, e.clone())) }
+        iroh.Endpoint.work(s.b, mut s.for_b, mut events, mut ready, 0)?
+        for e in events { news.push((false, e.clone())) }
+        if !Town.is_flying() { return news }
+        std.sys.Clock.sleep(std.time.nanos(20_000))
+    }
+    Town.lands(std.u64.MAX)
+    news
+}
+
+/// Goes on for `ms` at most, until something happens that `want` takes.
+priv fn Scene.until(mut s: Scene, ms: u64, want: |bool, iroh.Event| -> bool) -> Option<iroh.Event> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    for _ in 0..ms / s.tick + 1 { for (first, e) in s.step()? { if want(first, e) { return .Some(e.clone()) } } }
+    .None
+}
+
+/// a's connection to b and b's to a: it begins on the relay, and b trusts a.
+priv fn Scene.meet(mut s: Scene) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    let there: u64 = 0
+    for _ in 0..1_000 {
+        for (_, e) in s.step()? { if e is .Address(x) && x.relay != .None { there += 1 } }
+        if inside(s.relay.view_linear()[0], 0x33) == 1 && inside(s.relay.view_linear()[0], 0x77) == 1 && there >= 2 { break }
+    }
+    let ours = iroh.Endpoint.connect(s.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])) }, NET)?
+    let (up, theirs): (bool, Option<iroh.Conn>) = (false, .None)
+    for _ in 0..4_000 {
+        for (first, e) in s.step()? {
+            if e is .Connected { conn, .. } { if first { up = true } else { theirs = .Some(conn) } }
+        }
+        if up && theirs is .Some(t) {
+            if is_direct(ours)? { return .None }
+            iroh.Endpoint.trust(t)
+            return .Some((ours, t))
+        }
+    }
+    .None
+}
+
+priv fn is_direct(conn: iroh.Conn) -> bool needs { iroh.Endpoint } fails { iroh.Error } { iroh.Endpoint.paths(conn)?.any({ p => p.in_use && p.direct is .Some(_) }) }
+
+/// Until both are on a direct path. How long that took in ms.
+priv fn Scene.direct(mut s: Scene, pair: (iroh.Conn, iroh.Conn), ms: u64) -> Option<u64> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    for k in 0..ms / s.tick {
+        if is_direct(pair.0)? && is_direct(pair.1)? { return .Some(k * s.tick) }
+        let _ = s.step()?
+    }
+    .None
+}
+
+/// A question of a's on a new stream, and b's answer. How long that took in ms.
+priv fn Scene.ping(mut s: Scene, pair: (iroh.Conn, iroh.Conn), ms: u64) -> Option<u64> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } { s.echo(pair, 4, ms, { _ => () })? }
+
+/// The same with `len` bytes, which b sends back. `every` hears of each round.
+priv fn Scene.echo(mut s: Scene, pair: (iroh.Conn, iroh.Conn), len: u64, ms: u64, every: |u64| -> ()) -> Option<u64> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    let what: Vec<u8> = []
+    for i in 0..len { what.push((i * 31 % 251).to_u8()) }
+    let out = iroh.Endpoint.open(pair.0)?
+    if iroh.Endpoint.write(out, what)? != len { return .None }
+    let (got, back, theirs): (std.bytes.Bytes, std.bytes.Bytes, Option<iroh.Stream>) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), .None)
+    let sent: u64 = 0
+    for k in 0..ms / s.tick {
+        every(k)
+        for (first, e) in s.step()? { if e is .Opened { stream } && !first && theirs is .None { theirs = .Some(stream) } }
+        if theirs is .Some(t) {
+            let _ = iroh.Endpoint.read(t, mut got, 65_536)?
+            sent += iroh.Endpoint.write(t, got.view_of()[sent..got.len()])?
+        }
+        let _ = iroh.Endpoint.read(out, mut back, 65_536)?
+        if back.len() >= len { return if back.view_of() == what { .Some(k * s.tick) } else { .None } }
+    }
+    .None
+}
+
+/// Two that have found the direct path from behind these routers.
+priv fn Scene.found(mut s: Scene) -> (iroh.Conn, iroh.Conn) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.NotFound } {
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if s.direct(pair, 15_000)? is .None || s.ping(pair, 15_000)? is .None { fail std.NotFound {} }
+    pair
+}
+
+test "behind every pair of routers that can be got through, a connection goes direct, and else it stays on the relay" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for x in [Router.Street, .Open, .Home, .Strict] {
+            for y in [Router.Street, .Open, .Home, .Strict] {
+                provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                    let s = Scene.new([Town.build(x, true, false)], [Town.build(y, true, false)])?
+                    defer s.close()
+                    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+                    // Whoever has one name for everybody can be told of it. Whoever has another for each cannot, and gets
+                    // through only to somebody who lets strangers in.
+                    let never = (x == .Strict && (y == .Strict || y == .Home)) || (y == .Strict && x == .Home)
+                    assert s.direct(pair, 15_000)?.is_none() == never
+                    assert s.ping(pair, 5_000)? is .Some(_)
+                } } }
+            }
+        }
+    }
+}
+
+test "without UDP on either side a connection lives on the relay" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for (x, y) in [(true, true), (true, false), (false, true)] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let (one, two) = (Town.build(.Home, true, true), Town.build(.Home, true, true))
+                Town.shut(one, x)
+                Town.shut(two, y)
+                let s = Scene.new([one], [two])?
+                defer s.close()
+                let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+                assert s.ping(pair, 5_000)? is .Some(_)
+                assert s.direct(pair, 10_000)? is .None
+                assert s.ping(pair, 5_000)? is .Some(_)
+            } } }
+        }
+    }
+}
+
+/// `first`: a's network is away for five seconds, else b's. How long until an answer came, and until both were direct again.
+priv fn outage(first: bool, router: Router) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (one, two) = (Town.build(router, true, true), Town.build(router, true, true))
+    let s = Scene.new([one], [two])?
+    defer s.close()
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if router != .Strict { let _ = s.direct(pair, 15_000)? }
+    if s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
+    let gone = if first { one } else { two }
+    Town.shut(gone, true)
+    Town.stall(true)
+    let _ = s.until(5_000, { _, _ => false })?
+    Town.shut(gone, false)
+    Town.stall(false)
+    (s.ping(pair, 15_000)?, s.direct(pair, 15_000)?)
+}
+
+test "a connection outlives five seconds without a network" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for router in [Router.Home, .Strict] { for first in [true, false] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let (said, direct) = outage(first, router)?
+                assert said is .Some(_) && direct.is_none() == (router == .Strict)
+            } } }
+        } }
+    }
+}
+
+/// One of the two moves from one network to another, and the app says so. How long until the other one sees it at another direct
+/// address, of the family that is left, and until there is an answer.
+priv fn moves(first: bool, from: (Router, bool, bool), to: (Router, bool, bool)) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (old, new, still) = (Town.build(from.0, from.1, from.2), Town.build(to.0, to.1, to.2), Town.build(.Home, true, true))
+    let s = Scene.new([if first { old } else { still }], [if first { still } else { old }])?
+    defer s.close()
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if from.0 != .Strict { if s.direct(pair, 15_000)? is .None { fail std.NotFound {} } }
+    if s.ping(pair, 15_000)? is .None { fail std.NotFound {} }
+    let other = if first { pair.1 } else { pair.0 }
+    let before: Vec<Option<std.sys.SocketAddr>> = []
+    for p in iroh.Endpoint.paths(other)? { before.push(p.direct) }
+    let who = if first { s.a } else { s.b }
+    for x in houses_of(who)? { Town.move_in(x, [new]) }
+    iroh.Endpoint.network_changed(who)
+    let took: Option<u64> = .None
+    for k in 0..6_000u64 {
+        for p in iroh.Endpoint.paths(other)? { if p.in_use && !before.contains(p.direct) && p.direct is .Some(x) && (if x.is_v4() { to.1 } else { to.2 }) { took = .Some(k * s.tick) } }
+        if took is .Some(_) { break }
+        let _ = s.step()?
+    }
+    (took, s.ping(pair, 15_000)?)
+}
+
+test "whoever leaves a router that cannot be got through for one that can goes direct" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for first in [true, false] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let got = moves(first, (.Strict, true, false), (.Home, true, false))?
+                assert got.0 is .Some(_) && got.1 is .Some(_)
+            } } }
+        }
+    }
+}
+
+test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for first in [true, false] {
+            for (v4, v6) in [(true, false), (false, true), (true, true)] {
+                for (to4, to6) in [(true, false), (false, true), (true, true)] {
+                    provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                        let got = moves(first, (.Home, v4, v6), (.Home, to4, to6))?
+                        // Long before the minute after which it would look again by itself.
+                        assert got.0 is .Some(ms) && ms < 5_000 && got.1 is .Some(_)
+                    } } }
+                }
+            }
+        }
+    }
+}
+
+test "a relay is reached over IPv6 alone, too" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+            let (one, two) = (Town.build(.Home, true, true), Town.build(.Home, true, true))
+            Town.shut(one, true)
+            let s = Scene.with([one], [two], std.sys.SocketAddr.localhost_v6(0), false)?
+            defer s.close()
+            let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+            assert s.ping(pair, 5_000)? is .Some(_) && !is_direct(pair.0)?
+        } } }
+    }
+}
+
+test "a connection on the relay goes on once the relay is back after a restart" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+            let s = Scene.new([Town.build(.Strict, true, true)], [Town.build(.Strict, true, true)])?
+            defer s.close()
+            let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+            assert s.ping(pair, 5_000)? is .Some(_)
+            let at = s.relay.view_linear()[0].addr
+            end_relays(move std.mem.replace(mut s.relay, Vec.new_linear()))
+            let _ = s.until(1_000, { _, _ => false })?
+            s.relay.push_linear(RelayServer.bind(RelayServerConfig { listen: at })?)
+            let said = s.ping(pair, 20_000)?
+            assert said is .Some(_) && !is_direct(pair.0)?
+        } } }
+    }
+}
+
+test "32 addresses at which nobody is do not keep two from finding each other" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for n in [8u8, 16, 32] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let all: Vec<std.sys.Ipv4Addr> = []
+                for i in 0..n { all.push(std.sys.Ipv4Addr.from_octets([10, 0, i, 2])) }
+                Town.number(all)
+                let s = Scene.with([Town.build(.Home, true, true)], [Town.build(.Home, true, true)], std.sys.SocketAddr.localhost(0), true)?
+                defer s.close()
+                let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+                let took = s.direct(pair, 15_000)?
+                assert took is .Some(_) && s.ping(pair, 5_000)? is .Some(_)
+            } } }
+        }
+    }
+}
+
+/// Lines from a good one to one that hardly carries anything, as iroh's own tests have them: bytes a second, one way in ms, how many
+/// of 1,000 packets get lost, and how many in a row.
+priv const BAD_ROADS: [(u64, u64, u64, u64); 9] = [
+    (12_500_000, 8, 1, 1), (3_125_000, 20, 10, 6), (1_000_000, 45, 20, 8), (375_000, 100, 30, 10), (187_500, 150, 50, 12), (100_000, 225, 80, 20),
+    (3_125_000, 300, 15, 6), (62_500, 225, 120, 25), (32_000, 400, 250, 40),
+]
+
+/// How many packets got lost until two had found each other and had an answer over this line. `first`: it is a's.
+priv fn over(road: Road, first: bool, dice: u64, limit: u64) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let s = Scene.new([Town.build(.Home, true, true)], [Town.build(.Home, true, true)])?
+    defer s.close()
+    for x in houses_of(if first { s.a } else { s.b })? { Town.pave(x, road) }
+    let _ = Town.shake(dice)
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    assert s.direct(pair, limit)? is .Some(_)
+    assert s.ping(pair, limit)? is .Some(_)
+    Town.shake(1)
+}
+
+test "two find each other over a bad line" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let lost: Vec<u64> = []
+        // In rows as on the air, which a short talk seldom meets, and one by one.
+        for (first, rows) in [(true, true), (false, true), (true, false), (false, false)] {
+            for k in 0..9u64 {
+                let (rate, ms, some, burst) = BAD_ROADS[k]
+                let road = Road { ms, rate, lost: some, burst: if rows { burst } else { 1 } }
+                let n = provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } { over(road, first, 1_000 + k * 77 + if first { 1 } else { 0 }, 20_000 + k * 10_000)? } } }
+                lost.push(n)
+            }
+        }
+        let all: u64 = 0
+        for n in lost { all += n }
+        assert all > 50
+    }
+}
+
+/// Which way is taken in the end, when IPv4 and IPv6 take so long one way: 4, 6, or 0 for the relay.
+priv fn taken(four: u64, six: u64) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let s = Scene.new([Town.build(.Home, true, true)], [Town.build(.Home, true, true)])?
+    defer s.close()
+    s.tick = 1
+    for x in houses_of(s.a)? { Town.pave(x, Road { ms: if x.is_v4() { four } else { six } }) }
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    // Some thirty round trips on the slowest.
+    let _ = s.until(1_000 + 25 * std.num.max(four, six), { _, _ => false })?
+    way_of(pair.0)?
+}
+
+priv fn way_of(conn: iroh.Conn) -> u64 needs { iroh.Endpoint } fails { iroh.Error } {
+    for p in iroh.Endpoint.paths(conn)? { if p.in_use { return if p.direct is .Some(x) { if x.is_v4() { 4 } else { 6 } } else { 0 } } }
+    1
+}
+
+test "IPv6 is taken where it is as fast, IPv4 where that is faster, and any direct path before the relay" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        // The relay takes no time at all.
+        for (four, six, want) in [(5u64, 5u64, 6u64), (5, 10, 4), (50, 50, 6), (400, 500, 4)] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                assert taken(four, six)? == want
+            } } }
+        }
+    }
+}
+
+/// b joins the network of a, where a packet takes `lane` one way and not 10 ms as before. Whether the connection goes there.
+priv fn joins(lane: u64) -> bool needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (one, two) = (Town.build(.Home, true, false), Town.build(.Home, true, false))
+    Town.widen(one, lane)
+    let s = Scene.new([one], [two])?
+    defer s.close()
+    s.tick = 1
+    for x in houses_of(s.b)? { Town.pave(x, Road { ms: 10 }) }
+    let pair = s.found()?
+    for x in houses_of(s.b)? { Town.move_in(x, [two, one]) }
+    iroh.Endpoint.network_changed(s.b)
+    let _ = s.until(2_000, { _, _ => false })?
+    if s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
+    iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && p.direct is .Some(x) && is_here(x) })
+}
+
+test "a connection goes to a faster path that comes later, if it is faster by 5 ms there and back" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for lane in [0u64, 7, 8, 9] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                assert joins(lane)? == (lane < 8)
+            } } }
+        }
+    }
+}
+
+test "a transfer lives through one change of the network after another, on one side or on both" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for both in [false, true] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let s = Scene.new([Town.build(.Street, true, true)], [Town.build(.Street, true, true)])?
+                defer s.close()
+                let (a, b) = (s.a, s.b)
+                let pair = s.found()?
+                for _ in 0..3 {
+                    assert s.echo(pair, 10_240, 20_000, { k => if k % 23 == 0 {
+                        iroh.Endpoint.network_changed(a)
+                        if both { iroh.Endpoint.network_changed(b) }
+                    } })? is .Some(_)
+                }
+            } } }
+        }
+    }
+}
+
+test "an endpoint says its new addresses after each change of the network, and the old ones no more" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks } { provide { Town.Built } { provide { TownNet } { provide { Live } {
+        Town.number([std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])])
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false })?
+        defer iroh.Endpoint.close(at) ?? ()
+        for net in 0..3u8 {
+            let ip = std.sys.Ipv4Addr.from_octets([10, 0, net, 2])
+            Town.number([ip])
+            iroh.Endpoint.network_changed(at)
+            let said = iroh.Endpoint.address(at)?.direct
+            assert said.len() == 1 && said[0].ip() == std.sys.IpAddr.V4(ip)
+        }
+    } } } }
+}
+
+test "a new connection comes up right after a change of the network, and does not wait for a relay that hangs" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+            let s = Scene.new([Town.build(.Street, true, true)], [Town.build(.Street, true, true)])?
+            defer s.close()
+            let _ = s.found()?
+            iroh.Endpoint.network_changed(s.a)
+            Town.stall(true)
+            let ours = iroh.Endpoint.connect(s.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])), direct: iroh.Endpoint.address(s.b)?.direct }, NET)?
+            assert s.until(1_000, { first, e => first && e is .Connected { conn, .. } && conn == ours })? is .Some(_)
+            assert is_direct(ours)?
+        } } }
+    }
+}
+
+/// Which relay is ours after these rounds, each with what the relays took, and what every round chose.
+priv fn ours_after(rounds: Vec<Vec<u64>>) -> Vec<Option<u64>> {
+    let (all, before, at): (Vec<Option<u64>>, Vec<u64>, Option<u64>) = ([], [], .None)
+    for took in rounds {
+        at = nearest(took, before, at)
+        all.push(at)
+        before = took.clone()
+    }
+    all
+}
+
+test "which of two relays is taken over several rounds" {
+    assert ours_after([[20, 30]]) == [.Some(0)]
+    // Slower this once. Its better time still counts.
+    assert ours_after([[20, 30], [40, 30]]) == [.Some(0), .Some(0)]
+    assert ours_after([[20, 30], [40, 30], [0, 30]]) == [.Some(0), .Some(0), .Some(1)]
+    // Nearer, but not by enough. Then by enough.
+    assert ours_after([[40, 50], [40, 30]]) == [.Some(0), .Some(0)]
+    assert ours_after([[40, 50], [40, 10]]) == [.Some(0), .Some(1)]
+    // Another one entirely.
+    assert ours_after([[10, 20, 0], [10, 20, 0], [0, 0, 30]]) == [.Some(0), .Some(0), .Some(2)]
+}
+
+/// What the first `n` who knock at `door` say, while `e` goes on for five seconds at most.
+priv fn asked_at(mut e: End, door: std.os.Fd, n: u64) -> Vec<str> needs { std.sys.Host, bquic.native.Native } {
+    let asked: Vec<str> = []
+    let count: u64 = 1
+    for _ in 0..500 {
+        alone(mut e, 5, mut count) ?? ()
+        let came = try std.sys.Net.accept(door)
+        if move came is .Ok(fd) {
+            let line = std.bytes.Bytes.new()
+            for _ in 0..100 {
+                alone(mut e, 5, mut count) ?? ()
+                if line.is_empty() && (std.sys.Net.readable(fd) ?? 0) > 0 { let _ = std.sys.Net.recv_upto(fd, mut line, 1_000) ?? 0 }
+            }
+            std.sys.Net.close_quiet(move fd)
+            asked.push(line.to_str() ?? "")
+        }
+        if asked.len() == n { break }
+    }
+    asked
+}
+
+test "how far relays are is asked through the proxy, too" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let relays: Vec<iroh.Relay> = []
+        for name in ["one", "two"] { relays.push(iroh.Relay { url: "http://$name.invalid", proxy: .Some(iroh.Proxy { host: "127.0.0.1", port: std.sys.Net.local_port(door)?, hello: "CONNECT $name.invalid:80 HTTP/1.1\r\n\r\n" }) }) }
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relays }, 1)?
+        let asked = asked_at(mut e, door, 2)
+        end_close(move e, std.sys.Clock.now())
+        asked.sort()
+        assert asked == ["CONNECT one.invalid:80 HTTP/1.1\r\n\r\n", "CONNECT two.invalid:80 HTTP/1.1\r\n\r\n"]
+    }
+}
+
+test "a relay that is named by an IPv6 address tells us ours" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        for (text, name) in [("https://relay.example", "relay.example"), ("https://192.0.2.10", "192.0.2.10"), ("https://[2001:db8::10]", "2001:db8::10")] { assert iroh.RelayUrl.parse(text)?.name() == name }
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let relay = iroh.Relay { url: "https://[::1]:1", ca_sha256: .Some(test_pin()?), discovery_port: .Some(b.addr.port()) }
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(relay), listen: [std.sys.SocketAddr.localhost_v6(0)] }, 1)?
+        let r = try talk(mut e, mut a, mut b, 1, .None, std.sys.Clock.now())
+        let (near, seen) = (e.socks[0].near, e.socks[0].seen)
+        end_close(move e, std.sys.Clock.now() + SECOND)
+        r?
+        assert seen == .Some(near)
+    }
+}
