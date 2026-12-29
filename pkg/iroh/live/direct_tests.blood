@@ -1191,3 +1191,49 @@ test "a goodbye is read although the socket has an error to tell, too" {
         assert got? == ""
     }
 }
+
+/// Two ends on one relay with one or two connections, the older of which has moved to the direct path. One says its last words and
+/// leaves while the other's thread does nothing. How many goodbyes that one hears once it runs again.
+priv fn heard_late(url: str, moved: bool, two: bool, dialler: bool) -> u64 needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Live } {
+        let p = on_relay(url, .None, 8)?
+        if moved {
+            iroh.Endpoint.trust(p.theirs.conn)
+            let _ = both_move(p, 5_000)?
+        }
+        if two {
+            let _ = iroh.Endpoint.connect(p.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url.clone()) }, NET)?
+            assert both(p.a, p.b, 5_000, { at, e => at == p.b && e is .Connected { .. } })? is .Some(_)
+        }
+        let _ = both(p.a, p.b, 300, { _, _ => false })?
+        let (leaves, stays, last) = if dialler { (p.a, p.b, p.ours) } else { (p.b, p.a, p.theirs) }
+        say(last, "the last words")?
+        iroh.Endpoint.close_within(leaves, 3_000)?
+        std.sys.Clock.sleep(std.time.millis(20))
+        let (start, heard) = (std.sys.Clock.now(), 0u64)
+        while heard < (if two { 2 } else { 1 }) && std.sys.Clock.now() < start + 3 * SECOND {
+            if iroh.Endpoint.next(stays, 50)? is .Some(.Closed { .. }) { heard += 1 }
+        }
+        heard
+    }
+}
+
+test "a goodbye is heard by a peer whose thread was busy meanwhile, on every path" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            let bad: Vec<str> = []
+            for moved in [false, true] { for two in [false, true] { for dialler in [true, false] {
+                let heard = heard_late("http://${at.relay.text()}", moved, two, dialler)?
+                if heard < (if two { 2 } else { 1 }) { bad.push("moved $moved two $two dialler $dialler: $heard") }
+            } } }
+            assert bad == []
+        }
+    }
+}
