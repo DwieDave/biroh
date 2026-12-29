@@ -60,3 +60,272 @@ priv fn iroh_tries(later: bool) -> bool needs { std.sys.Host, bquic.native.Nativ
 test "iroh is told of an address named by hand, and tries it" {
     provide { std.sys.Host, bquic.native.Native } { for later in [false, true] { assert iroh_tries(later)? } }
 }
+
+/// What becomes of shared sockets, told by their port.
+priv shareable service Fate {
+    /// From now on every call on the socket at `port` fails with the system's number `code`.
+    fn kill(port: u16, code: i32);
+    fn code_of(fd: std.os.Fd) -> i32;
+    fn is_at(fd: std.os.Fd, port: u16);
+    /// Somebody else has `port` now, or there are no sockets at all.
+    fn take(port: u16);
+    fn is_taken(port: u16) -> bool;
+    fn starve(on: bool);
+    /// Counts the attempts to open one.
+    fn may_open() -> bool;
+    fn opened() -> u64;
+    fn wait();
+    fn waits() -> u64;
+}
+
+priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64 }
+
+priv fn drop_fates(move all: std.sync.Shared<std.sync.Mutex<Fates>>) { std.sync.Shared.release_mutex<Fates>(move all) }
+
+priv layer Fate.Told: Fate {
+    let all: std.sync.Shared<std.sync.Mutex<Fates>> = std.sync.Shared.new_mutex<Fates>(Fates { ports: [], dead: [], taken: 0, starved: false, opened: 0, waits: 0 })
+    defer drop_fates(move all)
+    fn kill(port: u16, code: i32) { std.sync.Shared.with_mutex(all) { mut s => for p in s.ports.clone() { if p.1 == port { s.dead.push((p.0, code)) } } } }
+    fn code_of(fd: std.os.Fd) -> i32 {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(all) { mut s => if s.dead.find_index({ d => d.0 == raw }) is .Some(k) { s.dead[k].1 } else { 0 } }
+    }
+    fn is_at(fd: std.os.Fd, port: u16) {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(all) { mut s =>
+            s.ports.retain() { p => p.0 != raw }
+            s.dead.retain() { d => d.0 != raw }
+            s.ports.push((raw, port))
+        }
+    }
+    fn take(port: u16) { std.sync.Shared.with_mutex(all) { mut s => s.taken = port } }
+    fn is_taken(port: u16) -> bool { std.sync.Shared.with_mutex(all) { mut s => s.taken == port && port != 0 } }
+    fn starve(on: bool) { std.sync.Shared.with_mutex(all) { mut s => s.starved = on } }
+    fn may_open() -> bool { std.sync.Shared.with_mutex(all) { mut s =>
+        s.opened += 1
+        !s.starved
+    } }
+    fn opened() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.opened } }
+    fn wait() { std.sync.Shared.with_mutex(all) { mut s => s.waits += 1 } }
+    fn waits() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.waits } }
+}
+
+priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if !Fate.may_open() || Fate.is_taken(addr.port()) { fail std.sys.io(.Denied, "") }
+        std.sys.Net.bind(fd, addr)?
+        Fate.is_at(fd, std.sys.Net.local_port(fd)?)
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Fate.code_of(fd) != 0 { fail std.sys.io_of(Fate.code_of(fd), "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if Fate.code_of(fd) != 0 { fail std.sys.io_of(Fate.code_of(fd), "") }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv layer FatePoll: std.sys.Poll needs { std.sys.Poll, Fate } {
+    fn wait(mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Fate.wait()
+        std.sys.Poll.wait(mut poller, mut ready, timeout_ns)?
+    }
+    ..
+}
+
+/// Two endpoints that know each other's address and have no relay, and a stream both have used.
+priv fn straight() -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let ours = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+    let stream = iroh.Endpoint.open(ours)?
+    say(stream, "one")?
+    let opened = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })?
+    let .Some(.Opened { stream: theirs }) = opened else { fail std.NotFound {} }
+    iroh.Endpoint.trust(theirs.conn)
+    assert hear(a, b, theirs, 3, 5_000)? == "one"
+    Pair { a, b, ours: stream, theirs }
+}
+
+priv fn port_of(at: iroh.Binding) -> u16 needs { iroh.Endpoint } fails { iroh.Error } { iroh.Endpoint.address(at)?.direct[0].port() }
+
+/// Whether both ends hear each other within two seconds, by the clock.
+priv fn talk_on(p: Pair) -> bool needs { iroh.Endpoint } fails { iroh.Error, std.Malformed } {
+    let start = std.perf.now_ns()
+    say(p.ours, "there")?
+    say(p.theirs, "back")?
+    let (there, back) = (hear(p.a, p.b, p.theirs, 5, 2_000)?, hear(p.a, p.b, p.ours, 4, 2_000)?)
+    there == "there" && back == "back" && std.perf.now_ns() - start < 2 * SECOND
+}
+
+/// The numbers for a socket that was closed, that is not connected, that was shut down, and that takes nothing more.
+priv fn deaths() -> [i32; 4] { if std.os.linux() { [9, 107, 108, 32] } else { [9, 57, 58, 32] } }
+
+test "a connection lives on when the socket below it dies, on whichever side, and the port stays" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        for code in deaths() {
+            // One that is closed (9) only says so here and keeps its port, and without a relay b cannot tell a of another.
+            for at in [p.a, p.b] {
+                if code == 9 && at == p.b { continue }
+                let (port, waits) = (port_of(at)?, Fate.waits())
+                Fate.kill(port, code)
+                assert talk_on(p)?
+                assert port_of(at)? == port || code == 9
+                // It waits, and does not go round and round.
+                let _ = both(p.a, p.b, 200, { _, _ => false })?
+                assert Fate.waits() - waits < 400
+            }
+        }
+        // On another network the system has to choose the way again, also for one that works.
+        let (port, opened) = (port_of(p.a)?, Fate.opened())
+        iroh.Endpoint.network_changed(p.a)
+        assert talk_on(p)?
+        assert Fate.opened() == opened + 1 && port_of(p.a)? == port
+        iroh.Endpoint.close(p.a)?
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
+test "a socket that died comes back at another port when somebody has taken its own, and the app hears of it" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        let port = port_of(p.a)?
+        Fate.take(port)
+        Fate.kill(port, deaths()[1])
+        let told = both(p.a, p.b, 2_000, { at, e => at == p.a && e is .Address(_) })?
+        assert told is .Some(.Address(x)) && x.direct.len() == 1 && x.direct[0].port() != port
+        assert talk_on(p)?
+        iroh.Endpoint.close(p.a)?
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
+/// The dialler's socket dies and there is no other for three seconds: the relay carries on, and then the way is direct again.
+priv fn starved(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = on_relay(url, .None, 8)?
+        iroh.Endpoint.trust(p.theirs.conn)
+        let _ = both_move(p, 5_000)?
+        assert iroh.Endpoint.report(p.a)?.udp_v4
+        let (port, opened) = (port_of(p.a)?, Fate.opened())
+        Fate.starve(true)
+        Fate.kill(port, deaths()[1])
+        let start = std.perf.now_ns()
+        assert both(p.a, p.b, 2_000, { at, e => at == p.a && e is .Address(x) && x.direct.is_empty() && x.relay != .None })? is .Some(_)
+        assert !iroh.Endpoint.report(p.a)?.udp_v4
+        say(p.ours, "there")?
+        say(p.theirs, "back")?
+        assert hear(p.a, p.b, p.theirs, 5, 2_000)? == "there" && hear(p.a, p.b, p.ours, 4, 2_000)? == "back"
+        while std.perf.now_ns() < start + 3 * SECOND { let _ = both(p.a, p.b, 10, { _, _ => false })? }
+        // Two attempts each time, for the old port and for any: after 0, 50, 150, 350, 750, 1,550 and 3,150 ms.
+        let tries = Fate.opened() - opened
+        assert tries >= 10 && tries <= 14
+        Fate.starve(false)
+        assert both(p.a, p.b, 5_000, { at, e => at == p.a && e is .Address(x) && x.direct.len() == 1 })? is .Some(_)
+        assert port_of(p.a)? == port
+        for _ in 0..500 { if ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) { break } else { let _ = both(p.a, p.b, 10, { _, _ => false })? } }
+        assert ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) && iroh.Endpoint.report(p.a)?.udp_v4
+        talk_on(p)?
+    } } }
+}
+
+test "without any socket the relay carries on, and we ask for one ever more rarely until there is" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            assert starved("http://${up.recv()?.relay.text()}")?
+        }
+    }
+}
+
+test "what a packet meets on its way is no reason to give up the socket" {
+    for code in [1i32, 13, 35, 40, 50, 51, 55, 61, 64, 65] { if !std.os.linux() { assert verdict(std.sys.io_of(code, "").kind) == .Fine } }
+    for code in deaths() { assert verdict(std.sys.io_of(code, "").kind) != .Fine }
+    assert verdict(.WouldBlock) == .Fine && verdict(.Denied) == .Fine && verdict(std.sys.io_of(9, "").kind) == .Closed
+}
+
+/// Shuts `fd` down for sending, as the system does it.
+priv fn cut(fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } fails { iroh.Error } {
+    // Only one that has a peer can be shut down here.
+    std.sys.Net.connect_fd(fd, to) ?? ()
+    std.sys.Net.shutdown_write(fd) catch { x => fail io(x) }
+}
+
+/// The shared socket of `a` is shut down below its connection to `b`, really. What went wrong.
+priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let near = a.socks[0].near
+    meet(mut a, mut b)?
+    if !gets_through(mut a, mut b)? { return "no connection" }
+    // Those for one address only count as broken, so that all goes over the shared one.
+    for k in 0..a.owns.len_linear() { a.owns[k].broken = true }
+    // To b there may be one already.
+    cut(a.socks[0].fd, std.sys.SocketAddr.localhost(9))?
+    let count: u64 = 50
+    let start = std.sys.Clock.now()
+    b.lines[0].mail.clear()
+    // The first message goes down with the socket.
+    while b.lines[0].mail.is_empty() {
+        if std.sys.Clock.now() > start + 2 * SECOND { return "nothing arrives" }
+        a.lines[0].quic.send_datagram("anything") ?? ()
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+    }
+    if a.socks.len_linear() != 1 || a.socks[0].near != near { return "another port" }
+    if !gets_through(mut b, mut a)? { return "nothing comes back" }
+    ""
+}
+
+priv fn spend(move t: Turn) needs { std.sys.Poll } { if move t is .Wait { poller, .. } { poller_release(move poller) } }
+
+/// Whether a socket that calls so often and has nothing is made anew then, and not before.
+priv fn calls_for_nothing(mut e: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let count: u64 = 0
+    let call: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
+    // Another one does not have this.
+    e.socks[0].scouted = 7
+    for _ in 1..CALLS_MOST { spend(move end_turn(mut e, 0, call, mut count)) }
+    let before = e.socks[0].scouted
+    spend(move end_turn(mut e, 0, call, mut count))
+    before == 7 && e.socks.len_linear() == 1 && e.socks[0].scouted == 0 && e.calls == 0
+}
+
+test "a socket that calls again and again and has nothing is made anew" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let anew = calls_for_nothing(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert anew
+    }
+}
+
+test "sockets that are shut down below a connection are made anew" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+        let a = end_bind(k1, config, 1)?
+        let b = end_bind(k2, config, 2) catch { x => {
+            end_close(move a, std.sys.Clock.now())
+            fail x
+        } }
+        let wrong = try cut_below(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert wrong? == ""
+    }
+}

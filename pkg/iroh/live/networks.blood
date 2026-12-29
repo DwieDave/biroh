@@ -12,3 +12,110 @@ fn End.set_external(mut e: End, a: std.sys.SocketAddr, on: bool) needs { std.sys
     e.tell_address()
     e.wake()
 }
+
+/// What is to happen to a shared socket.
+@derive(Copy, Eq)
+enum Mend {
+    Fine,
+    /// The system took it away or is to choose the way for it again: another takes its place.
+    Anew,
+    /// The same, but its number is no longer ours to close.
+    Closed,
+}
+
+/// A shared socket whose place is empty. `wait` is 0 until a first try failed, and `at` is when the next is due.
+struct Lost { near: std.sys.SocketAddr, seen: Option<std.sys.SocketAddr>, at: u64 = 0, wait: u64 = 0 }
+
+/// From one try to the next: twice as long each time.
+priv const RETRY_NS: u64 = 50 * MILLI
+priv const RETRY_MOST_NS: u64 = 30 * SECOND
+/// A socket that calls so many times in a row and has nothing is gone: some systems say it no other way, and it would call for ever.
+priv const CALLS_MOST: u64 = 8
+
+/// What the reason of a failed call says about the socket itself. That it did not take a packet, or an old packet's bad news, says nothing.
+priv fn verdict(kind: std.sys.IoKind) -> Mend {
+    let (not_connected, shut_down, no_socket): (i32, i32, i32) = if std.os.linux() { (107, 108, 88) } else { (57, 58, 38) }
+    match kind {
+        .BrokenPipe => .Anew,
+        .Other { code } => if code == not_connected || code == shut_down { .Anew } else if code == 9 || code == no_socket { .Closed } else { .Fine },
+        _ => .Fine,
+    }
+}
+
+/// A call on shared socket `s` failed.
+fn End.blame(mut e: End, s: u64, kind: std.sys.IoKind) { if e.socks[s].mend == .Fine { e.socks[s].mend = verdict(kind) } }
+
+/// Reading socket `s` failed, and only the system knows why. A packet that comes just now is lost.
+fn End.ask_why(mut e: End, s: u64) needs { std.sys.Net } {
+    if (try std.sys.Net.recv_from(e.socks.view_linear()[s].fd, mut std.bytes.Bytes.new(), 2_048)) is .Err(x) { e.blame(s, x.kind) }
+}
+
+/// Has every shared socket made anew at the next round.
+fn End.renew(mut e: End) { for s in 0..e.socks.len_linear() { if e.socks[s].mend == .Fine { e.socks[s].mend = .Anew } } }
+
+/// Takes out the shared sockets that are gone. Those for one address are on the same port and have to go before `mend` can have it.
+fn End.lose(mut e: End, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    if e.calls >= CALLS_MOST {
+        e.calls = 0
+        e.renew()
+    }
+    if e.socks.view_linear().all({ s => s.mend == .Fine }) { return }
+    // They go by a socket's place.
+    e.rests = []
+    let all = std.mem.replace(mut e.socks, Vec.new_linear())
+    std.Vec.drain_with(move all) { move s =>
+        if s.mend == .Fine { e.socks.push_linear(move s) } else {
+            let Sock { fd, near, seen, mend, scout, .. } = move s
+            drop_scouts(move scout)
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+            if mend == .Closed { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
+            for k in 0..e.owns.len_linear() { if e.owns[k].to.is_v4() == near.is_v4() { e.owns[k].stale = true } }
+            e.lost.push(Lost { near, seen })
+        }
+    }
+}
+
+/// A shared socket at `near`, or at another port if somebody has that one.
+priv fn sock_open(near: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Sock needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(near) catch { _ => std.sys.bind_udp(near.with_port(0))? }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd, false) }
+    let port = std.sys.Net.local_port(fd)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Sock { fd: move fd, near: near.with_port(port), seen: .None, seen_at: 0, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 }
+}
+
+/// Makes what is lost anew. Connections live on: their paths are looked for again, and until one is there the relay carries them.
+fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    if !e.lost.any({ l => now >= l.at }) { return }
+    let (back, news) = (false, false)
+    for l in std.mem.take(mut e.lost) {
+        if now < l.at {
+            e.lost.push(l.clone())
+            continue
+        }
+        let made = try sock_open(l.near, mut poller)
+        if move made is .Ok(s) {
+            // On the same port, what others see of us stays.
+            if s.near == l.near && l.wait == 0 { s.seen = l.seen } else { news = true }
+            back = true
+            e.socks.push_linear(move s)
+        } else {
+            if l.wait == 0 { news = true }
+            let wait = std.num.clamp(2 * l.wait, RETRY_NS, RETRY_MOST_NS)
+            e.lost.push(Lost { near: l.near, seen: l.seen, at: now + wait, wait })
+        }
+    }
+    if news { e.tell_address() } else { e.look_again() }
+    if !back { return }
+    // A line with one path that found no socket looks no more by itself.
+    for i in 0..e.lines.len_linear() { if e.lines[i].up && !e.lines[i].quic.is_multipath() && e.lines[i].punch.at == NEVER { e.lines[i].punch.at = now } }
+    e.more = true
+}
+
+/// What is known here for `report`.
+fn End.report_networks(e: End, mut r: iroh.NetReport) {
+    // Without a socket no path works, whatever its connection still believes.
+    for l in e.lost { if l.near.is_v4() { r.udp_v4 = false } else { r.udp_v6 = false } }
+}

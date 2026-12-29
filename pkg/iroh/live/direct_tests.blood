@@ -391,7 +391,7 @@ priv fn own_sockets(mut a: End, mut b: End, sink: std.os.Fd) -> str
     for raw in [5u64, 6] { let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [to] }, "x", raw, std.sys.Clock.now())? }
     if !until_own(mut a, mut b, 2)? { return "no connections" }
     // Rubbish from the peer's port changes nothing.
-    send_udp(b, from, b"no packet of any kind")
+    let _ = send_udp(mut b, from, b"no packet of any kind")
     if !gets_through(mut a, mut b)? { return "nothing arrives" }
     // The system gives none for IPv6, and the connections do not mind.
     if !to.is_v4() { return if own_for(a, to) == .None && own_for(b, from) == .None { "" } else { "one for IPv6" } }
