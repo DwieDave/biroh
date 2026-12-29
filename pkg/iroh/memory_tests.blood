@@ -357,6 +357,13 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         Endpoint.known(a, there, "mdns")?
         assert Endpoint.next(a, 0)? == .None
         assert (try Endpoint.known(a, EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
+        assert (try Endpoint.known(a, EndpointAddr { id: there.id, more_relays: ["nonsense"] }, "x")) is .Err(.Invalid { .. })
+        // Another relay is an address as well.
+        let c = Endpoint.address(bound(3, relayed("https://two.example/"))?)?
+        let last = Endpoint.connect(a, EndpointAddr { id: c.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Seek { .. })
+        Endpoint.known(a, EndpointAddr { id: c.id, more_relays: ["https://two.example/"] }, "mdns")?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: x, .. }) && x == last
     }
 }
 

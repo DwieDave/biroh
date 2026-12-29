@@ -178,8 +178,8 @@ priv fn Network.set_about(mut n: Network, at: Binding, about: Option<str>) fails
 /// Dials that waited for this go on.
 priv fn Network.known(mut n: Network, at: Binding, addr: EndpointAddr, source: str) fails { Error } {
     let i = n.end(at)?
-    if addr.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
-    let nobody = addr.relay == .None && addr.direct.is_empty()
+    addr.check_relays()?
+    let nobody = addr.is_nowhere()
     if nobody { n.ends[i].finds.said.forget(addr.id, source) } else { n.ends[i].finds.said.add(addr, source) }
     let waiting = n.ends[i].finds.seeks.filter({ s => s.to.id == addr.id })
     n.ends[i].finds.seeks.retain() { s => s.to.id != addr.id }
@@ -215,11 +215,11 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     check_alpns(how.alpns)?
     if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.more_relays.is_empty() && to.direct.is_empty() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
+    if to.is_nowhere() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
     let conn = Conn { raw: n.conns.len() * 2 }
     n.conns.push(MemConn { ends: [from, from], open: false, up: false, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
-    if n.ends[from].finds.own && known.relay == .None && known.more_relays.is_empty() && known.direct.is_empty() {
+    if n.ends[from].finds.own && known.is_nowhere() {
         n.ends[from].finds.seeks.push(Sought { conn, to: to.clone(), how: how.clone() })
         n.tell(conn, .Seek { peer: to.id })
     } else { n.join(from, conn, to, known, how) }
