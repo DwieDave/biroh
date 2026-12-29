@@ -284,6 +284,9 @@ priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { bquic.nativ
 /// Broken, and dialling it again has failed, too, or meets silence: that alone could take until the time of its connections is up.
 fn link_gone(l: Link, now: u64) -> bool { l.stage != .Ready && !l.is_page && (l.fails > 1 || (l.fails == 1 && l.stage != .Waiting && now >= l.heard + NEXT_NS)) }
 
+/// Whether `link_step` would do nothing: nothing came, nothing waits to go, and nothing is due.
+fn link_rests(l: Link, now: u64) -> bool { l.stage == .Ready && !l.is_page && !l.ready && !l.wants_room && l.doubt == .None && now < l.heard + PING_NS && !l.has_unsent() && l.ws.tx_view().is_empty() }
+
 /// When it has something to do although nobody says anything.
 fn link_due(l: Link, now: u64) -> u64 {
     if l.stage != .Ready { return if l.fails == 1 && now < l.heard + NEXT_NS { std.num.min(l.due, l.heard + NEXT_NS) } else { l.due } }

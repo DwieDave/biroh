@@ -1011,11 +1011,15 @@ priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mu
 /// Does what is due, and sends what there is to send.
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     e.watch_tick(now)
-    e.map_tick(now)
-    e.survey_tick(now)
+    // Nearly every turn finds nothing to do for most of these. That is asked here, since the call alone costs more than the question.
+    if e.port_rules is .Some(_) || !e.mapper.is_empty_linear() { e.map_tick(now) }
+    if e.ours.len() > 1 || !e.gauges.is_empty_linear() || (!e.ours.is_empty() && now >= e.survey.portal.due) { e.survey_tick(now) }
     e.tell_tick(now)
-    e.seek_tick(mut poller, now)
-    e.drop_links(now)
+    if !e.seeks.is_empty() || !e.finder.asks.is_empty() || !e.talks.is_empty_linear() { e.seek_tick(mut poller, now) }
+    // Our own relay is always needed.
+    let others = false
+    for k in 0..e.links.len_linear() { if e.links[k].raw == e.home { e.links[k].needed = now } else { others = true } }
+    if others { e.drop_links(now) }
     if !e.gone.is_empty_linear() { hang_up_all(move std.mem.replace(mut e.gone, Vec.new_linear()), mut poller) }
     e.step_links(mut poller, mut count, now)
     if e.teller is .None { ask_reflector(mut e, now) } else { e.scout_tick(now) }
@@ -1028,7 +1032,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
     let i: u64 = 0
     while i < e.lines.len_linear() {
         let raw = e.lines[i].raw
-        if e.lines[i].up { punch_tick(mut e, i, now) }
+        if e.lines[i].up && (e.lines[i].punch.moved || now >= e.lines[i].punch.at) { punch_tick(mut e, i, now) }
         if e.lines[i].quic.next_expiry_ns() is .Some(at) && at <= now {
             let r = try e.lines[i].quic.handle_expiry(now)
             e.after(i, broken_by(r), now)
@@ -1052,10 +1056,10 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
     }
     e.lose(mut poller, now)
     // It takes longer than the rest of a turn, and the app waits for its connection. The next turn is soon enough.
-    if !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }
-    e.mend(mut poller, now)
+    if (!e.owns.is_empty_linear() || e.lines.view_linear().any({ l => l.route is .Direct(_) })) && !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }
+    if !e.lost.is_empty() { e.mend(mut poller, now) }
     // What the lines just queued for the relays.
-    for k in 0..e.links.len_linear() { link_flush(mut e.links[k], mut poller) ?? () }
+    for k in 0..e.links.len_linear() { if !e.links[k].ws.tx_view().is_empty() { link_flush(mut e.links[k], mut poller) ?? () } }
 }
 
 /// Handles the timers of lines that sent a single packet, if they came due since the round looked at the clock. With what
@@ -1092,6 +1096,7 @@ fn sender(e: End, from: [u8; 32]) -> Option<iroh.EndpointId> {
 
 priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
     for k in 0..e.links.len_linear() {
+        if link_rests(e.links[k], now) { continue }
         let notes: Vec<Note> = []
         link_step(mut e.links[k], mut poller, e.key, e.trusted.view_linear(), now, mut notes)
         let via = e.links[k].raw
