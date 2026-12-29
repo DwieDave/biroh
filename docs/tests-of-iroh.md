@@ -106,7 +106,7 @@ Our relay and our client speak the third version of the relay protocol, `iroh-re
 | `test_no_services` | A server that is given nothing to serve ends with an error. | Not ours: `RelayServer` always is a relay |
 | `test_conflicting_bind` | A relay does not start on a port that is taken. | New: `iroh_relay_tests`, "a relay does not start where another one listens" |
 | `test_root_handler` | A browser that opens the relay's address sees a page. | Not ours: `Admission.answer` serves what pages an app wants |
-| `test_captive_portal_service` | `/generate_204` answers a challenge, so that a client notices a hotel's login page in between. | Not there: *relays* for the page, *networks* for the question |
+| `test_captive_portal_service` | `/generate_204` answers a challenge, so that a client notices a hotel's login page in between. | Not there: *relays*, the page and the question |
 | `test_relay_access_control` | Whom the relay refuses is told so, and others talk. | `server_tests`, "nobody gets in unless they are listed or bring the token" |
 | `test_relay_client_auth_token_forwarded` | Only the right token lets a client in: none and a wrong one do not. | The same test |
 | `test_relay_clients_full` | A client that does not read holds up nobody who sends to it. | `server_tests`, "a client that stops reading loses packets and holds up nobody" |
@@ -201,3 +201,73 @@ Our relay and our client speak the third version of the relay protocol, `iroh-re
 | `undialable_relay_does_not_stall_relay_actor_on_network_changes`, `undialable_relay_does_not_block_datagrams_to_other_relays` | A relay that can't be reached holds up no other. | New: `iroh_relay_tests`, "relays that cannot be reached do not hold up what goes through another" |
 | `active_relay_answers_routes_and_exits_when_server_ignores_close` | A relay that has frozen does not hold up the end. | New: `iroh_relay_tests`, "a relay that has frozen does not hold up closing" |
 | `test_ping_tracker` | A question that is not answered in time is noticed, once. | `link_tests`, "a relay that lets us in and hangs up is dialled ever less often". **Different** in time: iroh asks every 15 seconds and gives the relay up 5 seconds later, ours gives it up after 45 seconds without a word |
+
+## Direct paths
+
+iroh's tests of these run on Linux with simulated routers. Ours have a town in one process and in made-up time, in `iroh_paths_tests`: routers of four kinds, slow lines, losses, and networks that come and go. Every packet of it stays on 127.0.0.1 or ::1. The relay is not slowed down there, and an app that changes the network says so with `network_changed`.
+
+### `iroh/tests/patchbay.rs`, `iroh/tests/patchbay`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `holepunch_simple`, `nat_none_x_none`, `nat_none_x_open`, `nat_none_x_moderate`, `nat_none_x_strict`, `nat_open_x_none`, `nat_open_x_open`, `nat_open_x_moderate`, `nat_open_x_strict`, `nat_moderate_x_none`, `nat_moderate_x_open`, `nat_moderate_x_moderate`, `nat_strict_x_none`, `nat_strict_x_open` | Two behind these routers begin on the relay and go direct. | New: `iroh_paths_tests`, "behind every pair of routers that can be got through, a connection goes direct, and else it stays on the relay" |
+| `nat_moderate_x_strict`, `nat_strict_x_moderate`, `nat_strict_x_strict` | The same for these, which iroh can't do either and leaves out. | The same test: they stay on the relay, and talk |
+| `add_faster_link_client`, `add_faster_link_server` | A faster network that comes later is taken. | New: `iroh_paths_tests`, "a connection goes to a faster path that comes later, if it is faster by 5 ms there and back" |
+| `link_outage_recovery_client`, `link_outage_recovery_server`, `relay_reconnect_link_outage_client`, `relay_reconnect_link_outage_server` | After five seconds without a network a connection goes on, and is direct again where it can be. | New: `iroh_paths_tests`, "a connection outlives five seconds without a network" |
+| `hard_nat_to_holepunchable_client`, `hard_nat_to_holepunchable_server` | Whoever leaves a router that nobody gets through for another one goes direct. | New: `iroh_paths_tests`, "whoever leaves a router that cannot be got through for one that can goes direct" |
+| `holepunch_many_addrs_client_8`, `holepunch_many_addrs_server_8`, `holepunch_many_addrs_client_16`, `holepunch_many_addrs_server_16`, `holepunch_many_addrs_client_32`, `holepunch_many_addrs_server_32` | Addresses where nobody is don't keep two from going direct. | New: `iroh_paths_tests`, "32 addresses at which nobody is do not keep two from finding each other", on both sides at once |
+| `degrade_server_good_wifi`, `degrade_server_congested_wifi`, `degrade_server_weak_4g`, `degrade_server_slow_3g`, `degrade_server_congested_cellular`, `degrade_server_very_bad_cellular`, `degrade_server_satellite`, `degrade_server_barely_usable`, `degrade_server_absurd`, `degrade_client_good_wifi`, `degrade_client_congested_wifi`, `degrade_client_weak_4g`, `degrade_client_slow_3g`, `degrade_client_congested_cellular`, `degrade_client_very_bad_cellular`, `degrade_client_satellite`, `degrade_client_barely_usable`, `degrade_client_absurd` | Two go direct over an ever worse line. iroh leaves out six of them, which fail or don't always pass. | New: `iroh_paths_tests`, "two find each other over a bad line", with iroh's nine lines, without their jitter |
+| `relay_connect_ipv4`, `relay_connect_ipv6` | The relay is reached over either family. | New for IPv6: `iroh_paths_tests`, "a relay is reached over IPv6 alone, too". IPv4: every other test there |
+| `relay_udp_blocked_both`, `relay_udp_blocked_server`, `relay_udp_blocked_client` | Where UDP doesn't get through on one side or both, the relay carries everything. | New: `iroh_paths_tests`, "without UDP on either side a connection lives on the relay" |
+| `relay_reconnect_relay_restart` | After a restart of the relay the same connection goes on. | New: `iroh_paths_tests`, "a connection on the relay goes on once the relay is back after a restart" |
+| `sticky_direct_survives_outage` | A stream that is bound to the direct path waits while that is gone and doesn't go through the relay. | `direct_tests`, "a relayed connection goes direct, and back to the relay when the direct path is cut" |
+| `switch_client_v4_to_v4`, `switch_client_v4_to_v6`, `switch_client_v4_to_dual`, `switch_client_v6_to_v4`, `switch_client_v6_to_v6`, `switch_client_v6_to_dual`, `switch_client_dual_to_v4`, `switch_client_dual_to_v6`, `switch_client_dual_to_dual`, `switch_server_v4_to_v4`, `switch_server_v4_to_v6`, `switch_server_v4_to_dual`, `switch_server_v6_to_v4`, `switch_server_v6_to_v6`, `switch_server_v6_to_dual`, `switch_server_dual_to_v4`, `switch_server_dual_to_v6`, `switch_server_dual_to_dual` | A connection goes along when one side changes the network, whatever family there is before and after. | New: `iroh_paths_tests`, "a connection goes with whoever changes the network, over IPv4 and IPv6". That the machine notices the change by itself: not there, *networks* |
+| `lan_switch_advertises_new_addr_without_relay` | An endpoint without a relay names its new address at once and the old one no more. | New for what `address` says: `iroh_paths_tests`, "an endpoint says its new addresses after each change of the network". An event for it without a relay: not there, *networks* |
+
+### `iroh/src/socket.rs`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `test_two_devices_roundtrip_noq_small`, `test_two_devices_roundtrip_noq_large` | A few bytes and 10 KB there and back, whoever dials. | `wait_tests`, "a question, a long answer, and why it ended, over the network" |
+| `test_regression_network_change_rebind_wakes_connection_driver` | A dial right after a change of network works. | New: `iroh_paths_tests`, "a new connection comes up right after a change of the network, and does not wait for a relay that hangs" |
+| `test_two_devices_roundtrip_network_change_only_a`, `test_two_devices_roundtrip_network_change_a_and_b` | 10 KB there and back while the network changes again and again. | New: `iroh_paths_tests`, "a transfer lives through one change of the network after another, on one side or on both" |
+| `test_two_devices_setup_teardown` | Endpoints can be opened and closed ten times over. | Every test in `iroh_paths_tests` with a loop does that |
+| `test_direct_addresses` | An endpoint knows its own addresses. | New: `iroh_paths_tests`, "an endpoint says its new addresses after each change of the network" |
+| `test_try_send_no_send_addr` | A dial to nobody ends, and the next one to somebody else works. | `dial_tests`, "a dial that leads nowhere ends once" |
+| `test_try_send_no_udp_addr_or_relay_url` | A dial with a dead address fails, and works once the right one is known. | `dial_tests`, "a dial tries an address that is named only later" |
+
+### `iroh/src/socket/biased_rtt_path_selector.rs`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `ipv6_wins_over_ipv4_within_bias` | IPv6 is taken unless IPv4 is clearly faster. | New: `iroh_paths_tests`, "IPv6 is taken where it is as fast, IPv4 where that is faster, and any direct path before the relay" |
+| `primary_wins_over_backup_regardless_of_rtt` | A direct path goes before the relay, however slow. | The same test, with a round trip of up to 800 ms |
+| `same_tier_only_switches_with_significant_rtt_diff` | A path in use is left only for one that is faster by 5 ms. | New: `iroh_paths_tests`, "a connection goes to a faster path that comes later, if it is faster by 5 ms there and back" |
+| `no_current_path_selects_best`, `empty_paths_returns_none` | The fastest is taken at first, and none where there is none. | The first test of these; "without UDP on either side a connection lives on the relay" |
+
+### `iroh/src/net_report.rs`, `net_report/probes.rs`, `net_report/reportgen.rs`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `relay_tls_server_names`, `qad_probe_accepts_ipv6_literal_relay_url` | A relay may be named by an IPv6 address, and is asked for our address there. | New: `iroh_paths_tests`, "a relay that is named by an IPv6 address tells us ours" |
+| `test_basic` | A report knows that there is UDP, our public address and the nearest relay. | `early_tests` for UDP; `discovery_tests`, "each socket learns its address by QUIC"; `home_tests`, "one of several relays becomes ours at once" |
+| `test_add_report_history_set_preferred_relay` | Which relay is taken after several rounds of measuring. | New: `iroh_paths_tests`, "which of two relays is taken over several rounds". **Different**: iroh goes by the best time of five minutes, ours by that of this round and the one before |
+| `test_initial_probeplan`, `test_initial_probeplan_some_protocols` | Relays are asked by HTTPS after 200, 300 and 400 ms, in case nobody answers over QUIC. | **Different**: ours measures by HTTP(S) alone, all relays at once and each once a round |
+| `test_measure_https_latency` | How far a relay is gets measured by HTTPS. | `link_tests`, "the time a relay takes counts from when it was asked, also with TLS" |
+| `test_measure_https_latency_via_proxy` | That goes through the proxy, too. | New: `iroh_paths_tests`, "how far relays are is asked through the proxy, too" |
+| `test_probes_ignore_env_proxy` | A proxy in the environment is not used by itself. | Not ours: nothing here reads the environment |
+| `test_qad_probe_v4` | The relay tells us our address by QUIC. | `discovery_tests`, "each socket learns its address by QUIC" |
+
+### `iroh/src/socket/remote_map.rs`, `remote_state.rs`, `path_state.rs`, `transports.rs`, `transports/ip.rs`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `blocked_relay_does_not_delay_direct_initial` | A relay that takes nothing doesn't hold up the direct way of a dial. | New: `iroh_paths_tests`, "a new connection comes up right after a change of the network, and does not wait for a relay that hangs" |
+| `pending_initial_send_does_not_block_remote_actor_inbox`, `uncongested_initial_send_keeps_remote_actor_responsive`, `pending_initial_sends_are_cancelled_on_shutdown`, `pending_initial_sends_expire_without_sending_late_packets`, `congested_initial_sends_have_bounded_pending_work`, `poll_cleanup_preserves_restarted_sender` | The task for one peer neither hangs nor gets lost while the relay's queue is full. | Not ours: a peer has no task of its own |
+| `test_prune_under_max_paths`, `test_prune_at_max_paths_no_prunable`, `test_prune_failed_holepunch`, `test_prune_keeps_most_recent_inactive`, `test_prune_mixed_must_and_can_prune`, `test_prune_relay_paths_not_counted`, `test_prune_preserves_never_dialed`, `test_prune_all_paths_failed` | Of a peer's addresses about 30 are kept, first those that worked. | **Different**: ours keeps no list of a peer's addresses beyond its connection. A dial tries 16, and QUIC keeps 32 for a connection |
+| `test_insert_open_path`, `test_abandoned_path` | A path that opened or was given up is known and counted as such. | Not ours, for the same reason. Which paths there are: `direct_tests`, "a relayed connection goes direct" |
+| `empty_insert_does_not_drain_pending`, `address_lookup_finished_empty_emits_no_results` | A dial by id waits for the lookup, and ends when that finds nothing. | `lookup_tests`, "a dial by id ends when nobody knows the peer", "of several lookup servers one is enough" |
+| `ready_custom_transports_are_polled_fairly` | No way of an app's own keeps another from its turn. | Not ours, by decision |
+| `open_senders_stop_batching_after_a_refused_segmented_send` | Where the system can't send packets in bursts, they go one by one. | Not ours: bquic sends the bursts |
+| `dropped_relay_transmit_releases_send_queue_slot` | A task that sends nothing holds no place in the queue to the relay. | Not ours: there is no such queue |
+| `test_bind_sorting` | Of several sockets of one family the one with the narrowest network goes first. | **Different**: ours sends from the first one in `Config.listen` |
