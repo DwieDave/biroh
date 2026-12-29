@@ -6,10 +6,16 @@ A relay passes packets between endpoints that can't reach each other directly. I
 
 `RelayServer.bind` in `iroh.live` starts a relay. Then either call `step` in a loop, or `run` once.
 
-- **You decide who gets in,** with a layer for `iroh.live.Admission`. `Admission.Listed(ids, token)` lets in those ids and whoever brings the token, nobody else.
+- **You decide who gets in,** with a layer for `iroh.live.Admission`. `Admission.Listed(ids, token)` lets in those ids and whoever brings the token, nobody else. An empty token counts as none. `Admission.Unlisted(ids)` lets in everybody but those.
+- **A web page of yours can decide,** as with iroh's relay: provide `Admission.Hook` and call `run_hook` in a task of its own. The page gets an empty POST with the id in `X-Iroh-Endpoint-Id`. Only a 200 with exactly `true` lets the client in, a redirect doesn't. The page needs https unless it is on the same machine.
+- **A layer of your own** gets the number of each connection beside the id, since an endpoint may have several. `undecided` lets a client wait at the door for ten seconds at most. Wake the relay with `RelayServer.waker()` when you know the answer. `came` and `left` tell you who is there, and `disconnect` ends one connection or all of an id. `disconnect` and `close` need `Admission` too, so call them inside the `provide` that holds your layer.
+- **A token can also come as `?token=`** in the address. It counts only when there is no `Authorization` header. [An address is public](#certificates), so use the header where you can.
 - **Without a certificate** it speaks http and listens on this machine only.
 - **Its URLs, its certificate and its rate can change while it runs,** from any thread, by the handle that `RelayServer.settings()` gives. Whoever is logged in stays. When to read the files of a renewed certificate again is up to you, and one that can't be used changes nothing. A `DiscoveryServer` beside it still needs a restart for that.
-- **It speaks version 3 of the relay protocol only,** which iroh has from 1.6 on.
+- **It speaks version 3 of the relay protocol,** which iroh has from 1.6 on. `min_version` 2 or 1 lets in older clients as well. Such a login doesn't say which relay it is for, so another relay that the client logs in to can pass it on to yours. Set it only if you need those clients.
+- **`rate`** holds back a client that says more than its share. Nothing is lost at the relay for that. Below about 1,000 bytes a second a client may lose its connection.
+- **`RelayServer.meter()`** counts clients, packets, bytes and what was dropped, for any thread to read.
+- **`captive`** is for a relay with a certificate. It answers `/generate_204` in plain http, and nothing else, so that clients notice a login page in between. Give it port 80 of the relay's host. A relay without a certificate answers that page itself.
 - **One thread or several.** `step` serves in the thread that calls it. Under load, up to three more help with reading, ciphers and writing. `run(threads)` serves with that many threads beside the calling one, until its task is cancelled. The calling thread takes logins and requests, and each client then belongs to one of the others. It takes 64 threads at most, and more count as 64. Choose one way from the start: `run` fails if somebody has already logged in through `step`.
 - **How many threads for `run`?** We measured 20 pairs of clients on a Mac with 18 cores. With one thread for each core our relay was ahead of iroh's in [every row](benchmarks.md#the-relay-under-load). They cost 1.5 to 3 times the CPU of `step` for the same traffic, and only one row was clearly faster for it: packets of 16,000 bytes over https, by 61 %. Packets of 1,200 bytes one or two threads pass on about as fast, for a third or half of the CPU, so for small packets two are enough. With large packets over https two were 18 % slower than iroh's relay in the median, slower in 9 of 12 runs, which is not a clear difference. One was 45 % slower, in all 12. The relay, the senders and the readers ran on the same Mac beside other work, so these numbers compare relays and don't tell what a server carries.
 - **With `run`, several threads ask `Admission` at once.** A layer of your own has to be ready for that.
@@ -62,6 +68,10 @@ An `http://` relay gets a token only if it is on this machine with no proxy in b
 
 **What stands after the `?` in a relay's URL is public.** Your address has the whole URL and carries it to everybody who may find you. A token belongs in `iroh.Relay.token`, which goes to that relay only.
 
+## When your relay goes away
+
+An endpoint dials it again, after pauses that grow to 30 seconds. They vary by a fifth, so that not all clients come back at once.
+
 ## Number zero's public servers
 
 `iroh.Config.n0(alpns)` sets what iroh's own preset sets: the nearest of four public relays, a lookup server at `dns.iroh.link` and Mozilla's roots. The relays are also asked for our public address. An id is then all that `connect` needs:
@@ -88,7 +98,17 @@ iroh.Config {
 
 ## Proxies
 
-biroh ignores `HTTPS_PROXY` and similar variables. If a relay is behind an HTTP proxy, name it in `iroh.Relay.proxy`:
+`iroh.Config.proxy` names one HTTP proxy, `http://login:password@host:port`, for every relay and lookup server, those of your peers too. We have tried it with our own test proxy only.
+
+biroh reads no variables by itself. To use the proxy that the environment names, pass it on:
+
+```blood
+proxy: iroh.live.proxy_from_env() { name => std.sys.Env.var(name) }?
+```
+
+The first that is set of `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY` and `https_proxy` counts, whatever the relay's scheme. `NO_PROXY` isn't read. A value that is no proxy's URL is an error, which doesn't quote it.
+
+A proxy named for one relay goes first. `iroh.Proxy.through(url, relay)` makes one from a URL, or write it out:
 
 ```blood
 iroh.Relay {
@@ -99,4 +119,6 @@ iroh.Relay {
 
 `hello` is the whole request the proxy gets first, with a login if it wants one. biroh waits for a 2xx answer and goes on inside the tunnel. Anything else comes back as `Event.RelayFailed`, as text and as data, also when the proxy is silent or out of reach. You can also say whether the proxy itself is spoken to over TLS.
 
-Direct paths are UDP and go past the proxy.
+No single relay can be exempted from `Config.proxy`. A relay token over http together with a proxy is refused.
+
+Direct paths, QUIC to relays and name servers asked by HTTPS go past the proxy.

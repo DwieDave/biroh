@@ -4,6 +4,11 @@ reading that, and that of iroh-dns 1.7.0 by the same authors. The
 test cases in relay_tests.blood for how frames are encoded and how a relay's URL is spelled are iroh's own, from
 iroh-relay/src/protos/relay.rs and iroh-base/src/relay_url.rs.
 
+Also iroh's own: the 100 ms and the default burst of a tenth of a second by which a relay holds back a client, the two
+status texts for version 1 of the relay protocol, the characters and the length of the challenge for /generate_204, the nine
+lines of numbers in BAD_ROADS in live/iroh_paths_tests.blood, from iroh/tests/patchbay/degrade.rs, and the names of test
+cases and settings.
+
 iroh is licensed under MIT or Apache-2.0; what comes from it is used here under MIT:
 
 Copyright 2025 N0, INC.

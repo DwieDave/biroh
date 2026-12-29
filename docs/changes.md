@@ -2,9 +2,51 @@
 
 ## 0.4.0
 
+Change the tags of `iroh` and `iroh.live`. bquic is still v0.3.4.
+
+**Every app needs one more line in its manifest,** with port mapping or without: `Grant { via: ["iroh.live", "iroh.portmap"], caps: [.Clock, .Net, .Random] }`.
+
+Most apps need no other change. Yours does if:
+
+- **it matches `Event` without `_`.** There are six new cases: `StreamsAvailable`, `SameKey`, `Knocking`, `Early`, `EarlyOver` and `Seek`. The first two can come to anybody, the others only with a setting you turn on.
+- **it uses `OUSTED`.** `SameKey { ours }` takes its place. Of two endpoints with one key the earlier one now stays logged in at the relay.
+- **it runs a relay with an `Admission` of its own.** `admit` and `stays` get the connection's number too. `RelayServer.close` and `disconnect` need `Admission`, so call them inside the `provide` that holds the layer.
+- **it calls `push_question` or `read_answer` by hand.** Both take the kind of question, and `read_answer` gives a `DnsAnswer`.
+
+Two defaults are others now, which matters on a battery:
+
+- `keep_alive_ms` is 5,000 and was 12,000. That is as often as iroh asks.
+- `watch_network` is on: the endpoint looks at the machine's addresses every 5 seconds.
+
+New for endpoints:
+
 - **Your app can decide who gets a connection.** With `ask_first` every caller waits until you accept, refuse or ignore it, or make it prove its address first. A few hosts can't shut everybody else out: when all places are taken, the oldest knock of whoever holds the most makes room. [How it works](connections.md#who-may-come-in).
+- **An endpoint notices by itself that the machine changed networks.** It can also ask the router for a port, listen at addresses that may be missing and offer addresses you name. [Addresses and networks](connections.md#addresses-and-networks).
+- **One proxy for the whole endpoint,** and `proxy_from_env` for the one that the environment names. [Proxies](relays.md#proxies).
+- **Your app can look up peers itself,** with `own_lookup`. `lookups` names more servers, and `lookup_counts` says how well each works. For a minute after a connection its peer's id alone is enough to dial it again.
+- **`add_relay` and `remove_relay`** change the relays while the endpoint runs. If the peer's relay stays away, a connection goes on through another one that is known for it.
+- **Data before the handshake is over (0-RTT)** with `take_early` and `connect_with`, and **records for qlog's viewers** with `qlog` and `read_qlog`. All are off by default.
+- **`report`, `peer`, `counters` and `frames`** say what is known of the network, a peer and the traffic.
+
+New for relays, all in [Relays](relays.md#running-your-own):
+
+- URLs, certificate and rate can change while the relay runs.
+- A web page of yours can decide who gets in, and a layer of your own hears who comes and leaves.
+- `rate` limits what each client may send, and `meter` counts.
+- iroh clients older than 1.6 get in if you set `min_version`.
+
+Mended:
+
+- **The connection to your relay is looked after when the network changes.** It is dialled again at once if your address on it is gone, and else has 5 seconds to answer. Since 0.1.0 such a connection was given up only after 45 seconds of silence unless the system reported an error. A peer you could reach only through the relay could be lost meanwhile.
+- **When the end that was called moves to an address that the caller knew before,** the caller looks for a direct path at once. This was known in 0.3.7.
+- **A machine with 32 addresses or more** now names its public address to peers. Before, such connections could stay on the relay. We found this in 0.3.6 and haven't looked at older versions.
 - **biroh finds a direct path sooner if it opens only after some seconds.** A round that finds none is followed by one more after 5 seconds instead of 60. For a peer that can never be reached directly this costs a few more packets after each change.
 - **Only a change of your own network gives a peer its early rounds again.** Before, whoever runs your relay could bring that about too.
+- **An empty token in `Admission.Listed` lets nobody in.**
+
+Known: if the network changes and neither your app nor the machine notices, it can take 5 seconds until the connection is direct again. Meanwhile it goes over the relay, if there is one.
+
+For whoever measures: `pkg/iroh/speed/moved.py` shows how long a connection takes to go direct again after a change of network.
 
 ## 0.3.7
 

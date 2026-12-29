@@ -15,6 +15,10 @@ How biroh connects, what you can set, and where it stops. The settings are field
 
 An endpoint's id is its public key. biroh generates, parses and stores keys and signs with them. It reads and writes ids in the forms iroh prints: hex, base32 and z-base-32.
 
+**Don't run one key in two places at once,** except for as long as a move takes. Whoever sees the packets of one place can end its connections with what the other answers. They can't read or say anything that way. The reason is that biroh derives from the key how it tells a peer "I no longer have your connection". So a peer hears that at once after a restart, which iroh can't do. `Event.SameKey` tells you when another endpoint with your key is at your relay: it gets your packets then, and you get them again when it leaves.
+
+**Never sign 16 bytes that somebody else chose** with `SecretKey.sign`. They could let that person into a relay as you. Put words of your own before them.
+
 ## Dialling
 
 - `connect` tries the relay and up to 16 direct addresses at once. The first that reaches the right id becomes the connection, and the peer's app sees only that one.
@@ -32,7 +36,7 @@ A connection has several paths at once, as in iroh. Both ends exchange their add
 - `add_address` names more addresses of a peer that you found out yourself, during a dial or later.
 - Endpoints before 0.3 have messages of their own for this (`punch.blood`), which begin with `ff-offer` and `ff-probe`. We still speak them with those, and with everybody if `max_paths` is 1.
 - An iroh app that echoes datagrams keeps a biroh 0.2 endpoint on the relay: it sends those messages back too.
-- An endpoint notices within about 5 seconds that the machine moved to another network. Call `network_changed` if the system tells you sooner, or if you turned `watch_network` off.
+- An endpoint notices within about 5 seconds that the machine moved to another network. Call `network_changed` if the system tells you sooner, or if you turned `watch_network` off. Call it once per change, not on a timer: each call starts the count of tries on every path anew, so a dead path is never given up if you call it again and again.
 - Behind home routers (NAT), somebody outside has to tell each endpoint its public address. See [public addresses](relays.md#public-addresses).
 - The connection stays on the relay between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked.
 - We have tried all of this on one machine only, never across real routers.
@@ -64,6 +68,18 @@ One dial may knock several times, once for each of your addresses and once throu
 
 With `give_tokens` a caller that came directly gets two tokens after the handshake. With one of them it needn't prove its address the next time. Each works once, for two weeks at most, and only until your endpoint closes.
 
+## Addresses and networks
+
+We have tried this section against 127.0.0.1 and our own test routers only: no real router, no real change of network or sleep.
+
+- **`listen`** names addresses that must be there. If one is refused, `bind` fails, except `[::]` beside another one on a machine without IPv6. **`listen_if`** names addresses that may be missing. They are tried again at every change of network. If you name addresses and none can be had, `bind` fails. Without any the endpoint is reachable through its relay only.
+- **A socket that dies** is made anew on its port, or on another if somebody has taken that one. `Event.Address` says so. Meanwhile the relay carries on.
+- **With several sockets of one family** an answer leaves by the one that the question came to. To a new address, the one sends from which the system would.
+- **`external`** names addresses at which others reach you and that nobody here can find out, as with a port you forwarded by hand. `add_external` and `remove_external` change them later. Peers and lookup servers hear of them. Nobody checks whether they work.
+- **`watch_network`** is on unless you turn it off. Every 5 seconds the endpoint looks at the machine's addresses, without sending anything. After a change or a sleep it makes its sockets anew, looks for peers and relays again and asks the router again. The app gets an `Event.Address` if the addresses are others than before.
+- **`port_mapping`** is off unless you turn it on. It asks your router to pass one UDP port on to the endpoint, with UPnP, PCP or NAT-PMP, for the first IPv4 socket at `0.0.0.0`. The router sees your local address, the port and the name "biroh". The endpoint gives the port back when it closes. Any machine in your network can answer in the router's place. biroh finds the router by UPnP's search, so one that has it switched off isn't found.
+- **`report`** says what is known of the network: whether UDP gets through, your public address, the router's port, and whether a login page answers in the place of others (`captive`). Behind a proxy `captive` is always `.None`.
+
 ## Finding a peer by its id
 
 With `lookup` set, an endpoint publishes where it is on a server that speaks [pkarr](https://pkarr.org), such as [iroh-dns-server](https://github.com/n0-computer/iroh/tree/main/iroh-dns-server). It signs the record with its key. `connect` then needs only an id. It asks that server, and also a name server if `dns` names a domain.
@@ -82,9 +98,12 @@ Without `lookup` nothing is looked up. There is no search in the local network a
 
 A plain `iroh.Config` has no relay.
 
-- With several `relays`, an endpoint asks each for `/ping` and takes the fastest. It asks at the start, every five minutes, after `network_changed` and when its relay goes away. It changes only to one that needs at most two thirds of the time, as iroh does. Existing connections stay where they are.
+- With several `relays`, an endpoint takes the fastest. It measures at the start, every five minutes, after a change of network and when its relay goes away: by QUIC where `discovery_port` is set, and by HTTP(S) after 200 ms where nothing came. The best time of the last five minutes counts. It changes only to one that needs at most two thirds of the time, and never to one that only QUIC reaches. Existing connections stay where they are.
 - The peer may be on another relay. An endpoint that has a relay itself connects to the peer's too, for as long as a connection needs it and a minute more. It sends no token there and checks the certificate as usual, except for a pinned CA.
-- That other relay is out of reach if your own goes through a proxy, or if it has no TLS and yours has.
+- That other relay is out of reach if your own goes through a proxy of its own and `Config.proxy` names none, or if it has no TLS and yours has.
+- `add_relay` and `remove_relay` change the list while the endpoint runs. `set_relay` moves connections from the old relay to the new one, whether or not the peer is there.
+- **A relay that falls silent** is asked after 15 seconds and has 5 to answer. After a change of network it is asked at once.
+- **When the peer's relay stays away,** a connection goes on through another relay of that peer: after about a second if the first refuses or closes, after about 23 if it falls silent. Your app or a lookup must have named that other relay. One that the peer moved to since isn't known.
 
 [Relays](relays.md) covers certificates, proxies, the public relays and running your own.
 
@@ -123,12 +142,30 @@ For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an 
 - There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
 - `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
 - **Name whom to trust.** iOS has no folder of certificates that OpenSSL could read, so with the defaults every relay and lookup server with https is refused. Set `roots: .Some(iroh.MOZILLA_ROOTS)` or your own list in `iroh.Config`, or the relay's `ca_sha256`. `iroh.Config.n0` does it for you. A proxy that is itself spoken to over TLS always needs the system's roots, so it can't be used there.
+- **Expect no port mapping.** It needs multicast, for which Apple's documentation asks for the entitlement `com.apple.developer.networking.multicast` and for `NSLocalNetworkUsageDescription`. We haven't tried it.
 
 ## Memory after many callers
 
 An endpoint keeps the room that it once needed for connections open at the same time. At most 1,024 can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
 
 On macOS the resident size (RSS) stays near its peak, because the system leaves freed pages with the process. Look at the footprint instead, which `footprint` and `vmmap --summary` show.
+
+## Where biroh differs from iroh
+
+| | biroh | iroh |
+|---|---|---|
+| One key in two places | don't, except during a move | possible |
+| A peer after the other side restarted | hears at once that its connection is gone | waits until it times out |
+| Port mapping | off, finds the router by UPnP's search | on, asks the gateway directly |
+| A change of network | noticed within about 5 seconds | the system tells it at once |
+| IPv6 addresses offered | one | all |
+| Which relay is ours | measured every 5 minutes, to spare the battery | every 20 to 26 seconds |
+| A relay that only QUIC reaches | never taken | taken |
+| A silent relay after a question | has 5 seconds | has three round trips, 0.5 to 5 seconds |
+| Several sockets of one family | the system's routing table decides which one sends | the app can name a network for each |
+| An address missing at the start | with `listen_if`, tried again at every change of network | left out for good |
+
+[iroh's tests and ours](tests-of-iroh.md) go through the rest line by line.
 
 ## Other limits
 

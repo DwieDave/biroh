@@ -18,6 +18,8 @@ IROH_INTEROP=pkg/iroh/interop/target/release/iroh-interop blood test
 
 Without the program they fail. To leave them out, run `blood test --skip-tag iroh`.
 
+The program is also a peer to try things with by hand. The top of its source lists what it can do. `serve --about TEXT` publishes a text beside its address, and `connect` prints it.
+
 One more test talks to number zero's public servers, with keys made for it. It runs only with `IROH_N0=1`.
 
 ## CI

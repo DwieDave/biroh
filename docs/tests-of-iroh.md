@@ -6,7 +6,6 @@ The last column says one of these:
 
 - **A test of ours**, by file and name. Files without a folder are in `pkg/iroh/live`. A name is cut short where that is enough to find it.
 - **New**: the test was written for this table.
-- **Not there**: biroh can't do it yet. The word after it is the part of 0.4 that brings it: *networks* or *relays*.
 - **Different**: both behave otherwise, and how. **Different on purpose** says why, too, and stays so.
 - **Not ours**: it proves something that biroh doesn't have or need, and why.
 
@@ -106,7 +105,7 @@ Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and n
 | `test_no_services` | A server that is given nothing to serve ends with an error. | Not ours: `RelayServer` always is a relay |
 | `test_conflicting_bind` | A relay does not start on a port that is taken. | New: `iroh_relay_tests`, "a relay does not start where another one listens" |
 | `test_root_handler` | A browser that opens the relay's address sees a page. | Not ours: `Admission.answer` serves what pages an app wants |
-| `test_captive_portal_service` | `/generate_204` answers a challenge, so that a client notices a hotel's login page in between. | The question: `home_tests`, "whoever answers in the place of a relay's host is found out". The page of our relay: not there, *relays* |
+| `test_captive_portal_service` | `/generate_204` answers a challenge, so that a client notices a hotel's login page in between. | The question: `home_tests`, "whoever answers in the place of a relay's host is found out". The page of our relay: `server_tests`, "a relay with a certificate answers that one page in the open, and nothing else there" |
 | `test_relay_access_control` | Whom the relay refuses is told so, and others talk. | `server_tests`, "nobody gets in unless they are listed or bring the token" |
 | `test_relay_client_auth_token_forwarded` | Only the right token lets a client in: none and a wrong one do not. | The same test |
 | `test_relay_clients_full` | A client that does not read holds up nobody who sends to it. | `server_tests`, "a client that stops reading loses packets and holds up nobody" |
@@ -142,7 +141,7 @@ Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and n
 | `test_client_actor_basic` | A client gets packets, hears who left and has its ping answered. | `server_tests`, "packets go to the newest connection of an id, and who leaves is announced"; the ping as above |
 | `actor_exits_when_client_leaves_pongs_unread`, `unread_pongs_hold_back_further_pings` | A client that asks and never reads the answers can't fill the relay's memory. | **Different on purpose**: iroh stops reading and then lets it go. Ours goes on reading and drops what finds no place. That takes no more memory, and the client's packets for others go on. New: `iroh_relay_tests`, "answers that nobody reads take a bounded place, and pings go on being read" |
 | `shutdown_completes_while_client_leaves_pongs_unread` | Such a client does not hold up the relay's end. | `crew_tests`, "a relay with several threads ends when it is cancelled": it closes the connections and waits for nobody |
-| `test_client_v1_protocol`, `test_client_v2_protocol`, `test_duplicate_endpoint_v1_receives_v1health` | Clients with an older version are served. | Not there at our relay: *relays*. Our client speaks them to a relay that is named as old: `link_tests`, "only a relay that is named as old is offered older versions" |
+| `test_client_v1_protocol`, `test_client_v2_protocol`, `test_duplicate_endpoint_v1_receives_v1health` | Clients with an older version are served. | `server_tests`, "clients of every version share a relay, and each logs in and is told things in the way of its own", "a relay speaks an older version only when it is told to, and then the newest that the client knows". Our client speaks them to a relay that is named as old: `link_tests`, "only a relay that is named as old is offered older versions" |
 | `test_duplicate_endpoint_v2_receives_health` | The older of two connections with one id is told. | `server_tests`, "packets go to the newest connection of an id" |
 | `test_rate_limit`, `test_rate_limit_notice`, `test_ratelimiter`, `test_ratelimiter_live_update`, `test_bucket_high_refill`, `smoke_test_bucket_high_consume` | A client may send only so much a second, is told when that is too much, and the limit can change while the relay runs. | `server_tests`, "a client may say so much a second, however large its pieces are", "a client over its rate costs an idle relay nothing"; `crew_tests`, "a client over its rate is slowed down, by step and with threads". Changing the limit: `settings_tests`, "a relay gets another rate while it runs, also for those that are in, and none lifts it" |
 | `test_clients` | The relay forgets a client that is told to go. | `server_tests`, "packets go to the newest connection of an id, and who leaves is announced" |
@@ -176,7 +175,7 @@ Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and n
 
 | iroh's test | It proves | Here |
 |---|---|---|
-| `protocol_negotiation` | Which version two sides agree on, for every pair of the oldest that each takes. | Our client: `link_tests`, "only a relay that is named as old is offered older versions, one after the other, and only if it asks for another one". Our relay speaks the third alone. Older ones: not there, *relays* |
+| `protocol_negotiation` | Which version two sides agree on, for every pair of the oldest that each takes. | Our client: `link_tests`, "only a relay that is named as old is offered older versions, one after the other, and only if it asks for another one". Our relay: `server_tests`, "a relay speaks an older version only when it is told to, and then the newest that the client knows" |
 | `rejects_downgrade_before_signing` | A relay that names a version we did not ask for gets no signature. | `iroh_endpoint_tests`, "a relay that speaks no version of ours is reported"; `link_tests`, "a relay that does not say which version it speaks is refused at once, and before we sign" |
 | `oversized_payload_does_not_disconnect_recipient` | Whoever sends a longer frame is let go. The one it was for sees nothing of it and hears from others as before. | New: `iroh_relay_tests`, "a frame may be empty or 65,536 bytes long, and a longer one costs nobody but its sender the connection" |
 | `tries_addresses_until_one_connects`, `falls_back_from_unreachable_preferred_family` | The addresses of a relay are tried until one answers, whichever family it is of. | `server_tests`, "a relay whose name has several addresses is found at the one that answers" |
@@ -203,11 +202,11 @@ Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and n
 | `relay_recv_outputs_are_contiguous_after_drops`, `relay_recv_wakes_after_exhausting_drop_budget` | Packets that are empty or too long for QUIC are left out, and those behind them are read. | Not ours, for the same reason. That such packets do no harm: `interop_tests`, "at iroh's relay neither the longest message nor an empty packet costs us our connection to it" |
 | `close_all_active_relays_survives_a_cancelled_task`, `test_prio_inbox_answered_during_backoff`, `test_home_relay_watch_url_guard` | The tasks for the single relays don't get in each other's way. | Not ours: relays have no tasks of their own |
 | `no_preferred_relay_demotes_home_relay` | When no relay answers any more, none is ours. | `home_tests`, "the nearest relay is taken, and another only when it is much nearer or ours is gone" |
-| `test_active_relay_reconnect` | After a change of network the connection to the relay is looked at: when its address is gone a new one is made at once, else the relay is asked whether it is there. | `networks_tests`, "after a change of network a relay that no longer answers is given up within seconds", "after a change of network a relay is dialled again at once if our address on the way to it is gone" |
+| `test_active_relay_reconnect` | After a change of network the connection to the relay is looked at: when its address is gone a new one is made at once, else the relay is asked whether it is there. | `networks_tests`, "a relay that no longer answers is given up after 20 seconds, and after a change of network after 5", "after a change of network a relay is dialled again at once if our address on the way to it is gone" |
 | `test_active_relay_inactive`, `undialable_relay_actor_exits_when_inactive` | A relay that is not ours and that nobody uses is let go after a minute. | `dial_tests`, "a relay that a peer names is dialled only for whoever has one, … and not kept" |
 | `undialable_relay_does_not_stall_relay_actor_on_network_changes`, `undialable_relay_does_not_block_datagrams_to_other_relays` | A relay that can't be reached holds up no other. | New: `iroh_relay_tests`, "relays that cannot be reached do not hold up what goes through another" |
 | `active_relay_answers_routes_and_exits_when_server_ignores_close` | A relay that has frozen does not hold up the end. | New: `iroh_relay_tests`, "a relay that has frozen does not hold up closing" |
-| `test_ping_tracker` | A question that is not answered in time is noticed, once. | `link_tests`, "a relay that lets us in and hangs up is dialled ever less often". **Different** in time: iroh asks every 15 seconds and gives the relay up 5 seconds later, ours gives it up after 45 seconds without a word |
+| `test_ping_tracker` | A question that is not answered in time is noticed, once. | `link_tests`, "a relay that lets us in and hangs up is dialled ever less often". `networks_tests`, "a relay that no longer answers is given up after 20 seconds, and after a change of network after 5" |
 
 ## Direct paths
 
@@ -258,8 +257,8 @@ iroh's tests of these run on Linux with simulated routers. Ours have a town in o
 |---|---|---|
 | `relay_tls_server_names`, `qad_probe_accepts_ipv6_literal_relay_url` | A relay may be named by an IPv6 address, and is asked for our address there. | New: `iroh_paths_tests`, "a relay that is named by an IPv6 address tells us ours" |
 | `test_basic` | A report knows that there is UDP, our public address and the nearest relay. | `early_tests` for UDP; `discovery_tests`, "each socket learns its address by QUIC"; `home_tests`, "one of several relays becomes ours at once" |
-| `test_add_report_history_set_preferred_relay` | Which relay is taken after several rounds of measuring. | New: `iroh_paths_tests`, "which of two relays is taken over several rounds". **Different**: iroh goes by the best time of five minutes, ours by that of this round and the one before |
-| `test_initial_probeplan`, `test_initial_probeplan_some_protocols` | Relays are asked by HTTPS after 200, 300 and 400 ms, in case nobody answers over QUIC. | **Different** in time: ours asks every relay by HTTP(S) and up to five by QUIC at once, each once a round, and waits for no answer before it asks the other way. `home_tests`, "no more than five relays are measured by QUIC", "a relay whose host answers by QUIC is as near as that says" |
+| `test_add_report_history_set_preferred_relay` | Which relay is taken after several rounds of measuring. | New: `iroh_paths_tests`, "which of two relays is taken over several rounds". Both go by the best time of five minutes: `home_tests`, "the best time of the last five minutes counts, however many rounds there were". **Different on purpose**: iroh measures every 20 to 26 seconds, ours every five minutes, to spare the battery |
+| `test_initial_probeplan`, `test_initial_probeplan_some_protocols` | Relays are asked by HTTPS after 200, 300 and 400 ms, in case nobody answers over QUIC. | `home_tests`, "the relays are asked by QUIC first, and by HTTPS after 200 ms where nothing came", "no more than five relays are measured by QUIC" |
 | `test_measure_https_latency` | How far a relay is gets measured by HTTPS. | `link_tests`, "the time a relay takes counts from when it was asked, also with TLS" |
 | `test_measure_https_latency_via_proxy` | That goes through the proxy, too. | New: `iroh_paths_tests`, "how far relays are is asked through the proxy, too" |
 | `test_probes_ignore_env_proxy` | A proxy in the environment is not used by itself. | Not ours: only the proxy in `Relay.proxy` is used. An app that wants the one of the environment asks for it |
@@ -277,7 +276,7 @@ iroh's tests of these run on Linux with simulated routers. Ours have a town in o
 | `ready_custom_transports_are_polled_fairly` | No way of an app's own keeps another from its turn. | Not ours, by decision |
 | `open_senders_stop_batching_after_a_refused_segmented_send` | Where the system can't send packets in bursts, they go one by one. | Not ours: bquic sends the bursts |
 | `dropped_relay_transmit_releases_send_queue_slot` | A task that sends nothing holds no place in the queue to the relay. | Not ours: there is no such queue |
-| `test_bind_sorting` | Of several sockets of one family the one with the narrowest network goes first. | **Different**: ours sends from the first one in `Config.listen` |
+| `test_bind_sorting` | Of several sockets of one family the one with the narrowest network goes first. | **Different on purpose**: the system's routing table decides, which stays right when the network changes. `networks_tests`, "of two sockets of one family the one that fits the address sends" |
 
 ## Lookups and records
 
@@ -298,7 +297,7 @@ biroh asks lookup servers and publishes there, and has no lookup server of its o
 | `dns_resolve`, `pkarr_publish_dns_resolve`, `pkarr_publish_dns_address_lookup` | What an endpoint publishes over HTTP, its text too, is found through a name server, and leads to a connection. | `lookup_tests`, "finds an iroh endpoint by its id, and is found, through iroh's own name server" |
 | `test_basic` in `memory.rs` | An app can say where a peer is, and take that back. | `pkg/iroh/record_tests`, "a book adds what it is told, and forgets by who said it" (`known`) |
 | `test_provenance` | An address says who named it. | `lookup_tests`, "an app that looks up peers itself is asked, and its answer connects" |
-| `resolver_uses_endpoint_proxy` | A lookup server is asked through the proxy. | New: `iroh_lookup_tests`, "a lookup server is asked through the proxy that is named for it". **Different**: the proxy is named for each relay and lookup server, and not once for the endpoint |
+| `resolver_uses_endpoint_proxy` | A lookup server is asked through the proxy. | New: `iroh_lookup_tests`, "a lookup server is asked through the proxy that is named for it". One for the whole endpoint: `networks_tests`, "the endpoint's proxy leads to every relay and lookup server, a peer's relay too, but not past a relay's own" |
 
 ### `iroh-dns/src`
 
