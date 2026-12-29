@@ -47,6 +47,12 @@ test "each socket learns its address by QUIC, by a pinned CA or by roots of our 
             let e = asker(relay, if pinned { .None } else { .Some(std.sys.Fs.read_text("$TESTDATA/ca.pem")?) })?
             let r = try talk(mut e, mut a, mut b, 2, .None, std.sys.Clock.now())
             let (near, seen) = ((e.socks[0].near, e.socks[1].near), (e.socks[0].seen, e.socks[1].seen))
+            let (known, opened) = (0u64, 0u64)
+            for id in 0..8u64 {
+                if (try a.quic.conn_stats(id)).is_ok() { known += 1 }
+                if (try a.quic.open_uni_stream(id)).is_ok() || (try a.quic.open_bidi_stream(id)).is_ok() { opened += 1 }
+            }
+            assert known > 0 && opened == 0
             end_close(move e, std.sys.Clock.now() + SECOND)
             r?
             assert seen == (.Some(near.0), .Some(near.1))

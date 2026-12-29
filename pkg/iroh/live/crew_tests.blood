@@ -64,6 +64,9 @@ test "with several threads packets go to the newest connection of an id, and who
                 assert all[1].news() == [iroh.RelayFrame.Confirmed, iroh.RelayFrame.Replaced]
                 assert all[2].news() == [iroh.RelayFrame.Confirmed]
                 let _ = all[0].news()
+                all[0].put(packet_to(0x33, "x".repeat(65_502)))?
+                assert all_settled(mut all)
+                assert all[2].news().len() == 1
                 all[0].put(packet_to(0x33, "hello"))?
                 all[0].put(packet_to(0x42, "nobody"))?
                 assert all_settled(mut all)

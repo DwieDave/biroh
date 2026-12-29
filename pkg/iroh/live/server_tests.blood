@@ -265,6 +265,24 @@ test "a login for another relay, or with somebody else's signature, is turned aw
     }
 }
 
+test "a message of 65,536 bytes arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        let _ = all[1].news()
+        all[0].put(packet_to(0x33, "x".repeat(65_502)))?
+        run(mut relay, mut all)?
+        let got = all[1].news()
+        assert got.len() == 1 && is_packet_from(got[0], 0x19)
+        all[0].put(packet_to(0x33, "x".repeat(65_503)))?
+        assert until(mut relay, mut all) { _, all => all[0].over }?
+        run(mut relay, mut all)?
+        assert !all[1].over && all[1].packets.is_empty()
+    }
+}
+
 test "packets go to the newest connection of an id, and who leaves is announced" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let relay = RelayServer.bind(plain())?

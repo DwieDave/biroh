@@ -4,7 +4,7 @@ namespace iroh
 
 /// The WebSocket subprotocol to ask for. Earlier versions let a relay replay a login elsewhere.
 pub const RELAY_PROTOCOL: str = "iroh-relay-v3"
-/// A QUIC packet larger than this is not forwarded.
+/// The longest message between a client and a relay, its type included, as in iroh.
 pub const RELAY_MAX_PACKET: u64 = 65_536
 
 priv const LOGIN_CONTEXT: str = "iroh-relay handshake v3 challenge signature"
@@ -110,11 +110,12 @@ pub fn RelayFrame.decode(message: [u8]) -> RelayFrame fails { std.Malformed } {
             .Denied { why: std.text.from_utf8_slice(body[1..1 + len]) ?? "no reason given" }
         },
         6 => {
-            if body.len() < 34 { fail bad }
+            // One with nothing in it is allowed, as in iroh.
+            if body.len() < 33 { fail bad }
             .Packets { from: exactly_32(body[0..32])?, ecn: body[32] & 3, segment: 0, at: 34 }
         },
         7 => {
-            if body.len() < 36 { fail bad }
+            if body.len() < 35 { fail bad }
             .Packets { from: exactly_32(body[0..32])?, ecn: body[32] & 3, segment: body[33].to_u64() * 256 + body[34].to_u64(), at: 36 }
         },
         8 => .Gone(exactly_32(body)?),
@@ -169,7 +170,7 @@ pub fn ClientFrame.decode(message: [u8]) -> ClientFrame fails { std.Malformed } 
     let body = message[1..message.len()]
     match message[0] {
         4 | 5 => {
-            if body.len() < (if message[0] == 4 { 34 } else { 36 }) { fail std.Malformed { at: message.len() } }
+            if body.len() < (if message[0] == 4 { 33 } else { 35 }) { fail std.Malformed { at: message.len() } }
             .Packets { to: exactly_32(body[0..32])? }
         },
         9 => .Ping(exactly_8(body)?),

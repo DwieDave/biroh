@@ -481,7 +481,6 @@ priv fn Worker.take_message(mut w: Worker, i: u64, move message: Vec<u8>, h: Hal
     match iroh.ClientFrame.decode(message) catch { std.Malformed { .. } => fail Over {} } {
         .Packets { to } => {
             let .Some(peer) = h.newest(to) else { return }
-            if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, w.guests[i].id)
             let alone = !w.said && w.helped < HELP && message.len() <= SMALL
             w.said = true
