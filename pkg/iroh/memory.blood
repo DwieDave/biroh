@@ -30,7 +30,7 @@ priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStre
 priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool, listen: Vec<std.sys.SocketAddr>, external: Vec<std.sys.SocketAddr>, relays: Vec<str>, proxy: Option<str> }
 
 /// How an endpoint is found and finds others, and its dials that wait for `known`.
-priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
+priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [], counts: Vec<LookupCount> = [] }
 priv struct Sought { conn: Conn, to: EndpointAddr, how: Dial }
 
 struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
@@ -189,6 +189,7 @@ priv fn Network.set_lookups(mut n: Network, at: Binding, lookups: Vec<Lookup>) f
     check_lookups(lookups)?
     n.ends[i].finds.servers = lookups.clone()
     n.ends[i].finds.chosen.retain() { c => lookups.any({ l => l.url == c.0 }) }
+    n.ends[i].finds.counts.retain() { c => c.url == .None || lookups.any({ l => c.url == .Some(l.url.clone()) }) }
 }
 
 priv fn Network.set_published(mut n: Network, at: Binding, url: str, addr: Option<EndpointAddr>) fails { Error } {
@@ -214,6 +215,7 @@ priv fn Network.known(mut n: Network, at: Binding, addr: EndpointAddr, source: s
     let waiting = n.ends[i].finds.seeks.filter({ s => s.to.id == addr.id })
     n.ends[i].finds.seeks.retain() { s => s.to.id != addr.id }
     for s in waiting {
+        n.ends[i].finds.tally(.None, !nobody)
         if nobody { n.tell(s.conn, .Closed { conn: s.conn, why: .Lost { why: "no address for it: nobody knows where it is" } }) } else {
             let there = n.found(i, s.to)
             n.join(i, s.conn, s.to, there, s.how)
@@ -247,6 +249,10 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
     if to.is_nowhere() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
+    for l in n.ends[from].finds.servers.clone() {
+        let named = n.ends.any({ e => e.open && e.addr.id == to.id && e.finds.servers.any({ s => s.url == l.url && (s.publish || e.finds.chosen.any({ c => c.0 == s.url })) }) })
+        n.ends[from].finds.tally(.Some(l.url.clone()), named)
+    }
     let conn = Conn { raw: n.conns.len() * 2 }
     n.conns.push(MemConn { ends: [from, from], open: false, up: false, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
     if n.ends[from].finds.own && known.is_nowhere() {
@@ -313,6 +319,19 @@ priv fn Network.relays(n: Network, at: Binding) -> Vec<RelayStatus> fails { Erro
         all.push(RelayStatus { url: url.clone(), ours, up: ours, took_ns: .None, why: .None })
     }
     all
+}
+
+priv fn Finds.tally(mut f: Finds, url: Option<str>, found: bool) {
+    let k = f.counts.find_index({ c => c.url == url }) ?? f.counts.len()
+    if k == f.counts.len() { f.counts.push(LookupCount { url: url.clone() }) }
+    if found { f.counts[k].found += 1 } else { f.counts[k].failed += 1 }
+}
+
+priv fn Network.lookup_counts(n: Network, at: Binding) -> Vec<LookupCount> fails { Error } {
+    let i = n.end(at)?
+    let whom: Vec<Option<str>> = n.ends[i].finds.servers.map({ l => .Some(l.url.clone()) })
+    if n.ends[i].finds.own { whom.push(.None) }
+    whom.map({ url => if n.ends[i].finds.counts.find_index({ c => c.url == url }) is .Some(k) { n.ends[i].finds.counts[k].clone() } else { LookupCount { url: url.clone() } } })
 }
 
 priv fn Network.counters(n: Network, at: Binding) -> Counters fails { Error } {
@@ -569,6 +588,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn peer(at: Binding, id: EndpointId) -> Option<PeerStatus> fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.peer(at, id)? } }
     /// Only how many connections there were.
     fn counters(at: Binding) -> Counters fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.counters(at)? } }
+    fn lookup_counts(at: Binding) -> Vec<LookupCount> fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.lookup_counts(at)? } }
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close_conn(conn, code, reason)? } }
     fn open(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, false)? } }
     fn open_one_way(conn: Conn) -> Stream fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.open(conn, true)? } }

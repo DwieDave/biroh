@@ -129,6 +129,15 @@ test "a dial waits for the app's own lookup as long as the app wants, and server
         iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x42) }, "mdns")?
         let _ = come_up(mut servers, a, b, [], 50, mut over)?
         assert over == [(unknown, iroh.Close.Lost { why: "no address for it: ${servers[0].url}: no answer; mdns: nobody knows where it is" })]
+        // Three times nothing came of the server. The app was right once and wrong once, and gave no answer once.
+        let app = iroh.LookupCount { url: .None, found: 1, failed: 1 }
+        assert iroh.Endpoint.lookup_counts(a)? == [iroh.LookupCount { url: .Some(servers[0].url.clone()), failed: 3 }, app.clone()]
+        // A server that stays keeps its numbers, and one that goes takes them along.
+        let other = "http://127.0.0.1:1/pkarr"
+        iroh.Endpoint.set_lookups(a, [iroh.Lookup { url: other.clone(), publish: false }, iroh.Lookup { url: servers[0].url.clone(), publish: false }])?
+        assert iroh.Endpoint.lookup_counts(a)? == [iroh.LookupCount { url: .Some(other) }, iroh.LookupCount { url: .Some(servers[0].url.clone()), failed: 3 }, app.clone()]
+        iroh.Endpoint.set_lookups(a, [])?
+        assert iroh.Endpoint.lookup_counts(a)? == [app]
         iroh.Endpoint.close(a)?
         iroh.Endpoint.close(b)?
     } } }

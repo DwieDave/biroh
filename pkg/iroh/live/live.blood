@@ -1772,6 +1772,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn read_qlog(conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read_qlog(conn, mut into)? } }
     fn report(at: iroh.Binding) -> iroh.NetReport fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].report() } }
     fn peer(at: iroh.Binding, id: iroh.EndpointId) -> Option<iroh.PeerStatus> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].peer(id) } }
+    fn lookup_counts(at: iroh.Binding) -> Vec<iroh.LookupCount> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].lookup_counts() } }
     fn counters(at: iroh.Binding) -> iroh.Counters fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].counts } }
     fn connect_with(at: iroh.Binding, to: iroh.EndpointAddr, how: iroh.Dial) -> iroh.Conn fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.connect_with(at, to, how)? } }
     fn add_external(at: iroh.Binding, addr: std.sys.SocketAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_external(addr, true)? } }

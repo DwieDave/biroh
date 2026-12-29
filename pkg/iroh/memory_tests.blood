@@ -345,6 +345,8 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         let _ = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
         assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
 
+        assert Endpoint.lookup_counts(a)? == [LookupCount { url: .None, found: 1 }]
+
         // Nobody knows it, and a dial that is given up hears nothing more.
         Endpoint.known(a, EndpointAddr { id: there.id }, "mdns")?
         let lost = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
@@ -383,6 +385,7 @@ test "lookup servers can be changed, and give away a text" {
         Endpoint.set_lookups(b, [])?
         let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
         assert Endpoint.next(a, 0)? is .Some(.Closed { .. })
+        assert Endpoint.lookup_counts(a)? == [LookupCount { url: .Some(one.url.clone()), failed: 2 }, LookupCount { url: .Some(two.url.clone()), found: 1, failed: 1 }]
         assert (try Endpoint.set_about(b, .Some(std.text.repeat("x", 246)))) is .Err(.Invalid { .. })
         assert (try Endpoint.set_lookups(b, [one.clone(), one.clone()])) is .Err(.Invalid { .. }) && (try Endpoint.set_lookups(b, [Lookup { url: "x" }])) is .Err(.Invalid { .. })
         here.about = .Some(std.text.repeat("x", 246))

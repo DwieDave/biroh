@@ -557,6 +557,9 @@ pub shareable service Endpoint {
     fn frames(_conn: Conn) -> Vec<FrameCount> fails { Error } { fail not_yet() }
     /// What has happened since `bind`.
     fn counters(_at: Binding) -> Counters fails { Error } { fail not_yet() }
+    /// What was said to our dials: one row for each lookup server that we have, and with `own_lookup` a last one for the app. The row of a
+    /// server that `set_lookups` takes away goes with it.
+    fn lookup_counts(_at: Binding) -> Vec<LookupCount> fails { Error } { fail not_yet() }
     /// Appends what was recorded of a connection since the last call, false when there is nothing. The pieces one after another are a file for
     /// qlog's viewers (.sqlog). 4 MiB are kept, so ask often, and once more after `Closed`: the ends of the last 16 connections are kept.
     fn read_qlog(_conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } { fail not_yet() }
