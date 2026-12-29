@@ -1,5 +1,11 @@
 # Changes
 
+## 0.4.0
+
+- **Your app can decide who gets a connection.** With `ask_first` every caller waits until you accept, refuse or ignore it, or make it prove its address first. A few hosts can't shut everybody else out: when all places are taken, the oldest knock of whoever holds the most makes room. [How it works](connections.md#who-may-come-in).
+- **biroh finds a direct path sooner if it opens only after some seconds.** A round that finds none is followed by one more after 5 seconds instead of 60. For a peer that can never be reached directly this costs 18 more packets after each change.
+- **Only a change of your own network gives a peer its early rounds again.** Before, whoever runs your relay could bring that about too.
+
 ## 0.3.7
 
 Change the tags of `iroh` and `iroh.live`; your code can stay as it is, and bquic is still v0.3.4.

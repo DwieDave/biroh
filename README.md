@@ -78,7 +78,8 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 | Datagrams, one-way streams | yes |
 | Notice by itself that the machine changed networks | no, you call `network_changed` |
 | Port mapping at the router, offering our own IPv6 addresses by itself | not yet |
-| 0-RTT, deciding about a caller before the handshake, qlog | not yet |
+| [Decide who may connect](docs/connections.md#who-may-come-in) before the handshake | yes, with `ask_first` |
+| Send before the handshake is over (0-RTT), record connections for qlog | yes, both are off unless you turn them on |
 | Plugging in a lookup of your own, adding relays while bound | not yet; `add_address` and `set_relay` do a part of it |
 | Search in the local network | no |
 

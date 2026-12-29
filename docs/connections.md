@@ -37,6 +37,33 @@ A connection has several paths at once, as in iroh. Both ends exchange their add
 - The connection stays on the relay between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked.
 - We have tried all of this on one machine only, never across real routers.
 
+### How often biroh looks
+
+Whoever dialled looks for a direct path, in rounds.
+
+- A round begins at once when your own addresses or your relay change.
+- It also begins at once when the peer names a new address or the last direct path is lost, but only four times in the life of a connection. After that such a round waits until 5 seconds have passed since the last one. `network_changed` gives the four back.
+- If a round finds no good path, one more follows after 5 seconds, then one every 60 seconds. Good means 10 ms there and back or less.
+- A peer that names more than 64 addresses between two rounds waits a minute for the next.
+
+## Who may come in
+
+With `ask_first` nobody gets a connection before your app says so. Every caller comes as the event `Knocking`, with its protocols and either its address or, through the relay, its id. The relay vouches for that id. The caller itself hasn't proved it yet. Answer with `answer_knock`:
+
+- `Accept` lets it in, with settings and protocols of its own if you like.
+- `Refuse` tells it no at once. `Ignore` tells it nothing.
+- `Retry` makes it prove its address first. It then knocks again, with `proved` set. Each caller can be asked once, through the relay too.
+
+One dial may knock several times, once for each of your addresses and once through the relay. It is enough to accept one.
+
+**Answer soon.** After 10 seconds biroh gives up a knock without a word to the caller, and biroh's own callers have given up by then too. That is too short to ask a person. Let the caller in and ask then, or refuse and call back later.
+
+**When too many wait.** At most `max_waiting` callers wait, 1,024 unless you change it, and together they hold 16 MiB at most. When it is full, the oldest knock of whoever holds the most is refused to make room for somebody who holds less. If nobody holds more than the newcomer, the newcomer is refused. Callers through the relay are sure of half, and so are callers that come directly. Somebody whose address isn't proved pushes nobody out and has to prove it first. Up to 64 of those may wait, so keep `max_waiting` above 64.
+
+**Strangers on an open relay can still fill its half.** Ids cost nothing on a relay that lets in anybody. A stranger with many of them can take every place that is for the relay, and new callers there are refused until you answer or ignore some. Use a relay that asks who comes if that matters to you.
+
+With `give_tokens` a caller that came directly gets two tokens after the handshake. With one of them it needn't prove its address the next time. Each works once, for two weeks at most, and only until your endpoint closes.
+
 ## Finding a peer by its id
 
 With `lookup` set, an endpoint publishes where it is on a server that speaks [pkarr](https://pkarr.org), such as [iroh-dns-server](https://github.com/n0-computer/iroh/tree/main/iroh-dns-server). It signs the record with its key. `connect` then needs only an id. It asks that server, and also a name server if `dns` names a domain.
@@ -96,6 +123,12 @@ For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an 
 - There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
 - `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
 - **Name whom to trust.** iOS has no folder of certificates that OpenSSL could read, so with the defaults every relay and lookup server with https is refused. Set `roots: .Some(iroh.MOZILLA_ROOTS)` or your own list in `iroh.Config`, or the relay's `ca_sha256`. `iroh.Config.n0` does it for you. A proxy that is itself spoken to over TLS always needs the system's roots, so it can't be used there.
+
+## Memory after many callers
+
+An endpoint keeps the room that it once needed for connections open at the same time: 5.8 MB after 256 and 11.5 MB after 800. At most 1,024 can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
+
+On macOS the resident size (RSS) stays near its peak, because the system leaves freed pages with the process. Look at the footprint instead, which `footprint` and `vmmap --summary` show.
 
 ## Other limits
 
