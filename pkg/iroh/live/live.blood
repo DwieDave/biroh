@@ -1048,8 +1048,8 @@ priv fn End.take_note(mut e: End, note: Note, via: u64, mut count: u64, now: u64
             }
             e.start_by(via, now)
         },
-        .Page { reply, took } => if !e.take_page(via, .Ok(reply.clone()), now) { let _ = e.take_survey(via, if reply.status / 100 == 2 { .Ok(took) } else { .Err("HTTP ${reply.status}") }, now) },
-        .Down { why, proxy } => if e.take_page(via, .Err(iroh.tidy(why)), now) || e.take_survey(via, .Err(iroh.tidy(why)), now) { () } else if via == e.home {
+        .Page { reply, took } => if !e.take_portal(via, .Some(reply.clone()), now) && !e.take_page(via, .Ok(reply.clone()), now) { let _ = e.take_survey(via, if reply.status / 100 == 2 { .Ok(took) } else { .Err("HTTP ${reply.status}") }, now) },
+        .Down { why, proxy } => if e.take_portal(via, .None, now) || e.take_page(via, .Err(iroh.tidy(why)), now) || e.take_survey(via, .Err(iroh.tidy(why)), now) { () } else if via == e.home {
             e.look_around()
             let was = e.relay_up
             if was { e.counts.relay_lost += 1 }
@@ -1095,6 +1095,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for d in e.dials { next = std.num.min(next, d.until) }
     next = std.num.min(next, e.lookup_due())
     if e.ours.len() > 1 { next = std.num.min(next, e.survey.due) }
+    if !e.ours.is_empty() { next = std.num.min(next, e.survey.portal.due) }
     for g in e.gauges.view_linear() { if g.quic.next_expiry_ns() is .Some(at) { next = std.num.min(next, at) } }
     if next > now { next - now } else { 0 }
 }

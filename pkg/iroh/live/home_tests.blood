@@ -376,3 +376,78 @@ test "no more than five relays are measured by QUIC, and a round leaves nothing 
         assert most? == 5 && left == 0 && open == 5 && took.all({ ns => ns == SECOND })
     }
 }
+
+/// What an endpoint thinks of whoever answers in the place of its relay's host with `answer`, or with nothing, and what it was asked for. With
+/// `has_udp` it knows its address already.
+priv fn at_portal(host: str, answer: str, has_udp: bool) -> (Portal, str) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let port = std.sys.Net.local_port(door)?
+    let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "https://$host:1/path", token: .Some("secret") }), listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+    e.survey.portal.port = port
+    if has_udp { e.socks[0].seen = .Some(std.sys.SocketAddr.localhost(9)) }
+    let asked = std.bytes.Bytes.new()
+    let r: Option<()> = try at_door(mut e, door, answer, mut asked)
+    let portal = e.survey.portal.clone()
+    end_close(move e, std.sys.Clock.now())
+    if r == .None { fail iroh.Error.Invalid { why: "the door broke" } }
+    (portal, asked.to_str()?)
+}
+
+/// Lets `e` go on until it knows, or has given up, for three seconds at most.
+priv fn at_door(mut e: End, door: std.os.Fd, answer: str, mut asked: std.bytes.Bytes) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
+    let guests: Vec<std.os.Fd> = Vec.new_linear()
+    defer std.Vec.drain_with(move guests) { move g => std.sys.Net.close_quiet(move g) }
+    let (count, answered): (u64, bool) = (0, false)
+    for _ in 0..300 {
+        alone(mut e, 10, mut count)?
+        end_found(mut e, "relay.example", ["127.0.0.1"])
+        if e.survey.portal.captive is .Some(_) || (!asked.is_empty() && e.survey.portal.via == 0) { return }
+        if guests.is_empty_linear() {
+            let came = try std.sys.Net.accept(door)
+            if move came is .Ok(g) {
+                std.sys.Net.set_nonblocking(g, true) ?? ()
+                guests.push_linear(move g)
+            }
+            continue
+        }
+        let _ = std.sys.Net.recv_upto(guests[0], mut asked, 4_096) ?? 0
+        if answered || answer == "" || !(asked.to_str() ?? "").ends_with("\r\n\r\n") { continue }
+        std.sys.Net.send(guests[0], std.bytes.of_str(answer))?
+        answered = true
+    }
+}
+
+test "whoever answers in the place of a relay's host is found out" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let right = "HTTP/1.1 204 No Content\r\nx-iroh-response: response ts_relay.example\r\n\r\n"
+        let (free, asked) = at_portal("relay.example", right, false)?
+        assert free.captive == .Some(false)
+        assert asked.starts_with("GET /generate_204 HTTP/1.1\r\nHost: relay.example") && asked.contains("\r\nX-Iroh-Challenge: ts_relay.example\r\n")
+        // It goes there in the open, so nothing that only the relay may know does.
+        assert !asked.contains("Authorization") && !asked.contains("secret")
+        for wrong in [
+            "HTTP/1.1 302 Found\r\nLocation: http://login.example/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Iroh-Response: response ts_relay.example\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nX-Iroh-Response: response ts_other.example\r\n\r\n",
+            // A page larger than any that is meant for us, and it does not even come.
+            "HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\r\n<html>",
+        ] { assert at_portal("relay.example", wrong, false)?.0.captive == .Some(true) }
+    }
+}
+
+test "without an answer nobody knows, and with UDP or a relay on this machine nobody is asked" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (silent, asked) = at_portal("relay.example", "", false)?
+        assert silent.captive == .None && silent.via == 0 && asked != ""
+        assert at_portal("relay.example", "nonsense\r\n\r\n", false)?.0.captive == .None
+        for (host, has_udp) in [("relay.example", true), ("127.0.0.1", false)] {
+            let (none, nothing) = at_portal(host, "", has_udp)?
+            assert none.captive == .None && nothing == ""
+        }
+    }
+}

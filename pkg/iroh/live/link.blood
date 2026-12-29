@@ -86,6 +86,8 @@ priv linear struct Link {
     /// Set for a single HTTP request instead of a WebSocket: what of it is still to be sent, when the last of it was,
     /// and what came back.
     is_page: bool,
+    /// Its answer's body does not matter.
+    head_only: bool,
     request: std.bytes.Bytes,
     asked_at: u64,
     got: std.bytes.Bytes,
@@ -98,7 +100,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
         stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
-        is_page: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
+        is_page: false, head_only: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
 }
 
@@ -136,10 +138,14 @@ priv fn page_new(server: iroh.Relay, method: str, page: str, body: [u8]) -> Link
 }
 
 /// The answer in `got`, once it is all there. `over`: nothing more will come.
-priv fn page_in(got: [u8], over: bool) -> Option<http.Reply> fails { Broken } {
+priv fn page_in(got: [u8], over: bool, head_only: bool = false) -> Option<http.Reply> fails { Broken } {
     let nonsense = Broken { why: "that is no HTTP answer" }
-    if got.len() > PAGE_MAX { fail nonsense }
     let end = std.bytes.find(got, 0, got.len(), "\r\n\r\n")
+    if head_only && end < got.len() {
+        let head = http.parse_reply_head(got, true) catch { http.BadReply { .. } => fail nonsense }
+        return .Some(http.Reply { status: head.status, headers: head.headers, body: [] })
+    }
+    if got.len() > PAGE_MAX { fail nonsense }
     if end == got.len() { if over { fail nonsense } else { return .None } }
     let head = http.parse_reply_head(got, false) catch { http.BadReply { .. } => fail nonsense }
     if head.framing == .UntilClose && !over { return .None }
@@ -458,7 +464,7 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
         if l.is_page {
             l.got.push_bytes(bytes.view_of())
             // Without a TLS goodbye an answer that ends with the connection may have been cut.
-            if page_in(l.got.view_of(), over && (n > 0 || !l.url.tls))? is .Some(reply) {
+            if page_in(l.got.view_of(), over && (n > 0 || !l.url.tls), l.head_only)? is .Some(reply) {
                 notes.push(.Page { reply, took: now - l.asked_at })
                 return
             }
