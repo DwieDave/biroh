@@ -224,11 +224,12 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         let next = both(a, b, 5_000) { at, e => at == a && (e is .Seek { .. } || e.is_of(again)) }?
         assert next is .Some(.Connected { .. })
 
-        // Nobody knows it.
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id }, "mdns")?
-        let lost = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id }, "x")?
-        assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: there.id }
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id }, "mdns")?
+        // Nobody knows another one, not any more.
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43), direct: there.direct }, "mdns")?
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43) }, "mdns")?
+        let lost = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x43) }, "x")?
+        assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: id_of(0x43) }
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43) }, "mdns")?
         assert wait_for(a, { e => e.is_of(lost) })? == .Closed { conn: lost, why: .Lost { why: "no address for it: nobody knows where it is" } }
         assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
         assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, more_relays: ["nonsense"] }, "x")) is .Err(.Invalid { .. })
@@ -255,7 +256,7 @@ test "lookup servers and the text can be changed while it runs" {
 }
 
 /// What came of a dial: what the app heard, the ports it tried, and what is known of the peer.
-priv struct Sought { events: Vec<iroh.Event>, ports: Vec<u64>, status: Option<iroh.PeerStatus>, counts: iroh.Counters }
+priv struct Sought { events: Vec<iroh.Event>, ports: Vec<u64>, status: Option<iroh.PeerStatus>, counts: iroh.Counters, each: Vec<(u64, u64)> }
 
 /// A dial of the endpoint with seed 0x77 through as many servers as `count`, http://127.0.0.1:1 and so on, that answer one after another.
 priv fn sought(count: u64, said: Vec<(u64, Result<http.Reply, str>)>) -> Sought needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
@@ -269,10 +270,10 @@ priv fn sought(count: u64, said: Vec<(u64, Result<http.Reply, str>)>) -> Sought 
     for (who, reply) in said { let _ = e.take_page(vias.get_cloned(who - 1) ?? 0, reply, 0) }
     let ports: Vec<u64> = []
     for l in e.lines.view_linear() { if l.route is .Direct(a) { ports.push(a.port().to_u64()) } }
-    let (events, status, counts) = (e.events.clone(), e.peer(id_of(0x77)), e.counts)
+    let (events, status, counts, each) = (e.events.clone(), e.peer(id_of(0x77)), e.counts, e.lookup_counts().map({ c => (c.found, c.failed) }))
     end_close(move e, 0)
     let _ = dialled?
-    Sought { events, ports, status, counts }
+    Sought { events, ports, status, counts, each }
 }
 
 priv fn found(record: Vec<u8>) -> Result<http.Reply, str> { .Ok(reply_of(200, record)) }
@@ -289,9 +290,10 @@ test "of several lookup servers one is enough, and only when all have said no th
         // The first good one dials, and the next names more.
         let good = sought(3, [(2, .Err("refused")), (3, found(record_at(0x77, 9, 1, 1, .None)?)), (1, found(record_at(0x77, 8, 2, 2, .None)?))])?
         assert good.events.is_empty() && good.ports == [9, 8] && good.counts.lookups_failed == 0
+        assert good.each == [(1, 0), (0, 1), (1, 0)] && nobody.each == [(0, 1), (0, 1)] && waits.each == [(0, 1), (0, 0)]
         // Who is forged is not dialled.
         let forged = sought(2, [(1, found(record_at(0x42, 666, 1, 9, .None)?)), (2, found(record_at(0x77, 9, 1, 1, .None)?))])?
-        assert forged.events.is_empty() && forged.ports == [9]
+        assert forged.events.is_empty() && forged.ports == [9] && forged.each == [(0, 1), (1, 0)]
     }
 }
 
@@ -484,8 +486,8 @@ priv fn by_a_slow_one(mut s: Pkarr) -> str needs { std.sys.Host, bquic.native.Na
         // One that went is not asked.
         iroh.Endpoint.set_lookups(a, [])?
         let asked = s.askers.len_linear()
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id }, "file")?
-        if !((try iroh.Endpoint.connect(a, iroh.EndpointAddr { id }, "x")) is .Err(.Invalid { .. })) || s.askers.len_linear() != asked { return "still asked" }
+        // Of somebody else, since the one we are connected to needs nobody's answer.
+        if !((try iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x43) }, "x")) is .Err(.Invalid { .. })) || s.askers.len_linear() != asked { return "still asked" }
         ""
     }
 }

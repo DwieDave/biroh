@@ -25,6 +25,9 @@ struct Server {
     told: Told
     /// What the app wants said there, instead of what `l` chooses.
     chosen: Option<iroh.EndpointAddr> = .None
+    /// How often it said where a peer is, and how often not.
+    found: u64 = 0
+    failed: u64 = 0
 }
 
 /// Whether it hears of us.
@@ -34,6 +37,9 @@ priv fn Server.hears(s: Server) -> bool { s.l.publish || s.chosen is .Some(_) }
 struct Finder {
     /// The app looks up peers too.
     own: bool = false
+    /// How often it knew where one is, and how often not.
+    found: u64 = 0
+    failed: u64 = 0
     /// Our own text.
     about: Option<str> = .None
     /// The time in the last record that we made, for whichever server.
@@ -95,6 +101,8 @@ fn End.set_lookups(mut e: End, lookups: Vec<iroh.Lookup>) needs { std.sys.Net } 
         if old.find_index({ o => o.l.url == l.url }) is .Some(k) {
             server.told = old[k].told.clone()
             server.chosen = old[k].chosen.clone()
+            server.found = old[k].found
+            server.failed = old[k].failed
             server.start_or_stop()
         }
         e.servers.push(move server)
@@ -136,6 +144,7 @@ fn End.known(mut e: End, addr: iroh.EndpointAddr, source: str) needs { bquic.nat
     for k in 0..e.seeks.len() {
         if e.seeks[k].peer != addr.id || !e.seeks[k].own { continue }
         e.seeks[k].own = false
+        if nobody { e.finder.failed += 1 } else { e.finder.found += 1 }
         if nobody { e.seeks[k].why.push((source.clone(), "nobody knows where it is")) } else { e.seeks[k].found = true }
         asking.push(e.seeks[k].raw)
     }
@@ -215,14 +224,33 @@ priv fn End.untold(mut e: End, k: u64, why: str, now: u64) {
     if fails == 1 { e.events.push(.LookupFailed { why: if e.servers.len() > 1 { "${e.servers[k].l.url}: $why" } else { why.clone() } }) }
 }
 
+/// Counts an answer of the server at `url`, if we still have that.
+priv fn End.tally(mut e: End, url: str, found: bool) {
+    let .Some(k) = e.servers.find_index({ s => s.l.url == url }) else { return }
+    if found { e.servers[k].found += 1 } else { e.servers[k].failed += 1 }
+}
+
+/// The server at `url` does not help the dial of `seeks[k]`.
+priv fn End.no_help(mut e: End, k: u64, url: str, why: str) {
+    e.tally(url, false)
+    e.seeks[k].why.push((url.clone(), why.clone()))
+}
+
+fn End.lookup_counts(e: End) -> Vec<iroh.LookupCount> {
+    let all = e.servers.map({ s => iroh.LookupCount { url: .Some(s.l.url.clone()), found: s.found, failed: s.failed } })
+    if e.finder.own { all.push(iroh.LookupCount { url: .None, found: e.finder.found, failed: e.finder.failed }) }
+    all
+}
+
 /// Whether an id alone may be enough to find `peer`.
-fn End.can_seek(e: End, peer: iroh.EndpointId) -> bool { !e.servers.is_empty() || e.finder.own || e.finder.said.addr(peer) is .Some(_) }
+fn End.can_seek(e: End, peer: iroh.EndpointId, now: u64) -> bool { !e.servers.is_empty() || e.finder.own || e.finder.said.addr(peer) is .Some(_) || e.recent_ways(peer, now) is .Some(_) }
 
 /// Whether link `raw` speaks to a lookup server for us.
 fn End.is_lookup_page(e: End, raw: u64) -> bool { e.servers.any({ s => s.told.via == raw }) || e.seeks.any({ s => s.pages.any({ p => p.0 == raw }) }) || e.finder.asks.any({ a => a.pages.any({ p => p.0 == raw }) }) }
 
 /// Dials where the peer of dial `raw` is known to be, and asks everybody else who may know.
-fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// `alone`: the app gave no address, so where it was a moment ago counts too.
+fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64, alone: bool = false) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let s = Seek { raw, peer, alpn: alpn.clone(), until: now + TRY_NS }
     for k in 0..e.servers.len() {
         let l = e.servers[k].l.clone()
@@ -238,6 +266,8 @@ fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64) ne
         s.own = true
         e.hint(.Seek { peer })
     }
+    // Last, since the others are asked all the same.
+    if alone && e.recent_ways(peer, now) is .Some(was) { e.add_ways(raw, e.fitting(raw, was, s.open()), alpn, now) ?? () }
     if s.open() == 0 { return }
     e.counts.lookups += 1
     e.seeks.push(move s)
@@ -289,9 +319,9 @@ fn End.take_page(mut e: End, via: u64, got: Result<http.Reply, str>, now: u64) -
     match body {
         .Ok(record) => match try iroh.read_signed(e.seeks[k].peer, record) {
             .Ok(r) => e.widen(k, r, url, now),
-            .Err(_) => e.seeks[k].why.push((url.clone(), "its record is not signed by it")),
+            .Err(_) => e.no_help(k, url, "its record is not signed by it"),
         },
-        .Err(why) => e.seeks[k].why.push((url.clone(), if why == "HTTP 404" { "nobody knows where it is" } else { why.clone() })),
+        .Err(why) => e.no_help(k, url, if why == "HTTP 404" { "nobody knows where it is" } else { why.clone() }),
     }
     e.end_seek(raw)
     true
@@ -300,6 +330,7 @@ fn End.take_page(mut e: End, via: u64, got: Result<http.Reply, str>, now: u64) -
 /// More ways for the dial of `seeks[k]`, by a record or by what a name server has of it.
 priv fn End.widen(mut e: End, k: u64, r: iroh.Record, url: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     e.finder.heard.hear(r, url)
+    e.tally(url, true)
     let (raw, newest, open) = (e.seeks[k].raw, e.seeks[k].newest, e.seeks[k].open())
     let is_newer = newest == .None || r.micros > (newest ?? 0)
     if is_newer { e.seeks[k].newest = .Some(r.micros) }
@@ -336,7 +367,21 @@ priv fn End.end_seek(mut e: End, raw: u64) {
 fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
     let old = std.mem.take(mut e.seeks)
     for s in old {
-        if now < s.until { e.seeks.push(s.clone()) } else {
+        if now >= s.until {
+            for p in s.pages { e.tally(p.1, false) }
+            for l in s.asks { e.tally(l.url, false) }
+        }
+        if now < s.until { e.seeks.push(s.clone()) } else if s.own && e.find(s.raw) == .None {
+            // The servers had their time. The app has as long as it wants, as in iroh, and until then the dial is nothing but this.
+            let on = s.clone()
+            for p in s.pages { on.why.push((p.1.clone(), "no answer")) }
+            for l in s.asks { on.why.push((l.url.clone(), "no answer")) }
+            on.pages = []
+            on.asks = []
+            // Then it looks again whether the dial became a connection by another way.
+            on.until = now + TRY_NS
+            e.seeks.push(move on)
+        } else {
             if !s.found { e.counts.lookups_failed += 1 }
             e.lose_dial(s.raw, "looking up where it is takes too long")
         }
@@ -346,7 +391,7 @@ fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic
         for l in e.seeks[k].asks.clone() {
             if e.finder.asks.any({ a => a.raw == raw && a.url == l.url }) || e.ask(k, l) { continue }
             e.seeks[k].asks.retain() { a => a.url != l.url }
-            e.seeks[k].why.push((l.url.clone(), "there is no name server"))
+            e.no_help(k, l.url, "there is no name server")
         }
     }
     e.finder.asks.retain() { a => a.raw == 0 || e.seeks.any({ s => s.raw == a.raw && s.asks.any({ l => l.url == a.url }) }) }
@@ -358,10 +403,10 @@ fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic
         e.seeks[i].asks.retain() { l => l.url != a.url }
         match a.over {
             // Unsigned, so it has no time and counts as older than any record. That the peer is there it has to prove itself.
-            .Some(.Ok(texts)) => if texts.is_empty() { e.seeks[i].why.push((a.url.clone(), "nobody knows where it is")) } else {
+            .Some(.Ok(texts)) => if texts.is_empty() { e.no_help(i, a.url, "nobody knows where it is") } else {
                 e.widen(i, iroh.Record { addr: iroh.addr_of(e.seeks[i].peer, texts), about: iroh.about_of(texts) }, a.url, now)
             },
-            .Some(.Err(why)) => e.seeks[i].why.push((a.url.clone(), why.clone())),
+            .Some(.Err(why)) => e.no_help(i, a.url, why),
             .None => (),
         }
     }

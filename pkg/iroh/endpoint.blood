@@ -248,7 +248,7 @@ pub struct Config {
     pub max_waiting: u64 = 1_024
     /// More lookup servers, asked and told beside `lookup`.
     pub lookups: Vec<Lookup> = []
-    /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`.
+    /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`, and waits for the answer as long as it takes.
     pub own_lookup: bool = false
     /// Up to 245 bytes that are published beside our address, for whoever looks us up.
     pub about: Option<str> = .None
@@ -394,7 +394,8 @@ pub enum Event {
     Early { conn: Conn, peer: Option<EndpointId>, alpn: str },
     /// Whether the peer took what we sent early. If not, it is sent again by itself. Comes just before `Connected`.
     EarlyOver { conn: Conn, taken: bool },
-    /// With `own_lookup`: where is `peer`? `known` is the answer. There may be several, or none.
+    /// With `own_lookup`: where is `peer`? `known` is the answer, also that nobody knows. There may be several. Until one comes the dial
+    /// waits, however long, and `close_conn` ends it.
     Seek { peer: EndpointId },
 }
 
@@ -471,7 +472,8 @@ pub shareable service Endpoint {
     /// The answer to `LookUp`, as `std.sys.Dns` gives it. None when there is no such name.
     fn found(at: Binding, host: str, addrs: Vec<str>) fails { Error };
     /// Starts to connect, at every address at once. `Connected` or `Closed` follows. `to.relay` may be another than
-    /// ours, but an endpoint without a relay uses none.
+    /// ours, but an endpoint without a relay uses none. An id alone will do for a peer that is looked up, or that there was a
+    /// connection to in the last minute.
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
     /// How a connection that is up is doing.
     fn stats(conn: Conn) -> ConnStats fails { Error };
@@ -554,6 +556,9 @@ pub shareable service Endpoint {
     fn frames(_conn: Conn) -> Vec<FrameCount> fails { Error } { fail not_yet() }
     /// What has happened since `bind`.
     fn counters(_at: Binding) -> Counters fails { Error } { fail not_yet() }
+    /// What was said to our dials: one row for each lookup server that we have, and with `own_lookup` a last one for the app. The row of a
+    /// server that `set_lookups` takes away goes with it.
+    fn lookup_counts(_at: Binding) -> Vec<LookupCount> fails { Error } { fail not_yet() }
     /// Appends what was recorded of a connection since the last call, false when there is nothing. The pieces one after another are a file for
     /// qlog's viewers (.sqlog). 4 MiB are kept, so ask often, and once more after `Closed`: the ends of the last 16 connections are kept.
     fn read_qlog(_conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } { fail not_yet() }

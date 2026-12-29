@@ -117,6 +117,17 @@ pub struct PeerStatus {
     pub about: Option<str> = .None
 }
 
+/// What a lookup server, or the app, said to our dials.
+@derive(Eq, Show)
+pub struct LookupCount {
+    /// The server's URL, or none for the app itself.
+    pub url: Option<str>
+    /// Answers that said where the peer is. A server that is asked by `dns` too answers twice.
+    pub found: u64 = 0
+    /// The other answers, also that nobody knows it, and those that did not come in time.
+    pub failed: u64 = 0
+}
+
 /// How many QUIC frames of one kind went and came. `name` is the RFC's word in small letters, such as `path_acks` or `max_data`.
 @derive(Eq, Show)
 pub struct FrameCount {

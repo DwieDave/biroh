@@ -45,6 +45,9 @@ With `lookup` set, an endpoint publishes where it is on a server that speaks [pk
 - iroh endpoints that use the same server are found, and find ours.
 - The record holds the relay. With `direct` it also holds the IP addresses, the public one among them once it is known.
 - It is published every five minutes, and at once when the relay or the public address changes, after `set_relay` and after `network_changed`.
+- **Your app can look up peers too.** With `own_lookup` a dial by id also asks it, with the event `Seek`, and `known` is the answer. Lookup servers get ten seconds. Your app gets as long as it needs, so a dial to somebody it never answers for waits until you close it.
+- **How well each lookup works** is in `lookup_counts`: how often each server, and your app, said where a peer is, and how often not.
+- **A peer you were just connected to** needs no lookup. For a minute after the last connection, incoming ones too, its id alone also dials the addresses and the relay that the connection used.
 
 Without `lookup` nothing is looked up. There is no search in the local network and none in the BitTorrent DHT.
 

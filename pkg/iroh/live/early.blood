@@ -22,14 +22,14 @@ fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64,
         settings.qlog = e.transport.qlog.clone()
     } else { iroh.check_alpns(how.alpns)? }
     if to.id == e.id { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.is_nowhere() && !e.can_seek(to.id) { fail iroh.Error.Invalid { why: "no address to connect to" } }
+    if to.is_nowhere() && !e.can_seek(to.id, now) { fail iroh.Error.Invalid { why: "no address to connect to" } }
     errdefer e.drop_ways(raw)
     e.counts.dialled += 1
     e.plans.push(Plan { raw, alpns: how.alpns.clone(), transport: settings })
     if how.early && e.take_ticket(to.id, how.alpns) is .Some(t) { e.start_early(t, raw, now)? }
     let alpn = how.alpns[0].clone()
     e.add_ways(raw, to, alpn, now)?
-    e.seek(raw, to.id, alpn, now)
+    e.seek(raw, to.id, alpn, now, to.is_nowhere())
     e.lose_dial(raw, "no way to reach it from here")
     iroh.Conn { raw }
 }
