@@ -797,6 +797,84 @@ test "a peer that names ever more addresses makes us send no faster" {
     }
 }
 
+/// Rounds that `a` begins while `b` names seven addresses one after another, from the `first` on.
+priv fn rounds_for(mut a: End, mut b: End, first: u16, mut count: u64) -> u64
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
+{
+    let (rounds, last): (u64, Option<u64>) = (0, .None)
+    for k in 0..7u16 {
+        if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost(first + k - 1)) }
+        b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(first + k))?
+        alone(mut b, 1, mut count)?
+        alone(mut a, 25, mut count)?
+        if a.lines[0].punch.begun != last && a.lines[0].punch.begun is .Some(_) { rounds += 1 }
+        last = a.lines[0].punch.begun
+    }
+    rounds
+}
+
+/// How many early rounds `a` has had once `b` named so many addresses. Then somebody outside sees `a` at another address: the rounds for as many more,
+/// and how many early ones it has had by then. Last, the same on another network, before `b` names any.
+priv fn early_rounds(mut a: End, mut b: End) -> (u64, u64, u64, u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
+{
+    let count: u64 = 50
+    far_apart(mut a, mut b, mut count)?
+    let _ = rounds_for(mut a, mut b, 20_000, mut count)?
+    let used = a.lines[0].punch.early
+    a.tell_address()
+    let rounds = rounds_for(mut a, mut b, 20_100, mut count)?
+    let then = a.lines[0].punch.early
+    a.network_changed()
+    (used, rounds, then, a.lines[0].punch.early)
+}
+
+test "whoever says that we have another address gets a peer no more early rounds, and only another network does" {
+    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        let (a, b) = two_here()?
+        let got: Option<(u64, u64, u64, u64)> = try early_rounds(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert got == .Some((EARLY_MOST, 1, EARLY_MOST, 0))
+    }
+}
+
+/// How long `a` waits after each of its rounds, none of which finds a good path, in seconds: after three that follow `cause`.
+priv fn round_gaps(mut a: End, cause: str) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+    let (now, all): (u64, Vec<u64>) = (std.sys.Clock.now() + 1_000 * SECOND, [])
+    // What was before has had its rounds.
+    for _ in 0..3 {
+        roam(mut a, 0, now)
+        now += LOOK_NS
+    }
+    match cause {
+        "a name" => a.heard_of(0, now),
+        "an address of ours" => a.look_again(),
+        _ => (),
+    }
+    for _ in 0..3 {
+        roam(mut a, 0, now)
+        all.push((a.lines[0].punch.at - now) / SECOND)
+        now = a.lines[0].punch.at
+    }
+    all
+}
+
+test "a round that finds no good path is followed by one more after 5 s, once for each cause" {
+    for (cause, want) in [("a name", [5u64, 60, 60]), ("an address of ours", [5, 60, 60]), ("nothing", [60, 60, 60])] {
+        provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+            let (a, b) = two_here()?
+            let count: u64 = 50
+            let met = try far_apart(mut a, mut b, mut count)
+            let got = round_gaps(mut a, cause)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            assert met.is_ok()
+            assert got == want
+        }
+    }
+}
+
 /// Whether `a` asks an address of `b`'s as soon as it hears of it, though its round has long been under way.
 priv fn asked_at_once(mut a: End, mut b: End) -> bool
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }

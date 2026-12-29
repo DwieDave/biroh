@@ -258,6 +258,9 @@ pub struct Config {
     pub external: Vec<std.sys.SocketAddr> = []
     /// Notices by itself when this machine changes networks, and does what `network_changed` does.
     pub watch_network: bool = true
+    /// The URL of an HTTP proxy, `http://login:password@host:port`, for every relay and lookup server that names none of its own, and
+    /// for the relays of peers. `iroh.live.proxy_from_env` finds the environment's. Direct paths and name servers go past it.
+    pub proxy: Option<str> = .None
     /// Asks the router to let others in (PCP, NAT-PMP, UPnP).
     pub port_mapping: bool = false
     /// Records every connection for `read_qlog`. Whoever reads that learns the addresses of both sides, the connection ids, why it ended and
@@ -306,9 +309,10 @@ pub fn Config.check(c: Config) fails { Error } {
     if c.first_packet < 1_200 || c.first_packet > c.max_packet { fail .Invalid { why: "first_packet must be 1200 to max_packet" } }
     if c.relay is .Some(r) {
         if !c.relays.is_empty() { fail .Invalid { why: "either one relay or several to choose from" } }
-        let _ = r.check()?
+        let _ = r.by(c.proxy)?.check()?
     }
-    for r in c.relays { let _ = r.check()? }
+    for r in c.relays { let _ = r.by(c.proxy)?.check()? }
+    if c.proxy is .Some(url) { let _ = Proxy.through(url, "http://127.0.0.1")? }
     for a in c.external { check_external(a)? }
 }
 

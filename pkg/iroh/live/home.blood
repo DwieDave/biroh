@@ -297,7 +297,8 @@ priv fn End.place_of(e: End, text: str) -> Option<u64> { e.ours.find_index({ r =
 
 /// One more relay to choose from. With the URL of one that is there already it takes that one's place: a connection to it goes on,
 /// and the next one to it is made with the new settings.
-fn End.add_relay(mut e: End, relay: iroh.Relay, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+fn End.add_relay(mut e: End, named: iroh.Relay, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let relay = named.by(e.proxy)?
     let text = relay.check()?.canonical()
     e.wake()
     if e.place_of(text) is .Some(i) {

@@ -27,7 +27,7 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
 priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2], ask: Option<Ask> = .None, given_up: bool = false }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool, listen: Vec<std.sys.SocketAddr>, external: Vec<std.sys.SocketAddr>, relays: Vec<str> }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool, listen: Vec<std.sys.SocketAddr>, external: Vec<std.sys.SocketAddr>, relays: Vec<str>, proxy: Option<str> }
 
 /// How an endpoint is found and finds others, and its dials that wait for `known`.
 priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
@@ -93,13 +93,13 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     let relays: Vec<str> = if relay is .Some(r) && config.relays.is_empty() { [r.clone()] } else { [] }
     for r in config.relays { relays.push(r.url.clone()) }
     let external = externals(config.external)?
-    n.ends.push(MemEnd { relays, listen: direct.clone(), external: external.clone(), addr: EndpointAddr { id, relay, direct: with_external(external, direct) }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
+    n.ends.push(MemEnd { relays, proxy: config.proxy.clone(), listen: direct.clone(), external: external.clone(), addr: EndpointAddr { id, relay, direct: with_external(external, direct) }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
     Binding { raw: n.ends.len() - 1 }
 }
 
 priv fn Network.set_relay(mut n: Network, at: Binding, relay: Option<Relay>) fails { Error } {
     let i = n.end(at)?
-    if relay is .Some(r) { let _ = r.check()? }
+    if relay is .Some(r) { let _ = r.by(n.ends[i].proxy)?.check()? }
     n.ends[i].relays = if relay is .Some(r) { [r.url.clone()] } else { [] }
     n.ends[i].addr.relay = url_of(relay)
     let addr = n.ends[i].addr.clone()
@@ -139,7 +139,7 @@ priv fn Network.settle(mut n: Network, i: u64) {
 
 priv fn Network.add_relay(mut n: Network, at: Binding, relay: Relay) fails { Error } {
     let i = n.end(at)?
-    let text = relay.check()?.canonical()
+    let text = relay.by(n.ends[i].proxy)?.check()?.canonical()
     if n.ends[i].relays.any({ r => is_url(r, text) }) { return }
     n.ends[i].relays.push(relay.url.clone())
     n.settle(i)

@@ -373,6 +373,9 @@ pub linear struct RelayServer {
     priv bell: std.sys.Waker,
     /// The clients that `Admission` has not decided about.
     priv undecided: Vec<u64>,
+    priv settings: RelaySettings,
+    /// The turn of `settings` up to which it has taken what is new.
+    priv seen: u64,
     priv numbers: Meter,
     /// Not in `numbers` yet.
     priv tally: RelayCounts,
@@ -403,12 +406,10 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
 {
     let here = config.listen.text()
     if config.cert is .None && !here.starts_with("127.") && !here.starts_with("[::1]") { fail iroh.Error.Invalid { why: "a relay without a certificate serves this machine only" } }
-    if config.rate is .Some(r) && (r.bytes_per_second < 10 || r.burst == .Some(0)) { fail iroh.Error.Invalid { why: "a rate of at least 10 bytes a second, and a burst of at least one" } }
+    check_rate(config.rate)?
     let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
     errdefer std.Vec.drain_with(move tls) { move t => t.close() }
-    if config.cert is .Some(c) {
-        tls.push_linear(bquic.ServerTlsCtx.new(bquic.ServerConfig { cert_pem: c.chain.clone(), key_pem: c.key.clone(), alpn: ["http/1.1"] }) catch { e => fail of_quic(e) })
-    }
+    if config.cert is .Some(c) { tls.push_linear(tls_of(c)?) }
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let listener = std.sys.Net.listen(config.listen, std.sys.ListenOptions {}) catch { e => fail io(e) }
@@ -417,10 +418,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     let addr = config.listen.with_port(std.sys.Net.local_port(listener) catch { e => fail io(e) })
     let reading = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, reading) catch { e => fail io(e) }
-    let urls: Vec<iroh.RelayUrl> = []
-    for url in config.urls { urls.push(iroh.RelayUrl.parse(url)?) }
-    if urls.is_empty() && (here.starts_with("0.0.0.0:") || here.starts_with("[::]:")) { fail iroh.Error.Invalid { why: "a relay on every address needs a URL that clients know it by" } }
-    if urls.is_empty() { urls.push(iroh.RelayUrl.parse("${if config.cert is .None { "http" } else { "https" }}://${addr.text()}")?) }
+    let urls = urls_of(config.urls, addr, config.cert is .Some(_))?
     let who = std.SecureMap.new<Vec<u8>, Vec<u64>>() catch { e => fail io(e) }
     let reflectors: Vec<Reflector> = Vec.new_linear()
     errdefer std.Vec.drain_with(move reflectors) { move r => r.close() }
@@ -430,7 +428,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     }
     let bell = poller.waker(std.sys.Token { raw: BELL }) catch { e => fail io(e) }
     RelayServer {
-        addr, bell: move bell, undecided: [], urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, numbers: Meter.new(), tally: RelayCounts {}, listener: move listener, listening: true,
+        addr, bell: move bell, undecided: [], urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, settings: RelaySettings.new(addr, config.cert is .Some(_)), seen: 0, numbers: Meter.new(), tally: RelayCounts {}, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
         fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
@@ -450,6 +448,7 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
     let wait = if !s.fresh.is_empty() { 0 } else if s.guests.is_empty_linear() && s.listening { timeout_ms } else { std.num.min(timeout_ms, 1_000) }
     let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(s.pauses.wait(wait * MILLI))) catch { e => fail io(e) }
     let now = std.sys.Clock.now()
+    s.take_news(now)
     s.pauses.end(mut s.guests, s.at, mut s.poller, now)
     let speaking: Vec<u64> = []
     let (knocks, rings) = (false, false)
@@ -482,6 +481,9 @@ pub fn RelayServer.waker(s: RelayServer) -> std.sys.Waker { s.bell.share() }
 /// Its numbers. Whoever asks for them closes them.
 pub fn RelayServer.meter(s: RelayServer) -> Meter { Meter { rows: s.numbers.rows.share() } }
 
+/// What of it can change while it runs. Whoever asks for them closes them.
+pub fn RelayServer.settings(s: RelayServer) -> RelaySettings { s.settings.share() }
+
 /// Ends every connection of an endpoint that may no longer be here, or only number `one` of them. With `run` that is up to `Admission.stays`.
 pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId, one: Option<u64> = .None) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     for n in s.who.get_cloned(key_of(id.to_bytes())) ?? [] {
@@ -490,10 +492,11 @@ pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId, one: Opti
 }
 
 pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
-    let RelayServer { listener, poller, tls, reflectors, guests, numbers, bell, .. } = move s
+    let RelayServer { listener, poller, tls, reflectors, guests, numbers, settings, bell, .. } = move s
     bell.release()
     std.Vec.drain_with(move guests) { move g => let_go(move g, numbers) }
     numbers.close()
+    settings.close()
     std.Vec.drain_with(move reflectors) { move r => r.close() }
     std.Vec.drain_with(move tls) { move t => t.close() }
     std.sys.Net.close_quiet(move listener)
