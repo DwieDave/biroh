@@ -241,6 +241,7 @@ pub enum Event {
     /// The connection is over, or never came up. Its handles are dead, but for one thing: if the peer ended it, or it was lost, what had
     /// arrived of streams and messages can still be read, to its end. After that, after a minute without a read, or with
     /// `stop` or `close_conn`, it is gone. What an endpoint keeps of all such connections is bounded: the oldest goes first.
+    /// The newest always stays, with no more than its own windows let it hold before.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
     Moved { conn: Conn, direct: Option<std.sys.SocketAddr> },
