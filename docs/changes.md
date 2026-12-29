@@ -35,6 +35,8 @@ What a program may have to change:
 - In `iroh.wait` a stream that was cut gives what arrived and then fails with `Closed` and the reason. One that was finished ends like any other, and one that was reset fails with `Reset`.
 - Whoever runs our tests: without iroh's program the tests against iroh now fail. `blood test --skip-tag iroh` leaves them out, see [testing](testing.md).
 
+0.3.2 and 0.3.1 or 0.3.0 can call each other. We tried that directly and over each other's relay, but not a move from the relay to a direct path.
+
 Known:
 
 - **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
