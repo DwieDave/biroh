@@ -301,8 +301,8 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
             return
         }
         l.turn = 0
-        // 1, 2, 4, 8, 16, then 30 seconds.
-        l.due = now + (if l.fails < 5 { SECOND << l.fails } else { 30 * SECOND })
+        // 1, 2, 4, 8, 16, then 30 seconds, each up to a fifth less or more, so that not everybody whom a relay lost is back at once.
+        l.due = now + vary(if l.fails < 5 { SECOND << l.fails } else { 30 * SECOND }, (link_mask(mut l) ?? [128; 4])[0])
         l.fails += 1
         if broken.why == iroh.OUSTED {
             if now >= l.since + CALM_NS { l.ousted = 0 }
