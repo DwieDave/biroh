@@ -1382,7 +1382,8 @@ priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bqui
     let poller = b.poller.share()
     std.sync.Shared.with_mutex(poller) { mut p => End.tend(mut b, mut p, mut count, std.sys.Clock.now()) }
     poller_release(move poller)
-    alone(mut b, 50, mut count)?
+    // One call returns at the first event, which may be one from before.
+    for _ in 0..20 { if !b.lines.is_empty_linear() { alone(mut b, 50, mut count)? } }
     if b.lines.is_empty_linear() { "" } else { "the goodbye is lost" }
 }
 
