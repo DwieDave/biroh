@@ -486,6 +486,66 @@ test "requests for other pages are answered by who admits, and who may not stay 
     }
 }
 
+/// Who came and has not left.
+priv struct Present { up: Map<u64, iroh.EndpointId>, came: u64, left: u64, wrong: u64 }
+
+/// Lets in everybody but 9, and answers with how many came, how many left, and how often it was told what cannot be.
+layer Attendance: Admission {
+    let state: std.sync.Shared<std.sync.Mutex<Present>> = std.sync.Shared.new_mutex<Present>(Present { up: Map.new(), came: 0, left: 0, wrong: 0 })
+    defer unwarp_present(move state)
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } { if id == id_of(9) { fail Refused { why: "not you" } } }
+    fn came(id: iroh.EndpointId, n: u64) {
+        std.sync.Shared.with_mutex(state) { mut p =>
+            if p.up.contains(n) { p.wrong += 1 }
+            p.up.insert(n, id)
+            p.came += 1
+        }
+    }
+    fn left(id: iroh.EndpointId, n: u64) {
+        std.sync.Shared.with_mutex(state) { mut p =>
+            if p.up.remove(n) != .Some(id) { p.wrong += 1 }
+            p.left += 1
+        }
+    }
+    fn answer(ask: Ask) -> Option<Reply> { .Some(Reply { status: "200 OK", json: std.sync.Shared.with_mutex(state) { mut p => "${p.came} ${p.left} ${p.wrong}" } }) }
+}
+
+priv fn unwarp_present(move state: std.sync.Shared<std.sync.Mutex<Present>>) { std.sync.Shared.release_mutex<Present>(move state) }
+
+/// What `Attendance` has counted.
+fn counted() -> str needs { Admission } {
+    let .Some(ask) = Ask.read("GET /x HTTP/1.1\r\nHost: x\r\n\r\n") else { return "" }
+    if Admission.answer(ask) is .Some(r) { r.json } else { "" }
+}
+
+/// What `Attendance` has counted at each point of a relay's life: six are in, one is refused, one more of an endpoint that has four, all of that
+/// one are sent away.
+priv fn comings() -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, bquic.native.Native, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound } {
+    let relay = RelayServer.bind(plain())?
+    defer relay.close()
+    let all = guests(mut relay, [1, 1, 1, 1, 2, 3], .None)?
+    defer raw_close_all(move all)
+    let (seen, at): (Vec<str>, std.sys.SocketAddr) = ([counted()], relay.addr)
+    for (seed, over) in [(9u8, 6u64), (1, 0)] {
+        all.push_linear(raw_at(at, "http://${at.text()}", .None)?)
+        run(mut relay, mut all)?
+        all[all.len_linear() - 1].log_in(seed, "http://${at.text()}")?
+        if !until(mut relay, mut all, { _, all => all[over].over })? { seen.push("still here") }
+        seen.push(counted())
+    }
+    relay.disconnect(id_of(1))
+    seen.push(counted())
+    seen
+}
+
+test "who admits hears once of every connection that comes, and once that it left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Attendance } {
+        assert comings()? == ["6 0 0", "6 0 0", "7 1 0", "7 5 0"]
+        // The relay is closed.
+        assert counted() == "7 7 0"
+    }
+}
+
 /// Everybody may stay, and every answer says how often that was asked.
 layer Asked: Admission {
     let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
@@ -512,7 +572,7 @@ test "a request does not make the relay look at all its clients" {
 }
 
 test "only a relay with a certificate serves other machines" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .None) } {
         let open = try RelayServer.bind(RelayServerConfig { listen: std.sys.SocketAddr.unspecified(0) })
         match move open {
             .Ok(relay) => {
@@ -886,7 +946,7 @@ test "a client may say so much a second, however large its pieces are" {
 }
 
 test "a rate that lets nobody say anything is refused" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .None) } {
         for rate in [Rate { bytes_per_second: 9 }, Rate { bytes_per_second: 100, burst: .Some(0) }] {
             let config = plain()
             config.rate = .Some(rate)

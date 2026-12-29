@@ -2,11 +2,12 @@
 namespace iroh.live
 
 /// A relay with `threads` workers, or by `step` with none, until its task is cancelled. Says where it is.
-priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>, rate: Option<Rate> = .None)
+priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>, rate: Option<Rate> = .None, max_clients: u64 = 1_024)
     needs { std.sys.Fs, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
     let config = if tls { https() } else { plain() }
     config.rate = rate
+    config.max_clients = max_clients
     let relay = RelayServer.bind(config)?
     defer relay.close()
     let _ = there.send(relay.addr)
@@ -252,7 +253,7 @@ test "hundreds come and go while others talk, and those lose nothing" {
 }
 
 test "senders race those who leave, and nothing is left of them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
         let h = Hall.new(3, 262_144, 1_024)?
         defer h.close()
         let (id, other) = (id_of(1).to_bytes(), id_of(2).to_bytes())
@@ -276,7 +277,7 @@ test "senders race those who leave, and nothing is left of them" {
 }
 
 test "workers that come to nothing cannot be buried in logins" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .None) } {
         // Two workers that never run.
         let h = Hall.new(2, 262_144, 8)?
         defer h.close()
@@ -299,7 +300,7 @@ priv fn waits(h: Hall, n: u64) -> (u64, u64) { h.desks[0].with { mut d => (if d.
 priv fn lay_much(h: Hall, to: Seat) { for _ in 0..3_000 { h.post(to, http.WS_OPCODE_BINARY, [7u8; 1_000]) } }
 
 test "what waits for a late worker is bounded for each client and for all together" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .None) } {
         // A worker that never runs, and a hundred clients.
         let h = Hall.new(1, 262_144, 100)?
         defer h.close()
@@ -387,7 +388,7 @@ test "small packets alone and many at once stay in order, whoever sends them" {
 }
 
 /// Puts a client at one of two workers that a test runs by hand, and gives the far end of its connection.
-priv fn seat_by_hand(h: Hall, listener: std.os.Fd, n: u64) -> std.os.Fd needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+priv fn seat_by_hand(h: Hall, listener: std.os.Fd, n: u64) -> std.os.Fd needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Admission } fails { iroh.Error, std.sys.IoError, std.NotFound } {
     let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
     errdefer std.sys.Net.close_quiet(move far)
     let fd = std.sys.Net.accept(listener)?
@@ -542,5 +543,43 @@ test "a client over its rate is slowed down, by step and with threads, in small 
                 assert all[2].news().filter({ f => f == iroh.RelayFrame.RateLimited }).is_empty()
             }
         }
+    }
+}
+
+test "with several threads, too, who admits hears once of every connection that comes, and once that it left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Attendance } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        scope {
+            let work = fork { crew_at(3, false, there)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let all = crew_guests(at, false, [1, 1, 1, 1, 2, 3])?
+            defer raw_close_all(move all)
+            assert counted() == "6 0 0"
+            all.push_linear(raw_at(at, "http://${at.text()}", .None)?)
+            assert all_settled(mut all)
+            all[6].log_in(1, "http://${at.text()}")?
+            assert all_until(mut all) { all => all[0].over }
+            assert counted() == "7 1 0"
+            // Many that leave without a word, some before their thread has seen them.
+            assert come_and_go(at, 4, 1, 40)?
+        }
+        // The relay has ended with some still there.
+        assert counted() == "47 47 0"
+        // For whom there is no place, that one never came.
+        scope {
+            let work = fork { crew_at(2, false, there, .None, 1)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let all = crew_guests(at, false, [1])?
+            defer raw_close_all(move all)
+            all.push_linear(raw_at(at, "http://${at.text()}", .None)?)
+            assert all_settled(mut all)
+            all[1].log_in(2, "http://${at.text()}")?
+            assert all_until(mut all) { all => all[1].over }
+            assert counted() == "48 47 0"
+        }
+        assert counted() == "48 48 0"
     }
 }
