@@ -575,6 +575,38 @@ test "a relay that only restarts keeps its connections, and nobody goes to anoth
     } } }
 }
 
+/// The first relay takes whoever comes and says nothing, for `silent` seconds or for good. Whether what the caller says when that begins is heard
+/// within 27 seconds, and whether the caller is at the second relay then.
+priv fn past_silence(silent: Option<u64>) -> (bool, bool) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, Warp, iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let relays: Vec<RelayServer> = Vec.new_linear()
+    defer std.Vec.drain_with(move relays) { move r => r.close() }
+    for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+    let two = url_of(relays[1])
+    let p = at_first(mut relays, 30_000)?
+    defer iroh.Endpoint.close(p.a) ?? ()
+    defer iroh.Endpoint.close(p.b) ?? ()
+    // Nobody steps those.
+    let aside: Vec<RelayServer> = Vec.new_linear()
+    defer std.Vec.drain_with(move aside) { move r => r.close() }
+    let last = relays.pop_linear()?
+    aside.push_linear(std.mem.replace(mut relays[0], move last))
+    iroh.Endpoint.add_relay(p.b, iroh.Relay { url: two })?
+    let closed: u64 = 0
+    say(p.ours, "still here")?
+    let heard = arrives(mut relays, [p.a, p.b], p.theirs, "still here", silent ?? 27, mut closed)?
+    if silent is .Some(s) {
+        relays.push_linear(aside.pop_linear()?)
+        heard = arrives(mut relays, [p.a, p.b], p.theirs, "still here", 27 - s, mut closed)?
+    }
+    (heard && closed == 0, inside(relays[0], 0x33) == 1)
+}
+
+test "a connection goes on through the next relay when its relay falls silent, but not when that is back soon" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        assert past_silence(.None)? == (true, true) && past_silence(.Some(15))? == (true, false)
+    } } }
+}
+
 test "with all its relays gone a connection ends once, when its time is up, and they are dialled ever more slowly" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
         let relays: Vec<RelayServer> = Vec.new_linear()

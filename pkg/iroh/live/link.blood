@@ -281,8 +281,14 @@ priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { bquic.nativ
     Vec.drain_with(move wire) { move w => w.close() }
 }
 
-/// Broken, and dialling it again has failed, too.
-fn link_gone(l: Link) -> bool { l.stage != .Ready && l.fails > 1 && !l.is_page }
+/// Broken, and dialling it again has failed, too, or meets silence: that alone could take until the time of its connections is up.
+fn link_gone(l: Link, now: u64) -> bool { l.stage != .Ready && !l.is_page && (l.fails > 1 || (l.fails == 1 && l.stage != .Waiting && now >= l.heard + NEXT_NS)) }
+
+/// When it has something to do although nobody says anything.
+fn link_due(l: Link, now: u64) -> u64 {
+    if l.stage != .Ready { return if l.fails == 1 && now < l.heard + NEXT_NS { std.num.min(l.due, l.heard + NEXT_NS) } else { l.due } }
+    if l.doubt is .Asked { until } { until } else { l.heard + PING_NS }
+}
 
 /// Does what can be done now.
 priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [bquic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)

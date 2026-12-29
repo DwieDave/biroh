@@ -59,11 +59,11 @@ priv fn keep_relays(mut had: Vec<str>, of: iroh.EndpointAddr) { for url in of.re
 ///
 /// A relay that has us counts, even if the peer is not there.
 fn End.change_relays(mut e: End, now: u64) needs { bquic.native.Native } {
-    if !e.links.view_linear().any({ l => link_gone(l) }) { return }
+    if !e.links.view_linear().any({ l => link_gone(l, now) }) { return }
     for i in 0..e.lines.len_linear() {
         if !e.lines[i].up || e.lines[i].relays.is_empty() { continue }
         let .Some(old) = e.link(e.lines[i].via) else { continue }
-        if !link_gone(e.links[old]) { continue }
+        if !link_gone(e.links[old], now) { continue }
         e.links[old].spare = true
         for url in e.lines[i].relays.clone() {
             let .Some(k) = e.link(e.link_to(url, now) ?? 0) else { continue }
