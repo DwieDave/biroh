@@ -13,7 +13,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/bquic-here.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 git clone -q --no-checkout "$url" "$work/bquic"
 git -C "$work/bquic" archive "$commit" pkg/bquic | tar -x
-for manifest in pkg/iroh/live/package.blood pkg/iroh/speed/package.blood; do
+for manifest in pkg/iroh/live/package.blood pkg/iroh/speed/package.blood examples/ios/package.blood; do
     sed "s#source: \.Git { url: \"$url\"[^}]*}, ##" "$manifest" > "$work/new"
     cat "$work/new" > "$manifest"
 done
