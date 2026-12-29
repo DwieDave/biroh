@@ -87,6 +87,8 @@ priv linear struct Line {
     wide: Option<Vec<std.sys.SocketAddr>> = .None,
     /// Streams that the app was told to read and has not read empty since.
     unread: Set<u64> = Set.new(),
+    /// Dialling side: the relays of the peer that the app or a lookup named, for when that of `via` stays away.
+    relays: Vec<str> = [],
 }
 
 /// A socket for one address alone, or none if there could be none. `stale`: made before the machine's network changed.
@@ -846,6 +848,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 e.lines[i].peer = .Some(peer)
                 e.lines[i].up = true
                 if e.lines[i].incoming && e.lines[i].route is .Direct(far) && e.has_choice(far) { e.keep_fit(far, e.lines[i].near) }
+                if !e.lines[i].incoming && e.plan(e.lines[i].raw) is .Some(p) { e.lines[i].relays = p.relays.clone() }
                 if !e.lines[i].incoming { e.lines[i].punch.at = now }
                 if e.lines[i].incoming { e.counts.accepted += 1 }
                 if e.lines[i].incoming { e.give_tokens(i, now) }
@@ -1094,6 +1097,7 @@ priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, n
         let via = e.links[k].raw
         for note in notes { e.take_note(note, via, mut count, now) }
     }
+    e.change_relays(now)
     e.claim_names()
     e.tell_twin(now)
 }

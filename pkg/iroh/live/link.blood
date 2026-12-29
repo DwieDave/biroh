@@ -87,6 +87,8 @@ priv linear struct Link {
     homes: Vec<std.sys.SocketAddr>,
     /// Nobody wants it any more, but it is not forgotten before `due`, so that naming it again does not get around the pause.
     pausing: bool,
+    /// A connection has turned to or from it because a relay of its peer was gone.
+    spare: bool = false,
     /// The name is being looked up. / `homes` is the answer, and no try has used it yet.
     asked: bool,
     named: bool,
@@ -278,6 +280,9 @@ priv fn link_close(move l: Link, mut poller: std.sys.Poller) needs { bquic.nativ
     if move fd is .Some(left) { std.sys.Net.close_quiet(move left) }
     Vec.drain_with(move wire) { move w => w.close() }
 }
+
+/// Broken, and dialling it again has failed, too.
+fn link_gone(l: Link) -> bool { l.stage != .Ready && l.fails > 1 && !l.is_page }
 
 /// Does what can be done now.
 priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, trusted: [bquic.ClientTlsCtx], now: u64, mut notes: Vec<Note>)
