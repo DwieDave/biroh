@@ -13,7 +13,8 @@
 //!
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
-//! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone.
+//! --pkarr URL and --dns ADDR name the lookup servers of `serve` and `connect`. Then `connect` goes by the id alone, and prints "about TEXT" if
+//! the peer publishes one. `serve --about TEXT` does.
 //!
 //! To "open N" and "export LABEL CONTEXT LEN" on a stream `serve` has an answer of its own, see `asked`.
 //!
@@ -208,6 +209,9 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
         (None, None)
     };
     let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), both).await?;
+    if let Some(about) = value("--about") {
+        ep.set_user_data_for_address_lookup(Some(about.parse()?));
+    }
     println!("id {}", ep.id());
     if let Some(url) = &url {
         println!("relay {url}");
@@ -272,6 +276,16 @@ async fn connect(id: EndpointId, addr: Option<SocketAddr>, relay: Option<RelayUr
     }
     let conn = ep.connect(to.clone(), ALPN).await?;
     println!("connected {}", conn.remote_id());
+    if value("--pkarr").is_some() || value("--dns").is_some() {
+        // What it publishes beside its address.
+        let mut found = std::pin::pin!(ep.address_lookup()?.resolve(id));
+        while let Some(Ok(item)) = found.next().await {
+            if let Some(about) = item.ok().and_then(|i| i.user_data()) {
+                println!("about {about}");
+                break;
+            }
+        }
+    }
     echo(&conn, b"hello from rust").await?;
     if std::env::args().any(|a| a == "--more") {
         one_way(&conn, b"news from rust").await?;
