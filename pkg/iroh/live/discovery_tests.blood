@@ -54,6 +54,20 @@ test "each socket learns its address by QUIC, by a pinned CA or by roots of our 
     }
 }
 
+test "whoever tells us our address does not set the pace at which everybody hears of it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let now = std.sys.Clock.now()
+        // Another one every 10 ms.
+        for k in 0..601u64 { e.saw(0, std.sys.SocketAddr.localhost((20_000 + k).to_u16()), now + k * 10_000_000) }
+        let told = e.events.filter({ x => x is .Address(_) }).len()
+        end_close(move e, now)
+        assert told == 2
+    }
+}
+
 test "nobody without the right certificate tells us an address" {
     provide { std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?

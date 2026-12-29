@@ -24,6 +24,11 @@ priv const AGAIN_NS: u64 = 30 * SECOND
 /// The same with a peer that can have several paths, until one takes at most `GOOD_NS` there and back. All as in iroh.
 priv const LOOK_NS: u64 = 60 * SECOND
 priv const GOOD_NS: u64 = 10 * MILLI
+/// From one of its rounds to the next, whatever the peer does: it names the addresses that a round asks, and may name others at
+/// any time. An address that comes while a round is under way joins it.
+const LEAST_NS: u64 = 5 * SECOND
+/// A peer that names more addresses than this between two rounds waits for `LOOK_NS`. QUIC keeps 32 at a time.
+priv const NAMED_MOST: u64 = 64
 /// A path has to be so much faster than the one in use to take its place, and IPv6 gets a start.
 priv const BETTER_NS: u64 = 5 * MILLI
 priv const V6_NS: u64 = 3 * MILLI
@@ -52,6 +57,10 @@ priv struct Punch {
     trusted: bool,
     /// With several paths: the addresses that QUIC knows of us.
     said: Vec<std.sys.SocketAddr>,
+    /// When the last round began or is to begin, if one did since our own addresses changed, and how many addresses the peer
+    /// named since. With offers: the same of the last attempt.
+    begun: Option<u64>,
+    named: u64,
     /// An address of the peer's that has proved to be right. For the accepting side: where its packets come from.
     known: Option<std.sys.SocketAddr>,
 }
@@ -62,7 +71,7 @@ priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh
     for i in 0..32 { secret[i] = r[i] }
     Punch {
         key: iroh.ProbeKey { tag: std.bytes.load_u64_be(r, 32), secret }, theirs: .None, at: NEVER, offers: OFFERS, rounds: 0,
-        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming, said: [], known: .None,
+        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming, said: [], begun: .None, named: 0, known: .None,
     }
 }
 
@@ -153,10 +162,18 @@ priv fn take_offer(mut e: End, i: u64, message: [u8], now: u64) -> bool {
     } else {
         e.lines[i].punch.offers = 0
         e.lines[i].punch.heard = now
-        if e.lines[i].route == .Relayed && !e.lines[i].punch.moving { e.lines[i].punch.rounds = ROUNDS }
         if !e.lines[i].punch.moving { e.lines[i].punch.at = now }
+        if e.lines[i].route == .Relayed && !e.lines[i].punch.moving { e.plan_rounds(i, now) }
     }
     true
+}
+
+/// Has line `i` ask every address of the peer's offer. If it did so just now, it waits; an attempt under way takes the new ones in.
+priv fn End.plan_rounds(mut e: End, i: u64, now: u64) {
+    if e.lines[i].punch.rounds > 0 { return }
+    let from = std.num.max(now, e.next_look(i))
+    e.lines[i].punch.begun = .Some(from)
+    e.lines[i].punch.rounds = ROUNDS
 }
 
 priv fn probe(mut e: End, i: u64, to: std.sys.SocketAddr) needs { std.sys.Net } {
@@ -234,8 +251,9 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         if e.lines[i].punch.owed && e.lines[i].punch.trusted {
             e.lines[i].punch.owed = false
             send_offer(mut e, i)
-            e.lines[i].punch.rounds = if e.lines[i].route == .Relayed { ROUNDS } else { 0 }
+            if e.lines[i].route == .Relayed { e.plan_rounds(i, now) } else { e.lines[i].punch.rounds = 0 }
         }
+        if e.waits_for_round(i, now) { return }
         e.lines[i].punch.at = if next_round(mut e, i) { now + ROUND_NS } else { NEVER }
         return
     }
@@ -253,7 +271,7 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         probe(mut e, i, to)
         // On a full second, where whoever uses us may have something to do as well: one wakeup for both.
         e.lines[i].punch.at = if fine { now + CHECK_NS - now % SECOND } else { now + RECHECK_NS }
-    } else if next_round(mut e, i) {
+    } else if e.waits_for_round(i, now) { return } else if next_round(mut e, i) {
         // The last round's answers get a second.
         e.lines[i].punch.at = now + (if e.lines[i].punch.rounds > 0 { ROUND_NS } else { SECOND })
     } else if e.lines[i].punch.offers > 0 && !e.lines[i].punch.moving {
@@ -266,6 +284,18 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         e.lines[i].punch.offers = OFFERS
         e.lines[i].punch.at = now + AGAIN_NS
     }
+}
+
+/// When line `i` may begin its next round.
+fn End.next_look(e: End, i: u64) -> u64 {
+    let .Some(begun) = e.lines[i].punch.begun else { return 0 }
+    begun + (if e.lines[i].punch.named > NAMED_MOST { LOOK_NS } else { LEAST_NS })
+}
+
+/// The peer of line `i` named an address where it may be.
+fn End.heard_of(mut e: End, i: u64, now: u64) {
+    e.lines[i].punch.named += 1
+    e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, std.num.max(now, e.next_look(i)))
 }
 
 /// The same as `punch_tick` with a peer that can have several paths at once: QUIC itself looks for direct ones, with the
@@ -290,7 +320,12 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
     }
-    if !good { e.lines[i].quic.reach_out(now) ?? () }
+    if good { return }
+    let next = e.next_look(i)
+    if now < next { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, next) } else if (try e.lines[i].quic.reach_out(now)).is_ok() {
+        e.lines[i].punch.begun = .Some(now)
+        e.lines[i].punch.named = 0
+    }
 }
 
 /// Chooses among the paths of line `i` after one came or went, if that is ours to do: the fastest direct one, and the relay as
@@ -319,9 +354,23 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
 }
 
 /// Has every line with several paths look again: our addresses or our relay changed.
-fn End.look_again(mut e: End) { for i in 0..e.lines.len_linear() { if e.lines[i].up && e.lines[i].quic.is_multipath() { e.lines[i].punch.at = 0 } } }
+fn End.look_again(mut e: End) {
+    for i in 0..e.lines.len_linear() {
+        if !e.lines[i].up || !e.lines[i].quic.is_multipath() { continue }
+        e.lines[i].punch.at = 0
+        e.lines[i].punch.begun = .None
+    }
+}
 
 /// False when no rounds are left.
+/// Whether the rounds of line `i` are to begin later. `punch_tick` comes back then.
+priv fn End.waits_for_round(mut e: End, i: u64, now: u64) -> bool {
+    let .Some(from) = e.lines[i].punch.begun else { return false }
+    if e.lines[i].punch.rounds == 0 || now >= from { return false }
+    e.lines[i].punch.at = from
+    true
+}
+
 priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
     if e.lines[i].punch.rounds == 0 { return false }
     e.lines[i].punch.rounds -= 1

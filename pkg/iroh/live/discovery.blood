@@ -100,14 +100,16 @@ fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, no
     if (try e.socks[i].scout[0].read_packet(packet, near, from, now)) is .Err(_) { return drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
     if e.socks[i].scout[0].seen_at() is .Some(at) {
         let at = unmapped(at)
-        if at.is_v4() == near.is_v4() { e.saw(i, at) }
+        if at.is_v4() == near.is_v4() { e.saw(i, at, now) }
     }
 }
 
-/// Somebody outside sees the packets of socket `i` come from `at`.
-fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr) needs { std.sys.Net } {
-    if e.socks[i].seen == .Some(at) { return }
+/// Somebody outside sees the packets of socket `i` come from `at`. Every connection looks for paths again then and the lookup server
+/// is told, so a second change right after the first waits until we are told again.
+fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
+    if e.socks[i].seen == .Some(at) || (e.socks[i].seen is .Some(_) && now < e.socks[i].seen_at + LEAST_NS) { return }
     e.socks[i].seen = .Some(at)
+    e.socks[i].seen_at = now
     e.tell_address()
 }
 

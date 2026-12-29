@@ -135,7 +135,7 @@ priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointA
             s.ends[0].relay_up = false
             s.ends[0].tell_address()
         },
-        .SeenAt(at) => s.ends[0].saw(0, at),
+        .SeenAt(at) => s.ends[0].saw(0, at, now),
         .Network => s.ends[0].network_changed(),
     }
     s.ends[0].tell_tick(now)

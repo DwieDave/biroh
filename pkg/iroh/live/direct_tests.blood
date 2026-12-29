@@ -726,6 +726,111 @@ priv fn meet(mut a: End, mut b: End) needs { bquic.native.Native, std.sys.Net, s
     }
 }
 
+/// Counts the packets to ports from 20,000 to 29,999, where nobody of ours is, and lets none of them go.
+priv shareable service Strangers {
+    fn takes(to: std.sys.SocketAddr) -> bool;
+    fn count() -> u64;
+}
+
+priv fn drop_strays(move all: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex<u64>(move all) }
+
+priv layer Counted: Strangers {
+    let all: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer drop_strays(move all)
+    fn takes(to: std.sys.SocketAddr) -> bool {
+        if to.port() / 10_000 != 2 { return false }
+        std.sync.Shared.with_mutex(all) { mut n => n += 1 }
+        true
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex(all) { mut n => n } }
+}
+
+priv layer StrayNet: std.sys.Net needs { std.sys.Net, Strangers } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { if Strangers.takes(addr) { bytes.len() } else { std.sys.Net.send_to(fd, addr, bytes)? } }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// `b` takes back an address and names another, `times` times, some 25 ms apart. That is also the round trip, so `a` looks for a
+/// better path all the while. When `a` may look next after its last round.
+priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+{
+    meet(mut a, mut b)?
+    let count: u64 = 50
+    // Until the round trip that `meet` saw is forgotten.
+    for _ in 0..40 {
+        a.lines[0].quic.send_datagram(b"x") ?? ()
+        alone(mut a, 25, mut count)?
+        alone(mut b, 1, mut count)?
+    }
+    for k in 0..times {
+        if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost((20_000 + k - 1).to_u16())) }
+        b.lines[0].quic.add_address(std.sys.SocketAddr.localhost((20_000 + k).to_u16()))?
+        alone(mut b, 1, mut count)?
+        alone(mut a, 25, mut count)?
+    }
+    // The last one stays, and is asked in the round under way.
+    for _ in 0..100 {
+        if Strangers.count() > 0 { break }
+        alone(mut a, 25, mut count)?
+    }
+    let begun = a.lines[0].punch.begun ?? 0
+    a.next_look(0) - begun
+}
+
+test "a peer that names ever more addresses makes us send no faster" {
+    // As many as a peer with many addresses has, and more than that.
+    for (times, wait) in [(20u64, LEAST_NS), (100, LOOK_NS)] {
+        provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+            let (a, b) = two_here()?
+            let got: Option<u64> = try renamed(mut a, mut b, times)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            assert got == .Some(wait)
+            assert Strangers.count() > 0 && Strangers.count() <= 10
+        }
+    }
+}
+
+/// `e`'s peer, which has no other way than the relay, makes a new offer every 10 ms for `ms`, always with eight other addresses.
+/// How many packets went to those.
+priv fn offered(mut e: End, ms: u64) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Strangers } {
+    let (now, before) = (std.sys.Clock.now(), Strangers.count())
+    e.lines[0].punch.trusted = true
+    for k in 0..ms / 10 {
+        let addrs: Vec<std.sys.SocketAddr> = []
+        for j in 0..8u64 { addrs.push(std.sys.SocketAddr.localhost((20_000 + k * 8 + j).to_u16())) }
+        e.lines[0].route = .Relayed
+        let _ = take_offer(mut e, 0, iroh.Offer { key: e.lines[0].punch.key, addrs }.encode().view_of(), now + k * 10_000_000)
+        punch_tick(mut e, 0, now + k * 10_000_000)
+    }
+    Strangers.count() - before
+}
+
+test "a peer that makes one offer after another makes us send no faster" {
+    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        let config = iroh.Config { alpns: ["x"], max_paths: 1, listen: [std.sys.SocketAddr.localhost(0)] }
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        let a = end_bind(k1, config, 1)?
+        let b = end_bind(k2, config, 2) catch { x => {
+            end_close(move a, std.sys.Clock.now())
+            fail x
+        } }
+        let met = try meet(mut a, mut b)
+        let sent: Vec<u64> = []
+        // Who dialled, and who was called. One attempt is five rounds, and the next begins 5 s after it.
+        if met.is_ok() { sent = [offered(mut a, 3_000), offered(mut b, 6_500)] }
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert sent == [40, 80]
+    }
+}
+
 /// Moves `a`'s connection between its two sockets `times` times, with something said both ways on each path. How many ids
 /// each side had by then, 0 when something did not arrive.
 priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
