@@ -1,0 +1,6 @@
+/// A port of the router's that leads to one of ours, by PCP, NAT-PMP or UPnP.
+Package {
+    name: "iroh.portmap"
+    version: "0.3.5"
+    caps: [.Net, .Random, .Clock]
+}

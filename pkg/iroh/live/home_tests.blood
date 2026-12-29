@@ -377,6 +377,31 @@ test "no more than five relays are measured by QUIC, and a round leaves nothing 
     }
 }
 
+test "a socket that is lost while relays are measured by QUIC takes that along" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move mute)
+        let port = std.sys.Net.local_port(mute)?
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let relays: Vec<iroh.Relay> = []
+        for k in 1..3u64 { relays.push(iroh.Relay { url: "https://127.0.0.1:$k", discovery_port: .Some(port) }) }
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relays, listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let now = std.sys.Clock.now()
+        for _ in 0..2 { e.survey_tick(now) }
+        let open = e.gauges.len_linear()
+        e.renew()
+        let poller = e.poller.share()
+        std.sync.Shared.with_mutex(poller) { mut p => e.lose(mut p, now) }
+        poller_release(move poller)
+        // Later than what they wait for.
+        e.survey_tick(now + SECOND)
+        let (left, socks) = (e.gauges.len_linear(), e.socks.len_linear())
+        end_close(move e, now)
+        assert open == 2 && socks == 0 && left == 0
+    }
+}
+
 /// What an endpoint thinks of whoever answers in the place of its relay's host with `answer`, or with nothing, and what it was asked for. With
 /// `has_udp` it knows its address already.
 priv fn at_portal(host: str, answer: str, has_udp: bool) -> (Portal, str) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {

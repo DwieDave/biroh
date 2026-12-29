@@ -252,7 +252,7 @@ pub struct Node { pub at: iroh.Binding }
 pub fn everywhere() -> Vec<std.sys.SocketAddr> { [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0)] }
 
 pub fn Node.bind(key: iroh.SecretKey, move config: iroh.Config) -> Node needs { iroh.Endpoint } fails { iroh.Error } {
-    if config.listen.is_empty() && config.relay is .None && config.relays.is_empty() { config.listen = everywhere() }
+    if config.listen.is_empty() && config.listen_if.is_empty() && config.relay is .None && config.relays.is_empty() { config.listen = everywhere() }
     Node { at: iroh.Endpoint.bind(key, config)? }
 }
 

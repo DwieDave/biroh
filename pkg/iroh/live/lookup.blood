@@ -108,7 +108,7 @@ priv fn Server.start_or_stop(mut s: Server) {
 
 fn End.set_published(mut e: End, url: str, addr: Option<iroh.EndpointAddr>) needs { std.sys.Net } fails { iroh.Error } {
     let .Some(k) = e.servers.find_index({ s => s.l.url == url }) else { fail iroh.Error.Invalid { why: "no lookup server of ours is at $url" } }
-    iroh.check_published(e.key.id(), addr)?
+    iroh.check_published(e.id, addr)?
     e.servers[k].chosen = addr.clone()
     e.servers[k].start_or_stop()
     e.retell()
