@@ -269,15 +269,19 @@ test "two relays left at once each see an orderly end, with something of theirs 
 @derive(Eq, Show)
 priv struct Met { offered: Vec<str>, is_in: bool }
 
-/// Steps `l` until `done`, for two seconds at most. Its own clock stands still, so that it does nothing that has to wait for a pause.
-priv fn goes_on(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, done: |Link| -> bool) needs { std.sys.Host, bquic.native.Native } {
-    let notes: Vec<Note> = []
-    for _ in 0..2_000 {
-        l.ready = true
+/// Steps `l` until `done`, for ten seconds at most, and gives why it broke. Its own clock stands still, so that it does nothing that has to
+/// wait for a pause.
+priv fn goes_on(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, done: |Link| -> bool) -> Vec<str> needs { std.sys.Host, bquic.native.Native } {
+    let (notes, ready): (Vec<Note>, Vec<std.sys.PollEvent>) = ([], [])
+    let end = std.sys.Clock.now() + 10 * SECOND
+    while std.sys.Clock.now() < end {
+        // A socket that still connects breaks when it is used before the poller has said that it is there.
+        l.ready = l.stage != .Dialling || (std.sys.Poll.wait(mut poller, mut ready, .Some(MILLI)) ?? 0) > 0
         stepped(mut l, mut poller, key, SECOND, mut notes)
-        if done(l) { return }
+        if done(l) { break }
         std.sys.Clock.sleep(std.time.nanos(MILLI))
     }
+    downs(notes)
 }
 
 /// Everybody who comes and offers something else than `version` hears `no`. Not `named`: the relay takes the offer without a word on which
@@ -300,7 +304,7 @@ priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met n
         if l.stage == .Waiting { break }
         let client = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move client)
-        goes_on(mut l, mut poller, key) { l => l.stage == .Upgrading && !l.ws.has_tx() && l.sealed_at == l.sealed.len() }
+        let _ = goes_on(mut l, mut poller, key) { l => l.stage == .Upgrading && !l.ws.has_tx() && l.sealed_at == l.sealed.len() }
         let got = std.bytes.Bytes.new()
         while !got.to_str()?.ends_with("\r\n\r\n") { if std.sys.Net.recv_upto(client, mut got, 4_096)? == 0 { return met } }
         let (offer, ws_key): (str, str) = ("", "")
@@ -312,7 +316,7 @@ priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met n
         let out = std.bytes.Bytes.new()
         if offer != "iroh-relay-v$version" {
             std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 $no\r\nContent-Length: 0\r\n\r\n"))?
-            goes_on(mut l, mut poller, key) { l => l.stage != .Upgrading }
+            let _ = goes_on(mut l, mut poller, key) { l => l.stage != .Upgrading }
             continue
         }
         let _ = http.write_websocket_upgrade(mut out, ws_key, if named { "Sec-WebSocket-Protocol: $offer\r\n" } else { "" }, b"")
@@ -343,7 +347,7 @@ priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met n
         iroh.push_confirmed(mut message)
         http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, message.view_of(), .None)
         std.sys.Net.send(client, out.view_of())?
-        goes_on(mut l, mut poller, key) { l => l.stage == .Ready }
+        let _ = goes_on(mut l, mut poller, key) { l => l.stage == .Ready }
         met.is_in = proven && l.stage == .Ready
         break
     }
@@ -373,8 +377,8 @@ test "only a relay that is named as old is offered older versions, one after the
     }
 }
 
-/// Whether iroh's relay lets us in when we speak `version`.
-priv fn is_in_at_iroh(version: u64) -> bool needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed, Missing } {
+/// Lets us in at iroh's relay when we speak `version`: what went wrong, or "".
+priv fn is_in_at_iroh(version: u64) -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed, Missing } {
     let child = spawn(peer_path()?, ["serve", "--relay"])?
     defer child.abort()
     let seen = std.bytes.Bytes.new()
@@ -386,13 +390,15 @@ priv fn is_in_at_iroh(version: u64) -> bool needs { std.sys.Host, bquic.native.N
     let l = link_new(iroh.Relay { url, is_old: true })?
     defer link_close(move l, mut poller)
     l.version = version
-    goes_on(mut l, mut poller, key) { l => l.stage == .Ready || l.fails > 0 }
-    l.stage == .Ready && l.version == version
+    let why = goes_on(mut l, mut poller, key) { l => l.stage == .Ready || l.fails > 0 }
+    if l.stage == .Ready && l.version == version { return "" }
+    let stage = if l.stage == .Ready { "in" } else if l.stage == .Upgrading { "logging in" } else if l.stage == .Dialling { "connecting" } else { "waiting" }
+    "version $version: $stage with version ${l.version}, ${l.fails} failed, $why"
 }
 
 @tag("iroh")
 test "iroh's relay takes our login in the way of every version" {
-    provide { std.sys.Host, bquic.native.Native } { for version in 1..4u64 { assert is_in_at_iroh(version)? } }
+    provide { std.sys.Host, bquic.native.Native } { for version in 1..4u64 { assert is_in_at_iroh(version)? == "" } }
 }
 
 test "a link that is held asks for its name at once, and dials only when its time has come" {
