@@ -10,12 +10,13 @@ priv fn serve_with(mut relay: RelayServer, threads: u64)
 }
 
 /// A relay with `threads` workers, or by `step` with none, until its task is cancelled. Says where it is.
-priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>, rate: Option<Rate> = .None, max_clients: u64 = 1_024)
+priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>, rate: Option<Rate> = .None, max_clients: u64 = 1_024, min_version: u64 = 3)
     needs { std.sys.Fs, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
     let config = if tls { https() } else { plain() }
     config.rate = rate
     config.max_clients = max_clients
+    config.min_version = min_version
     let relay = RelayServer.bind(config)?
     defer relay.close()
     let _ = there.send(relay.addr)
@@ -57,6 +58,37 @@ priv fn crew_guests(at: std.sys.SocketAddr, tls: bool, seeds: Vec<u8>) -> Vec<Ra
         if !all_settled(mut all) { fail std.NotFound {} }
     }
     all
+}
+
+test "with threads, too, each version is told in its own way who gets the packets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        scope {
+            let work = fork { crew_at(2, false, there, .Some(Rate { bytes_per_second: 1_000_000, burst: .Some(3_000) }), 1_024, 1)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let url = "http://${at.text()}"
+            let all: Vec<Raw> = Vec.new_linear()
+            defer raw_close_all(move all)
+            for version in 1..4u64 {
+                all.push_linear(raw_at(at, url, .Some("t"), "/relay", version)?)
+                assert all_settled(mut all)
+                all[version - 1].log_in(0x33, url, version < 3)?
+                assert all_until(mut all) { all => all[version - 1].heard.contains(iroh.RelayFrame.Confirmed) }
+            }
+            assert all_until(mut all) { all => all[0].heard.len() == 2 && all[1].heard.len() == 2 }
+            assert all[0].news()[1] == PROBLEM && all[1].news()[1] == iroh.RelayFrame.Replaced
+            for (gone, back, hears) in [(2u64, 1u64, iroh.RelayFrame.Healthy), (1, 0, PROBLEM)] {
+                raw_close(std.mem.replace(mut all[gone], raw_at(at, url, .None)?))
+                assert all_until(mut all) { all => !all[back].heard.is_empty() }
+                assert all[back].news() == [hears.clone()]
+            }
+            all[0].put(packet_to(0x33, "x".repeat(5_000)))?
+            assert all_until(mut all) { all => all[0].packets.len() == 1 }
+            assert all_settled(mut all) && all[0].heard.len() == 1
+        }
+    }
 }
 
 test "with several threads packets go to the newest connection of an id, and who leaves is announced" {
@@ -708,7 +740,8 @@ test "with threads, too, a client waits until somebody has decided about it" {
             assert all_until(mut all) { all => all[0].owed == 0 }
             assert all[1].news().is_empty() && all[0].packets.is_empty()
             Verdict.say(1)
-            assert all_until(mut all) { all => all[0].packets == ["hello"] }
+            // Two workers send these, in either order.
+            assert all_until(mut all) { all => all[0].packets == ["hello"] && !all[1].heard.is_empty() }
             assert all[1].news() == [iroh.RelayFrame.Confirmed]
         }
     }

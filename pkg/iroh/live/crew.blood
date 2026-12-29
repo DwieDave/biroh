@@ -42,6 +42,8 @@ struct Tray {
     fresh: bool
     /// Its socket took no more when its worker last wrote.
     full: bool = false
+    /// Of the protocol, as its client speaks it.
+    version: u64 = 3
 }
 
 priv fn Tray.waiting(t: Tray) -> u64 { t.tx.len() + t.out }
@@ -157,7 +159,7 @@ priv fn RelayServer.mind(mut s: RelayServer, h: Hall)
 }
 
 priv fn RelayServer.hand_over(mut s: RelayServer, i: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } {
-    let .Some(seat) = h.enter(s.guests[i].id, s.guests[i].n) else {
+    let .Some(seat) = h.enter(s.guests[i].id, s.guests[i].n, s.guests[i].version) else {
         let answer = std.bytes.Bytes.new()
         iroh.push_denied(mut answer, "the relay is full")
         s.say(i, answer.view_of())
@@ -255,6 +257,14 @@ priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> Op
     }
 }
 
+/// Another connection gets this one's packets now, or it gets them again.
+priv fn Hall.tell(h: Hall, to: Seat, replaced: bool) {
+    let version = h.desks[to.worker].with { mut d => if d.trays.get_view(to.n) is .Some(t) { t.version } else { 3 } }
+    let message = std.bytes.Bytes.new()
+    iroh.push_replaced(mut message, replaced, version)
+    h.post(to, http.WS_OPCODE_BINARY, message.view_of())
+}
+
 priv fn Hall.order(h: Hall, worker: u64, move order: Order) {
     let wake = h.desks[worker].with { mut d =>
         d.orders.push(order.clone())
@@ -264,7 +274,7 @@ priv fn Hall.order(h: Hall, worker: u64, move order: Order) {
 }
 
 /// Gives a client that has proven its id a seat with the worker that has the fewest, and tells it so. None: the relay is full.
-fn Hall.enter(h: Hall, id: [u8; 32], n: u64) -> Option<Seat> {
+fn Hall.enter(h: Hall, id: [u8; 32], n: u64, version: u64 = 3) -> Option<Seat> {
     // Those whose worker has not come to closing them count as well, or logins could pile them up without end.
     if h.bodies.load(.Acquire) >= h.max_clients + MAX_WAITING { return .None }
     let (worker, fewest) = (0u64, std.u64.MAX)
@@ -289,14 +299,12 @@ fn Hall.enter(h: Hall, id: [u8; 32], n: u64) -> Option<Seat> {
         if h.inside.load(.Acquire) >= h.max_clients { return .None }
         let _ = h.inside.fetch_add(1, .AcqRel)
         let _ = h.bodies.fetch_add(1, .AcqRel)
-        h.desks[worker].with { mut d => d.trays.insert(n, Tray { tx: std.bytes.Bytes.new(), out: 0, fresh: false }) }
+        h.desks[worker].with { mut d => d.trays.insert(n, Tray { tx: std.bytes.Bytes.new(), out: 0, fresh: false, version }) }
         let message = std.bytes.Bytes.new()
         iroh.push_confirmed(mut message)
         h.post(seat, http.WS_OPCODE_BINARY, message.view_of())
         if !kept.is_empty() {
-            message.clear()
-            iroh.push_replaced(mut message, true)
-            h.post(kept[kept.len() - 1], http.WS_OPCODE_BINARY, message.view_of())
+            h.tell(kept[kept.len() - 1], true)
         }
         kept.push(seat)
         r.who.insert(key_of(id), move kept)
@@ -313,9 +321,7 @@ fn Hall.leave(h: Hall, id: [u8; 32], seat: Seat, told: Set<Seat>) {
         let left = all.filter { x => x != seat }
         if left.len() < all.len() { let _ = h.inside.fetch_sub(1, .AcqRel) }
         if left.is_empty() { let _ = r.who.remove(key_of(id)) } else {
-            let message = std.bytes.Bytes.new()
-            iroh.push_replaced(mut message, false)
-            h.post(left[left.len() - 1], http.WS_OPCODE_BINARY, message.view_of())
+            h.tell(left[left.len() - 1], false)
             r.who.insert(key_of(id), left.clone())
         }
         h.pass_on(left, id, told)
@@ -491,7 +497,7 @@ priv fn Worker.hear(mut w: Worker, i: u64, now: u64, mut poller: std.sys.Poller,
             w.tally.slowed += 1
             let message = std.bytes.Bytes.new()
             iroh.push_rate_limited(mut message)
-            h.post(w.seat(i), http.WS_OPCODE_BINARY, message.view_of())
+            if w.guests[i].version > 1 { h.post(w.seat(i), http.WS_OPCODE_BINARY, message.view_of()) }
         }
     }
 }

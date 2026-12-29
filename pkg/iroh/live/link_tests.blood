@@ -396,3 +396,25 @@ test "a link that is held asks for its name at once, and dials only when its tim
         }
     }
 }
+
+/// Whether iroh's relay lets us in when we speak `version`.
+priv fn is_in_at_iroh(version: u64) -> bool needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed, Missing } {
+    let child = spawn(peer_path()?, ["serve", "--relay"])?
+    defer child.abort()
+    let seen = std.bytes.Bytes.new()
+    let url = said(mut child, mut seen, "relay")?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let l = link_new(iroh.Relay { url, is_old: true })?
+    defer link_close(move l, mut poller)
+    l.version = version
+    goes_on(mut l, mut poller, key) { l => l.stage == .Ready || l.fails > 0 }
+    l.stage == .Ready && l.version == version
+}
+
+@tag("iroh")
+test "iroh's relay takes our login in the way of every version" {
+    provide { std.sys.Host, bquic.native.Native } { for version in 1..4u64 { assert is_in_at_iroh(version)? } }
+}
