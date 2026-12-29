@@ -291,6 +291,7 @@ priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, st
     // The first message goes down with the socket.
     while b.lines[0].mail.is_empty() {
         if std.sys.Clock.now() > start + 2 * SECOND { return "nothing arrives" }
+        a.lines[0].touched = true
         a.lines[0].quic.send_datagram("anything") ?? ()
         alone(mut a, 5, mut count)?
         alone(mut b, 5, mut count)?

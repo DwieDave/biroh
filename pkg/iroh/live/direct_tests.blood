@@ -519,6 +519,7 @@ priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { bquic.nati
 /// Whether what `a` tells `b` over QUIC arrives.
 priv fn gets_through(mut a: End, mut b: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     b.lines[0].mail.clear()
+    a.lines[0].touched = true
     a.lines[0].quic.send_datagram("anything") ?? ()
     let count: u64 = 50
     for _ in 0..200 {
@@ -628,6 +629,7 @@ priv fn outlives_own(mut a: End, mut b: End, sink: std.os.Fd) -> bool
     a.owns[0].heard = 0
     alone(mut a, 5, mut count)?
     let before = b.lines[0].quic.stats().pkt_recv
+    a.lines[0].touched = true
     a.lines[0].quic.send_datagram(b"still there") catch { q => fail of_quic(q) }
     alone(mut a, 5, mut count)?
     until_there(b.socks[0].fd)?
@@ -904,6 +906,7 @@ priv layer StrayNet: std.sys.Net needs { std.sys.Net, Strangers } {
 priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     for _ in 0..40 {
+        a.lines[0].touched = true
         a.lines[0].quic.send_datagram(b"x") ?? ()
         alone(mut a, 25, mut count)?
         alone(mut b, 1, mut count)?
@@ -918,6 +921,7 @@ priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
     far_apart(mut a, mut b, mut count)?
     for k in 0..times {
         if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost((20_000 + k - 1).to_u16())) }
+        b.lines[0].touched = true
         b.lines[0].quic.add_address(std.sys.SocketAddr.localhost((20_000 + k).to_u16()))?
         alone(mut b, 1, mut count)?
         alone(mut a, 25, mut count)?
@@ -953,6 +957,7 @@ priv fn rounds_for(mut a: End, mut b: End, first: u16, mut count: u64) -> u64
     let (rounds, last): (u64, Option<u64>) = (0, .None)
     for k in 0..7u16 {
         if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost(first + k - 1)) }
+        b.lines[0].touched = true
         b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(first + k))?
         alone(mut b, 1, mut count)?
         alone(mut a, 25, mut count)?
@@ -1059,6 +1064,7 @@ priv fn asked_at_once(mut a: End, mut b: End) -> bool
         alone(mut a, 1, mut count)?
     }
     let under_way = a.lines[0].punch.begun is .Some(_) && Strangers.count() == 0
+    b.lines[0].touched = true
     b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(20_000))?
     alone(mut b, 1, mut count)?
     for _ in 0..3 { alone(mut a, 5, mut count)? }
@@ -1126,6 +1132,7 @@ priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
         let began = false
         for _ in 0..200 {
             // Not before the other side has given it an id to spare.
+            a.lines[0].touched = true
             if !began { began = (try a.lines[0].quic.migrate(near, far, std.sys.Clock.now())).is_ok() }
             alone(mut a, 5, mut count)?
             alone(mut b, 5, mut count)?
@@ -1202,6 +1209,7 @@ priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { bquic
     }
     send_offer(mut a, 0)
     alone(mut a, 1, mut count)?
+    b.lines[0].touched = true
     b.lines[0].quic.send_datagram(std.bytes.Bytes.zeroed(1_100)) catch { q => fail of_quic(q) }
     alone(mut b, 0, mut count)?
     until_there(a.socks[0].fd)?
@@ -1328,6 +1336,7 @@ priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs {
     let (gone, end) = (0u64, std.sys.Clock.now() + SECOND)
     while gone == 0 && std.sys.Clock.now() < end { gone = lose(mut b) }
     if gone == 0 { return (9_998, 0) }
+    b.lines[0].touched = true
     if !silent { b.lines[0].quic.send_datagram("are you there?") ?? () }
     let (start, took) = (std.sys.Clock.now(), 9_999u64)
     while std.sys.Clock.now() < start + 2 * SECOND {
@@ -1343,6 +1352,7 @@ priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs {
 priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let (now, count, packet) = (std.sys.Clock.now(), 50u64, std.bytes.Bytes.new())
+    b.lines[0].touched = true
     b.lines[0].quic.send_datagram("again and again") ?? ()
     let _ = b.lines[0].quic.write_packet(mut packet, now) ?? 0
     End.close_line(mut a, 0, 0, "", now)
@@ -1457,6 +1467,7 @@ priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.
     let ids: Vec<bquic.wire.StreamId> = []
     for n in 0..256 {
         let id = if n < 128 { b.lines[0].quic.open_bidi_stream()? } else { b.lines[0].quic.open_uni_stream()? }
+        b.lines[0].touched = true
         let _ = b.lines[0].quic.stream_write(id, "x", false)?
         ids.push(id)
     }
@@ -1469,6 +1480,7 @@ priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.
     let (now, before) = (std.sys.Clock.now(), a.lines[0].quic.stats().bytes_recv)
     let (near, far) = (a.socks[0].near, b.socks[0].near)
     for id in [ids[0], ids[200]] {
+        b.lines[0].touched = true
         let _ = b.lines[0].quic.stream_write(id, std.bytes.Bytes.zeroed(2_000), false)?
         // The second may have to wait a little for its turn.
         let (first, end) = (true, now + SECOND)

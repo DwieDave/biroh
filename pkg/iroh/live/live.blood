@@ -66,6 +66,9 @@ priv linear struct Line {
     bulk: bool = false,
     /// Took packets that nothing was made of yet.
     heard: bool,
+    /// The app or our search for a path did something with it since `flush`, or not all could leave: QUIC may have something to send. For
+    /// everything else that gives it something there is a packet or a timer, but for its search for a longer packet, which can wait for one.
+    touched: bool = true,
     /// Bytes read that the peer may not have heard of, so that it still counts them as waiting.
     read: u64,
     /// What a caller addressed its first packets to.
@@ -444,11 +447,13 @@ fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>
 
 /// Sends what line `i` has to send, each packet on the path QUIC wants it on.
 fn End.flush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    e.lines[i].touched = true
     if !e.can_leave(i) { return }
     e.lines[i].sent = true
     let b = e.burst.pop() ?? bquic.Burst.new()
     // One burst, so that what comes in has its turn: a key waits for all that leaves before it. Then there is no waiting before the rest.
-    if e.lines[i].quic.write_burst(mut b, now) ?? false { e.more = true }
+    e.lines[i].touched = e.lines[i].quic.write_burst(mut b, now) ?? false
+    if e.lines[i].touched { e.more = true }
     if b.len() > 0 {
         e.lines[i].single = b.len() == 1 && !e.lines[i].bulk
         e.lines[i].bulk = false
@@ -1036,7 +1041,10 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
     let i: u64 = 0
     while i < e.lines.len_linear() {
         let raw = e.lines[i].raw
-        if e.lines[i].up && (e.lines[i].punch.moved || now >= e.lines[i].punch.at) { punch_tick(mut e, i, now) }
+        if e.lines[i].up && (e.lines[i].punch.moved || now >= e.lines[i].punch.at) {
+            punch_tick(mut e, i, now)
+            e.lines[i].touched = true
+        }
         if e.lines[i].quic.next_expiry_ns() is .Some(at) && at <= now {
             let r = try e.lines[i].quic.handle_expiry(now)
             e.after(i, broken_by(r), now)
@@ -1045,7 +1053,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
         } else if e.lines[i].heard {
             e.lines[i].heard = false
             e.after(i, .None, now)
-        } else {
+        } else if e.lines[i].touched {
             settle(mut e, i, now)
             e.flush(i, now)
         }
@@ -1381,9 +1389,12 @@ priv fn State.end(s: State, raw: u64) -> u64 fails { iroh.Error } {
 }
 
 /// The endpoint and line of a connection that is up, or that the app uses before.
-priv fn State.line(s: State, conn: iroh.Conn) -> (u64, u64) fails { iroh.Error } {
+priv fn State.line(mut s: State, conn: iroh.Conn) -> (u64, u64) fails { iroh.Error } {
     for e in 0..s.ends.len_linear() {
-        if s.ends[e].lines.view_linear().find_index({ l => l.raw == conn.raw && (l.up || l.early) }) is .Some(i) { return (e, i) }
+        if s.ends[e].lines.view_linear().find_index({ l => l.raw == conn.raw && (l.up || l.early) }) is .Some(i) {
+            s.ends[e].lines[i].touched = true
+            return (e, i)
+        }
     }
     fail iroh.Error.NotOpen
 }
@@ -1493,7 +1504,7 @@ priv fn State.stats(mut s: State, conn: iroh.Conn) -> iroh.ConnStats needs { bqu
     }
 }
 
-priv fn State.paths(s: State, conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { iroh.Error } {
+priv fn State.paths(mut s: State, conn: iroh.Conn) -> Vec<iroh.PathStatus> fails { iroh.Error } {
     let (e, i) = s.line(conn)?
     let relay = made_up(s.ends[e].lines[i].raw)
     let all: Vec<iroh.PathStatus> = []

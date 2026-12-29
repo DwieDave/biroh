@@ -213,6 +213,7 @@ fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
 
 priv fn send_offer(mut e: End, i: u64) needs { bquic.native.Native, std.sys.Net } {
     let message = iroh.Offer { key: e.lines[i].punch.key, addrs: all_addrs(e) }.encode()
+    e.lines[i].touched = true
     e.lines[i].quic.send_datagram(message.view_of()) ?? ()
 }
 
@@ -299,6 +300,7 @@ priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { 
     let .Some(s) = e.sock_to(to) else { return }
     let near = e.socks.view_linear()[s].near
     if (try e.lines[i].quic.migrate(near, to, now)).is_ok() {
+        e.lines[i].touched = true
         e.lines[i].punch.moving = true
         e.lines[i].punch.rounds = 0
         e.lines[i].punch.at = now + MOVE_NS

@@ -74,6 +74,7 @@ priv fn kept_of(mut a: End, mut b: End, named: [std.sys.SocketAddr]) -> (bool, O
     // One more than there is room for in all.
     for k in 0..256u64 { a.recent.push(Recent { addr: iroh.EndpointAddr { id: id_of((k % 100).to_u8()), direct: [far] }, until: NEVER }) }
     meet(mut a, mut b)?
+    b.lines[0].touched = true
     b.lines[0].quic.add_address(named[0]) ?? ()
     a.lines[0].punch.known = .Some(named[1])
     let count: u64 = 100
