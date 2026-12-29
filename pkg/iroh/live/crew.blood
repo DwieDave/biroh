@@ -20,6 +20,11 @@ priv const SMALL: u64 = 1_500
 /// So many packets a worker sends for others in one round. With more to do they are woken, or many clients that each say little
 /// would have it do everybody's work.
 const HELP: u64 = 4
+/// While a client's socket takes more and only its worker is late, so many times `RelayServerConfig.queue` may wait for it: a
+/// worker that does not run for some milliseconds would otherwise cost a fast sender whole bursts.
+const LATE: u64 = 8
+/// As long as less than so many times `queue` waits for all clients of its worker. So nobody has the relay hold more by not reading.
+const LATE_IN_ALL: u64 = 64
 
 /// A connection that is logged in: whose client it is, and its token there.
 @derive(Copy, Eq, Hash)
@@ -35,7 +40,11 @@ struct Tray {
     out: u64
     /// Is in `Desk.fresh`.
     fresh: bool
+    /// Its socket took no more when its worker last wrote.
+    full: bool = false
 }
+
+priv fn Tray.waiting(t: Tray) -> u64 { t.tx.len() + t.out }
 
 /// What a worker has to do, from another thread.
 enum Order {
@@ -50,6 +59,8 @@ struct Desk {
     /// Those with something new.
     fresh: Vec<u64>
     orders: Vec<Order>
+    /// What waits in all trays, and what the worker has taken from them and not sent yet.
+    waiting: u64 = 0
     /// Its worker waits at the poller, or is about to.
     asleep: bool
 }
@@ -221,13 +232,18 @@ priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> bo
     h.desks[to.worker].with { mut d =>
         let first = false
         if d.trays.index_of_opt(to.n) is .Some(k) {
+            let late = d.waiting < LATE_IN_ALL * h.queue
+            let more: u64 = 0
             d.trays.with_value_mut(k) { mut t =>
-                if t.tx.len() + t.out + payload.len() <= h.queue {
+                let had = t.waiting()
+                if had + payload.len() <= if late && !t.full { LATE * h.queue } else { h.queue } {
                     http.ws_encode_frame_into(mut t.tx, true, opcode, payload, .None)
+                    more = t.waiting() - had
                     first = !t.fresh
                     t.fresh = true
                 }
             }
+            d.waiting += more
         }
         if first { d.fresh.push(to.n) }
         if held { first && d.asleep } else { first && std.mem.replace(mut d.asleep, false) }
@@ -286,7 +302,7 @@ fn Hall.enter(h: Hall, id: [u8; 32], n: u64) -> Option<Seat> {
 /// A client has left. `told` are those it sent packets to.
 fn Hall.leave(h: Hall, id: [u8; 32], seat: Seat, told: Set<Seat>) {
     // From here on nothing is laid down for it, though somebody may still have its seat in hand.
-    h.desks[seat.worker].with { mut d => let _ = d.trays.remove(seat.n) }
+    h.desks[seat.worker].with { mut d => if d.trays.remove(seat.n) is .Some(t) { d.waiting -= t.waiting() } }
     h.rooms[h.room(id)].with { mut r =>
         let all = r.who.get_cloned(key_of(id)) ?? []
         let left = all.filter { x => x != seat }
@@ -383,22 +399,30 @@ priv fn Worker.send_for(mut w: Worker, n: u64, h: Hall) -> bool needs { bquic.na
     h.desks[w.k].with { mut d =>
         d.fresh.retain { x => x != n }
         if d.trays.index_of_opt(n) is .Some(k) {
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.fresh = false
                 w.guests[i].tx = std.mem.replace(mut t.tx, std.bytes.Bytes.new())
                 t.out = w.guests[i].waiting()
+                has = t.waiting()
             }
+            d.waiting = d.waiting - had + has
         }
     }
     let done = !w.guests[i].give_out() && w.guests[i].waiting() == 0
     h.desks[w.k].with { mut d =>
         if d.trays.index_of_opt(n) is .Some(k) {
             let again = false
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.out = w.guests[i].waiting()
+                has = t.waiting()
                 again = !done && !t.fresh
                 if again { t.fresh = true }
             }
+            d.waiting = d.waiting - had + has
             if again { d.fresh.push(n) }
         }
     }
@@ -511,13 +535,17 @@ priv fn Worker.flush(mut w: Worker, mut who: Vec<u64>, mut poller: std.sys.Polle
         for n in std.mem.replace(mut d.fresh, []) { who.push(n) }
         for n in who {
             let .Some(k) = d.trays.index_of_opt(n) else { continue }
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.fresh = false
                 if w.at.lookup(n) is .Some(i) && w.guests[i].tx.is_empty() {
                     w.guests[i].tx = std.mem.replace(mut t.tx, std.bytes.Bytes.new())
                     t.out = w.guests[i].waiting()
                 }
+                has = t.waiting()
             }
+            d.waiting = d.waiting - had + has
         }
     }
     if who.is_empty() { return }
@@ -531,12 +559,17 @@ priv fn Worker.flush(mut w: Worker, mut who: Vec<u64>, mut poller: std.sys.Polle
             let .Some(i) = w.at.lookup(n) else { continue }
             let .Some(k) = d.trays.index_of_opt(n) else { continue }
             let again = false
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.out = w.guests[i].waiting()
+                has = t.waiting()
+                t.full = w.guests[i].wants_room
                 // It came while the rest before it was still here.
                 again = !t.tx.is_empty() && w.guests[i].tx.is_empty() && !t.fresh
                 if again { t.fresh = true }
             }
+            d.waiting = d.waiting - had + has
             if again { d.fresh.push(n) }
         }
     }

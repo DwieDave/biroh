@@ -287,11 +287,39 @@ test "workers that come to nothing cannot be buried in logins" {
             orders += o
         }
         assert trays == seats && orders == seats - 4
-        // And too much for one client is dropped.
-        let .Some(to) = h.newest(id_of(1).to_bytes()) else { return }
-        for _ in 0..1_000 { h.post(to, http.WS_OPCODE_BINARY, [7u8; 1_000]) }
-        let waits = h.desks[to.worker].with { mut d => if d.trays.get_view(to.n) is .Some(t) { t.tx.len() } else { 0 } }
-        assert waits > 255_000 && waits <= 262_144 + 4
+    }
+}
+
+/// What waits for the client `n` of the first worker, and for all of that worker as it counts itself.
+priv fn waits(h: Hall, n: u64) -> (u64, u64) { h.desks[0].with { mut d => (if d.trays.get_view(n) is .Some(t) { t.tx.len() } else { 0 }, d.waiting) } }
+
+priv fn lay_much(h: Hall, to: Seat) { for _ in 0..3_000 { h.post(to, http.WS_OPCODE_BINARY, [7u8; 1_000]) } }
+
+test "what waits for a late worker is bounded for each client and for all together" {
+    provide { std.sys.Host, bquic.native.Native } {
+        // A worker that never runs, and a hundred clients.
+        let h = Hall.new(1, 262_144, 100)?
+        defer h.close()
+        let seats: Vec<Seat> = []
+        for n in 0..100u64 { if h.enter(id_of(n.to_u8()).to_bytes(), n) is .Some(s) { seats.push(s) } }
+        assert seats.len() == 100
+        // Its socket takes no more: a quarter of a megabyte, as long as that is so.
+        h.desks[0].with { mut d => if d.trays.index_of_opt(0) is .Some(k) { d.trays.with_value_mut(k) { mut t => t.full = true } } }
+        lay_much(h, seats[0])
+        let one = waits(h, 0).0
+        assert one > 255_000 && one <= 262_144 + 4
+        // Only the worker is late: two megabytes.
+        lay_much(h, seats[1])
+        let two = waits(h, 1).0
+        assert two > 2_090_000 && two <= 8 * 262_144 + 4
+        // All together: 16 megabytes and the one that crossed it, and from there a quarter for each.
+        for s in seats { lay_much(h, s) }
+        let (last, all) = waits(h, 99)
+        assert last > 255_000 && last <= 262_144 + 4
+        assert all > 64 * 262_144 && all <= (64 + 8 + 100) * 262_144
+        // Who leaves takes along what waited for it.
+        for n in 0..100u64 { h.leave(id_of(n.to_u8()).to_bytes(), seats[n], Set.new()) }
+        assert waits(h, 0) == (0, 0)
     }
 }
 

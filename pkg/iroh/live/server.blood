@@ -113,7 +113,8 @@ pub struct RelayServerConfig {
     pub reflector: Option<std.sys.SocketAddr> = .None
     /// Those that are logged in. Beside them `MAX_WAITING` may be on their way in.
     pub max_clients: u64 = 1_024
-    /// Bytes that may wait for one client. What comes on top is dropped, and QUIC sends it again.
+    /// Bytes that may wait for one client whose socket takes no more. What comes on top is dropped, and QUIC sends it again. With
+    /// `run` eight times that may wait while only the client's thread is late, and 64 times for all clients of a thread together.
     pub queue: u64 = 262_144
 }
 
