@@ -42,6 +42,11 @@ pub shareable service Admission {
     fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused };
     /// Whether one that was admitted may still be here. Asked every second.
     fn stays(id: iroh.EndpointId) -> bool { true }
+    /// A connection of `id` is in, and has the number `n`, which no other gets. Each is told once, and before `left`. An endpoint may have
+    /// several.
+    fn came(id: iroh.EndpointId, n: u64) {}
+    /// Connection `n` of `id` is over, for whatever reason, also because the relay ends. Told once for each that came.
+    fn left(id: iroh.EndpointId, n: u64) {}
     /// Answers an HTTP request that is not about relaying. `None`: there is no such page.
     fn answer(ask: Ask) -> Option<Reply> { .None }
 }
@@ -358,13 +363,13 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
 }
 
 /// Ends every connection of an endpoint that may no longer be here.
-pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     for n in s.who.get_cloned(key_of(id.to_bytes())) ?? [] {
         if s.at.lookup(n) is .Some(i) { s.drop_guest(i) }
     }
 }
 
-pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let RelayServer { listener, poller, tls, reflectors, guests, .. } = move s
     std.Vec.drain_with(move guests) { move g => let_go(move g) }
     std.Vec.drain_with(move reflectors) { move r => r.close() }
@@ -383,13 +388,15 @@ fn key_of(id: [u8; 32]) -> Vec<u8> {
     out
 }
 
-fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net } {
-    let Guest { fd, tls, .. } = move g
+/// The end of every client, whichever way it comes to that.
+fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net, Admission } {
+    let Guest { fd, tls, n, who, phase, .. } = move g
+    if phase == .In && who is .Some(id) { Admission.left(id, n) }
     std.Vec.drain_with(move tls) { move pipe => pipe.close() }
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     for _ in 0..64 {
         let got = try std.sys.Net.accept_nonblocking(s.listener)
         match move got {
@@ -406,7 +413,7 @@ priv fn RelayServer.accept_all(mut s: RelayServer, now: u64) needs { bquic.nativ
 }
 
 /// Whether `host` may have one more that is not logged in. Makes room when nobody may.
-fn RelayServer.has_place(mut s: RelayServer, host: Option<std.sys.SocketAddr>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+fn RelayServer.has_place(mut s: RelayServer, host: Option<std.sys.SocketAddr>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let waiting: u64 = 0
     let same: u64 = 0
     let first: Option<u64> = .None
@@ -426,7 +433,7 @@ priv fn is_this_machine(a: std.sys.SocketAddr) -> bool {
     text.starts_with("127.") || text.starts_with("[::1]") || text.starts_with("[::ffff:127.")
 }
 
-priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let n = s.next
     let tls: Vec<bquic.TlsPipe> = Vec.new_linear()
     let host = bquic.peer_of(fd)
@@ -459,7 +466,7 @@ fn lift(mut poller: std.sys.Poller, mut guests: Vec<Guest>, mut at: Map<u64, u64
     move g
 }
 
-priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let n = s.guests[i].n
     let id = s.guests[i].id
     let was_in = s.guests[i].phase == .In
@@ -618,7 +625,7 @@ priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { std.sys.R
 }
 
 /// Sends what waits for these clients, as far as their sockets take it.
-fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+fn RelayServer.flush(mut s: RelayServer, who: [u64]) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Admission } {
     let bytes: u64 = 0
     for n in who { if s.at.lookup(n) is .Some(i) { bytes += s.guests[i].waiting() } }
     let works = s.lend(who, true)
@@ -920,6 +927,7 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
     s.guests[i].token = .None
     s.guests[i].id = id.to_bytes()
     s.guests[i].who = .Some(id)
+    Admission.came(id, s.guests[i].n)
     if s.newest(s.guests[i].id) is .Some(older) {
         answer.clear()
         iroh.push_replaced(mut answer, true)
