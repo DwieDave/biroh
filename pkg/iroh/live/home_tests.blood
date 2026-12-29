@@ -504,3 +504,37 @@ test "without an answer nobody knows, and with UDP or a relay on this machine no
         }
     }
 }
+
+/// One round that begins at `secs`, and in which the relays take so many ms. Which one is ours then.
+priv fn round_at(mut e: End, secs: u64, took: Vec<u64>) -> Option<u64> needs { bquic.native.Native, std.sys.Net } {
+    let now = secs * SECOND
+    e.survey.due = now
+    e.survey_tick(now)
+    for (via, i) in e.survey.asking.clone() { let _ = e.take_survey(via, .Ok(took[i] * MILLI), now) }
+    e.survey.at
+}
+
+/// A relay that was fast once and has been slow since. What went wrong.
+priv fn remembers(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } {
+    e.survey.at = .Some(1)
+    if round_at(mut e, 1_000, [30, 10]) != .Some(1) { return "the nearest is not ours" }
+    for secs in [1_020u64, 1_040, 1_290] { if round_at(mut e, secs, [30, 900]) != .Some(1) { return "it forgot after ${secs - 1_000} s how fast ours can be" } }
+    // The round five minutes later comes a little late, and still knows the one before.
+    if round_at(mut e, 1_303, [30, 900]) != .Some(1) { return "it forgot the last regular round" }
+    if round_at(mut e, 1_330, [30, 900]) != .Some(0) { return "it still counts what is older than five minutes" }
+    // What is gone takes its times along.
+    e.ours.push(iroh.Relay { url: "http://127.0.0.1:3" })
+    let _ = round_at(mut e, 1_350, [30, 900, 10])
+    let _ = e.remove_relay("http://127.0.0.1:1", 1_350 * SECOND) ?? ()
+    if round_at(mut e, 1_370, [900, 40]) != .Some(1) || e.survey.before != [900 * MILLI, 10 * MILLI] { return "the others have its times: ${e.survey.before}" }
+    ""
+}
+
+test "the best time of the last five minutes counts, however many rounds there were" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_relays([1, 2])?
+        let wrong = remembers(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == ""
+    }
+}
