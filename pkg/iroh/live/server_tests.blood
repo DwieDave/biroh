@@ -854,3 +854,94 @@ test "two endpoints with one key take turns at the relay ever more slowly, and o
         }
     }
 }
+
+/// A client that wants to say `all` bytes in pieces of `piece`, and says the next as soon as it may: how much it got rid of in `ns`.
+priv fn said_in(rate: Rate, piece: u64, ns: u64) -> u64 {
+    let t = Toll.new(.Some(rate), 0)
+    let (now, said): (u64, u64) = (0, 0)
+    while now < ns {
+        said += piece
+        now = if t.pay(piece, now) { t.until } else { now + 1_000 }
+    }
+    said
+}
+
+test "a client may say so much a second, however large its pieces are" {
+    let t = Toll.new(.Some(Rate { bytes_per_second: 1_000 }), 0)
+    assert !t.pay(50, 0) && t.pay(50, 0) && t.until == 100 * MILLI
+    assert t.pay(250, 100 * MILLI) && t.until == 300 * MILLI
+    // A long pause gives it no more than its burst.
+    assert !t.pay(99, 60 * SECOND) && t.pay(1, 60 * SECOND)
+    // Without a limit, and with the highest.
+    let (free, high) = (Toll.new(.None, 0), Toll.new(.Some(Rate { bytes_per_second: std.u64.MAX, burst: .Some(std.u64.MAX) }), 0))
+    for k in 0..100u64 { assert !free.pay(65_536, k) && !high.pay(65_536, k * 1_000_000 * SECOND) }
+    for piece in [22u64, 1_200, 65_536] {
+        let said = said_in(Rate { bytes_per_second: 100_000, burst: .Some(20_000) }, piece, 20 * SECOND)
+        assert said >= 1_900_000 && said <= 2_020_000 + piece
+    }
+}
+
+test "a rate that lets nobody say anything is refused" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for rate in [Rate { bytes_per_second: 9 }, Rate { bytes_per_second: 100, burst: .Some(0) }] {
+            let config = plain()
+            config.rate = .Some(rate)
+            let made = try RelayServer.bind(config)
+            let refused = match move made {
+                .Ok(s) => {
+                    s.close()
+                    false
+                },
+                .Err(e) => e is .Invalid { .. },
+            }
+            assert refused
+        }
+    }
+}
+
+test "a client over its rate costs an idle relay nothing, and does not count as silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+        let config = plain()
+        config.rate = .Some(Rate { bytes_per_second: 2_000 })
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        for i in 0..2 { let _ = all[i].news() }
+        // More than is read at once, so the poller has something to tell all the time.
+        for _ in 0..4 { all[0].put(packet_to(0x33, "x".repeat(50_000)))? }
+        assert until(mut relay, mut all) { _, all => !all[1].heard.is_empty() }?
+        for _ in 0..20 {
+            all[0].turn(true)
+            relay.step(1)?
+        }
+        let (steps, start) = (0u64, std.sys.Clock.now())
+        while std.sys.Clock.now() < start + SECOND {
+            relay.step(1_000)?
+            steps += 1
+        }
+        assert steps <= 4
+        assert all[1].news().len() == 1
+        // Nor is it read when it is there that something waits for it: that is only sent.
+        let .Some(k) = relay.guests.view_linear().find_index({ g => g.id == id_of(0x19).to_bytes() }) else { fail std.NotFound {} }
+        let heard = relay.guests[k].heard
+        for _ in 0..3 {
+            relay.guests[k].wants_room = true
+            assert relay.guests[k].watch(mut relay.poller)
+            relay.step(100)?
+        }
+        assert relay.guests[k].heard == heard && !relay.guests[k].wants_room
+        // It would be let go after 30 seconds, and asked after 15. The other one says something.
+        for _ in 0..2 {
+            Warp.skip(14)
+            all[1].mark()
+            assert until(mut relay, mut all) { _, all => all[1].owed == 0 }?
+        }
+        all[0].turn(true)
+        assert !all[0].over && all[0].news() == [iroh.RelayFrame.RateLimited]
+        // Its time has come: it is heard again, and told no second time.
+        Warp.skip(14)
+        assert until(mut relay, mut all) { _, all => all[1].heard.filter({ f => is_packet_from(f, 0x19) }).len() > 0 }?
+        assert !all[0].over && all[0].news().filter({ f => f == iroh.RelayFrame.RateLimited }).is_empty()
+    } }
+}
