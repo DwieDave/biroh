@@ -76,11 +76,13 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 | Run your own relay | yes |
 | Direct paths through real home routers | not tried yet |
 | Datagrams, one-way streams | yes |
-| Notice by itself that the machine changed networks | no, you call `network_changed` |
-| Port mapping at the router, offering our own IPv6 addresses by itself | not yet |
+| Notice by itself that the machine changed networks | yes, within about 5 seconds |
+| Port mapping at the router | yes, with `port_mapping`. Tried with our own test routers only |
+| Offer our own IPv6 address by itself | yes, one of them |
 | [Decide who may connect](docs/connections.md#who-may-come-in) before the handshake | yes, with `ask_first` |
 | Send before the handshake is over (0-RTT), record connections for qlog | yes, both are off unless you turn them on |
-| Plugging in a lookup of your own, adding relays while bound | not yet; `add_address` and `set_relay` do a part of it |
+| Plug in a lookup of your own | yes, with `own_lookup` |
+| Add and remove relays while bound | yes, with `add_relay` and `remove_relay` |
 | Search in the local network | no |
 
 ## Speed

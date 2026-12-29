@@ -32,7 +32,7 @@ A connection has several paths at once, as in iroh. Both ends exchange their add
 - `add_address` names more addresses of a peer that you found out yourself, during a dial or later.
 - Endpoints before 0.3 have messages of their own for this (`punch.blood`), which begin with `ff-offer` and `ff-probe`. We still speak them with those, and with everybody if `max_paths` is 1.
 - An iroh app that echoes datagrams keeps a biroh 0.2 endpoint on the relay: it sends those messages back too.
-- Call `network_changed` when the machine moves to another network. Without it, only the regular probes notice a dead path.
+- An endpoint notices within about 5 seconds that the machine moved to another network. Call `network_changed` if the system tells you sooner, or if you turned `watch_network` off.
 - Behind home routers (NAT), somebody outside has to tell each endpoint its public address. See [public addresses](relays.md#public-addresses).
 - The connection stays on the relay between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked.
 - We have tried all of this on one machine only, never across real routers.
@@ -42,7 +42,7 @@ A connection has several paths at once, as in iroh. Both ends exchange their add
 Whoever dialled looks for a direct path, in rounds.
 
 - A round begins at once when your own addresses or your relay change.
-- It also begins at once when the peer names a new address or the last direct path is lost, but only four times in the life of a connection. After that such a round waits until 5 seconds have passed since the last one. `network_changed` gives the four back.
+- It also begins at once when the peer names a new address or the last direct path is lost, but only four times in the life of a connection. After that such a round waits until 5 seconds have passed since the last one. When your own machine changes networks, the four are there again.
 - If a round finds no good path, one more follows after 5 seconds, then one every 60 seconds. Good means 10 ms there and back or less.
 - A peer that names more than 64 addresses between two rounds waits a minute for the next.
 
@@ -126,11 +126,11 @@ For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an 
 
 ## Memory after many callers
 
-An endpoint keeps the room that it once needed for connections open at the same time: 5.8 MB after 256 and 11.5 MB after 800. At most 1,024 can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
+An endpoint keeps the room that it once needed for connections open at the same time. At most 1,024 can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
 
 On macOS the resident size (RSS) stays near its peak, because the system leaves freed pages with the process. Look at the footprint instead, which `footprint` and `vmmap --summary` show.
 
 ## Other limits
 
-- Our own IPv6 addresses are offered only if `listen` names each of them, or once the relay's host has told us the one that `[::]` has.
+- With a socket at `[::]` an endpoint offers one IPv6 address by itself, the one from which the system would send. iroh offers all. Name the others in `listen`.
 - Linux has passed the tests in CI, on x86-64 and arm64. We haven't measured or used it beyond that.
