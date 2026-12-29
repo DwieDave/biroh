@@ -22,7 +22,7 @@ A relay passes packets between endpoints that can't reach each other directly. I
   | 1 MiB | 1.58 ms | 0.07 % | 356 MB/s | 372 MB/s |
   | 2 MiB, as it is | 1.59 ms | 0 | 370 MB/s | 442 MB/s |
 
-  Medians of 12 rounds over https with two threads, on 29 December 2026. The relay and both endpoints ran on one busy Mac, so the times vary a lot. The endpoints were a trial build, the same one in every round. The loss is that of the runs with the key. We kept 2 MiB because it loses nothing. A smaller `queue` should bring the key back sooner too, but it also leaves less room for a client whose own line is slow. We have not measured that.
+  Medians of 12 rounds over https with two threads, on 29 December 2026. The relay and both endpoints ran on one busy Mac, so the times vary a lot. The endpoints were 0.3.2 with one change on trial in every round: QUIC gives back the memory of a stream's buffer when it is empty. The loss is that of the runs with the key. Compare these rows only with each other: the [changes](changes.md) name 0.91 ms and 977 MB/s for the same 2 MiB, from other runs with other endpoints and another load, and we have not looked into what makes the difference. We kept 2 MiB because no packet was lost with it in any of the 12 rounds. A smaller `queue` should bring the key back sooner too, but it also leaves less room for a client whose own line is slow. We have not measured that.
 
 | Limit | |
 |---|--:|
