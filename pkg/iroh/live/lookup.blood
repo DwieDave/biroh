@@ -160,6 +160,7 @@ priv fn End.says(e: End, k: u64) -> iroh.EndpointAddr needs { std.sys.Net } {
 /// Our address is another now: the app hears of it, and the servers if it makes a difference there.
 fn End.tell_address(mut e: End) needs { std.sys.Net } {
     e.events.push(.Address(e.address()))
+    e.watch.told = local_addrs(e)
     e.retell()
     e.look_again()
 }
