@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.7
+
+Change the tags of `iroh` and `iroh.live`; your code can stay as it is, and bquic is still v0.3.4.
+
+**Take this version for an app on a phone, or on anything else that moves from one network to another.**
+
+- **After a change of network a direct connection could go on sending to a path that was gone, although your app had called `network_changed`.** The call looked for new addresses, but did not ask whether the paths in use still worked. A connection that had nothing of its own to say just then noticed it only some seconds later. Until then messages were lost, and what a stream carried came late. Now that call has every connection ask each of its paths at once, as iroh does, whichever end dialled.
+
+Known: if the end that was called moves to an address which the other end knew before, and nothing gets through on the old path in either direction, it can still take about five seconds until the connection is direct again. Meanwhile it goes over the relay, if there is one.
+
 ## 0.3.6
 
 Change the tags of `iroh` and `iroh.live`; your code can stay as it is, and bquic is still v0.3.4.

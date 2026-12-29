@@ -1,7 +1,7 @@
 /// Measures the parts of a connection by themselves.
 Package {
     name: "iroh_speed"
-    version: "0.3.6"
+    version: "0.3.7"
     entry: "iroh_speed.main"
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
