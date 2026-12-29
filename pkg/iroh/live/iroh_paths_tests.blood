@@ -739,6 +739,27 @@ test "which of two relays is taken over several rounds" {
     assert ours_after([[10, 20, 0], [10, 20, 0], [0, 0, 30]]) == [.Some(0), .Some(0), .Some(2)]
 }
 
+/// What the first `n` who knock at `door` say, while `e` goes on for five seconds at most.
+priv fn asked_at(mut e: End, door: std.os.Fd, n: u64) -> Vec<str> needs { std.sys.Host, bquic.native.Native } {
+    let asked: Vec<str> = []
+    let count: u64 = 1
+    for _ in 0..500 {
+        alone(mut e, 5, mut count) ?? ()
+        let came = try std.sys.Net.accept(door)
+        if move came is .Ok(fd) {
+            let line = std.bytes.Bytes.new()
+            for _ in 0..100 {
+                alone(mut e, 5, mut count) ?? ()
+                if line.is_empty() && (std.sys.Net.readable(fd) ?? 0) > 0 { let _ = std.sys.Net.recv_upto(fd, mut line, 1_000) ?? 0 }
+            }
+            std.sys.Net.close_quiet(move fd)
+            asked.push(line.to_str() ?? "")
+        }
+        if asked.len() == n { break }
+    }
+    asked
+}
+
 test "how far relays are is asked through the proxy, too" {
     provide { std.sys.Host, bquic.native.Native } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -749,22 +770,7 @@ test "how far relays are is asked through the proxy, too" {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], relays }, 1)?
-        let asked: Vec<str> = []
-        let count: u64 = 1
-        for _ in 0..500 {
-            alone(mut e, 5, mut count) ?? ()
-            let came = try std.sys.Net.accept(door)
-            if move came is .Ok(fd) {
-                let line = std.bytes.Bytes.new()
-                for _ in 0..100 {
-                    alone(mut e, 5, mut count) ?? ()
-                    if line.is_empty() && (std.sys.Net.readable(fd) ?? 0) > 0 { let _ = std.sys.Net.recv_upto(fd, mut line, 1_000) ?? 0 }
-                }
-                std.sys.Net.close_quiet(move fd)
-                asked.push(line.to_str() ?? "")
-            }
-            if asked.len() == 2 { break }
-        }
+        let asked = asked_at(mut e, door, 2)
         end_close(move e, std.sys.Clock.now())
         asked.sort()
         assert asked == ["CONNECT one.invalid:80 HTTP/1.1\r\n\r\n", "CONNECT two.invalid:80 HTTP/1.1\r\n\r\n"]

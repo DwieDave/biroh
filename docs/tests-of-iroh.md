@@ -278,3 +278,59 @@ iroh's tests of these run on Linux with simulated routers. Ours have a town in o
 | `open_senders_stop_batching_after_a_refused_segmented_send` | Where the system can't send packets in bursts, they go one by one. | Not ours: bquic sends the bursts |
 | `dropped_relay_transmit_releases_send_queue_slot` | A task that sends nothing holds no place in the queue to the relay. | Not ours: there is no such queue |
 | `test_bind_sorting` | Of several sockets of one family the one with the narrowest network goes first. | **Different**: ours sends from the first one in `Config.listen` |
+
+## Lookups and records
+
+biroh asks lookup servers and publishes there, and has no lookup server of its own. In our tests iroh's own server or a small stand-in is asked, on this machine.
+
+### `iroh/src/address_lookup.rs`, `address_lookup/memory.rs`, `address_lookup/pkarr.rs`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `address_lookup_simple_shared`, `address_lookup_simple_shared_with_arc` | An id is enough for a dial when a lookup knows the peer. | `lookup_tests`, "an app that looks up peers itself is asked, and its answer connects"; `pkg/iroh/memory_tests`, "with a lookup an id is enough, for whoever says where it is" |
+| `address_lookup_combined_with_empty_and_right`, `address_lookup_combined_with_empty_and_wrong`, `address_lookup_succeeds_after_other_resolver_errors` | One lookup that knows better is enough beside others that know nothing, know something wrong or fail. | New: `iroh_lookup_tests`, "an old address, and servers that know an old one, refuse or say nothing, do not keep a dial from the server that knows" |
+| `address_lookup_with_wrong_existing_addr` | A dial that was given an old address asks the lookups, too. | The same test |
+| `address_lookup_combined_wrong_only` | A wrong address alone leads nowhere, and the dial ends. | `dial_tests`, "a dial that leads nowhere ends once" |
+| `concurrent_connects_not_blocked_by_slow_lookup`, `concurrent_connects_do_not_race_on_empty_resolve` | A lookup without an answer holds up no dial to anybody else, and two dials at once to one peer both wait for theirs. | New: `iroh_lookup_tests`, "a peer that nobody finds holds up no other dial, two at once to one peer both connect, and the first ends after ten seconds" |
+| `pending_resolve_survives_actor_idle_timeout` | A dial waits for its lookup for more than a minute. | **Different**: ours gives a lookup up after ten seconds and says so. The same test |
+| `address_lookup_metrics` | Lookups are counted, those that failed and what each service did. | `lookup_tests`, "of several lookup servers one is enough, and only when all have said no the dial is over". **Different**: ours counts all servers together, and `Closed` names each with what it said |
+| `concurrent_address_lookup_addr_filter` | What is published can be the relay alone. | `pkg/iroh/memory_tests`, "only IP addresses, or only the relay, may be said, but nothing at all is no choice"; `lookup_tests`, "an app chooses what a lookup server says of it" |
+| `dns_resolve`, `pkarr_publish_dns_resolve`, `pkarr_publish_dns_address_lookup` | What an endpoint publishes over HTTP, its text too, is found through a name server, and leads to a connection. | `lookup_tests`, "finds an iroh endpoint by its id, and is found, through iroh's own name server" |
+| `test_basic` in `memory.rs` | An app can say where a peer is, and take that back. | `pkg/iroh/record_tests`, "a book adds what it is told, and forgets by who said it" (`known`) |
+| `test_provenance` | An address says who named it. | `lookup_tests`, "an app that looks up peers itself is asked, and its answer connects" |
+| `resolver_uses_endpoint_proxy` | A lookup server is asked through the proxy. | New: `iroh_lookup_tests`, "a lookup server is asked through the proxy that is named for it". **Different**: the proxy is named for each relay and lookup server, and not once for the endpoint |
+
+### `iroh-dns/src`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `txt_attr_roundtrip`, `signed_packet_roundtrip` | A record gives back the relay, the addresses and the text that went in. | `pkg/iroh/record_tests`, "a record says where its signer is, and nobody can change it", "a record carries a text, which nobody else can change" |
+| `test_from_txt_lookup` | Of several addresses in a name server's answer all count. | `pkg/iroh/record_tests`, "a name server's answer is read, and any other packet is not one", "entries that are not known are left out" |
+| `txt_attr_roundtrip_with_custom_addr`, `signed_packet_roundtrip_with_custom_addr` | The same with addresses of an app's own transports. | Not ours, by decision |
+| `builder_named_nameservers_carry_server_name` | A name server over TLS or HTTPS has a name that its certificate must be for. | `resolve_tests`, "a name server is asked by UDP, TCP, TLS and HTTPS", "a name server with a certificate for somebody else, or of somebody unknown, is not even asked" |
+| `empty_fallback_list_uses_public_resolvers`, `disable_fallback_drops_the_public_resolvers`, `explicit_fallback_list_replaces_the_defaults` | Where the system names no name server, public ones are asked, unless the app says otherwise. | **Different**: ours never asks a name server that neither the app nor the system named |
+| `stagger_basic` | A question that gets no answer is asked again beside the first, and the first good answer counts. | `resolve_tests`, "an answer that does not fit into UDP is fetched by TCP, and so is one that does not come", "a name server that cannot tell, hangs up or names more bytes than come is told of, and another is asked" |
+| `jitter_test_zero`, `jitter_test_nonzero_lower_bound`, `jitter_test_nonzero_upper_bound` | The pauses in between vary by a fifth. | **Different**: ours are always the same |
+| `custom_resolver` | An app can answer for names itself. | `live_tests`, `link_tests`, "a relay's name is asked for once, waited for with a bound": whoever drives the endpoint gets `LookUp` and answers with `found` |
+
+### `iroh-base/src`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `test_from_str` | Keys and ids survive their text. | `pkg/iroh/identity_tests`, "keys, text forms and signatures match iroh", "a secret key survives its text and byte forms" |
+| `test_regression_parse_endpoint_id_panic` | A text that is no id is refused and is no crash. | `pkg/iroh/identity_tests`, "parses what iroh parses and refuses the rest" |
+| `test_public_key_postcard`, `public_key_postcard`, `public_key_json`, `signature_postcard`, `test_roundtrip_new_addr_type` | Ids, signatures and addresses survive two of Rust's formats. | Not ours: an app stores the bytes or the text, and nothing of these formats goes over the network |
+| `test_custom_addr_roundtrip`, `test_custom_addr_serde_roundtrip`, `test_custom_addr_deserialize_is_canonical`, `test_custom_addr_deserialize_oversized_inline`, `test_endpoint_addr_deserialize_arbitrary_bytes`, `test_custom_addr_parse_errors` | The same for addresses of an app's own transports, and that no bytes crash whoever reads them. | Not ours, by decision |
+| `test_relay_url_debug_display`, `test_relay_url_absolute`, `test_relay_url_signature_canonical` | A relay's URL has one spelling, and a full stop after its host stays until it is signed. | `pkg/iroh/relay_tests`, "relay URLs get one spelling" |
+| `test_relay_url_path_trailing_slash`, `test_relay_url_deserialize_trailing_slash` | A path ends with a slash. | The same test. **Different**: ours drops a query (`?x=1`) when it reads the URL, iroh when it signs it |
+| An example in `key.rs` | A secret key can be made of random bytes. | `pkg/iroh/identity_tests`, "generated keys differ" |
+
+### `iroh-dns-server`
+
+| iroh's test | It proves | Here |
+|---|---|---|
+| `pkarr_publish_dns_resolve` in `lib.rs`, `integration_smoke`, `default_binds_reachable_v4_and_v6` | A record that comes over HTTP is there over DNS, by both families. | Not ours: there is no such server here. That we get along with iroh's: `lookup_tests`, "finds an iroh endpoint by its id, and is found, through iroh's own server over HTTP", "… through iroh's own name server" |
+| `integration_mainline` | The server also finds records in the BitTorrent DHT. | Not ours, for the same reason. An app that wants the DHT can answer `Seek` |
+| `missing_type_at_existing_name_is_nodata`, `store_eviction`, `future_dated_packet_is_not_kept_past_eviction`, `dht_zone_insert_cost_is_independent_of_cache_size`, `dht_cache_metric_counts_zones`, `missing_record_lookup_keeps_cached_zone`, `undecodable_packet_gets_refused_and_stays_in_cache`, `cache_miss_decodes_outside_the_cache_lock`, `record_set_append_origin_does_not_compare_records`, `record_set_append_origin_keeps_record_ttls`, `serialize_deserialize_roundtrip`, `deserialize_old_format_without_last_seen_prefix`, `remove_in_memory` | What the server keeps, for how long, and how it answers from that. | Not ours: there is no such server here |
+| `test_listen_backlog`, `server_rejects_unfinished_request_body`, `test_idle_connection_closed`, `test_doh`, `test_https_key_exchange_post_quantum_hybrid`, `test_https_key_exchange_classical_client`, `pkarr_put_body_releases_read_buffers`, `dns_query_body_releases_read_buffers`, `test_handshake_timeout` | Its web server takes no harm from slow or strange clients. | Not ours, for the same reason. For our relay: "Relay server and client" |
+| `ipv6_addresses_of_one_prefix_share_rate_limit`, `smart_rate_limit_keys_on_forwarded_address`, `simple_rate_limit_ignores_forwarded_address`, `ipv4_mapped_peers_keep_their_own_key`, `ipv6_networks_keep_their_own_key` | Whose requests it counts together. | Not ours, for the same reason. How our relay counts hosts: `server_tests`, "a relay takes only so many clients" |
