@@ -148,15 +148,17 @@ priv fn Router.serve(mut r: Router, mut c: Call) -> bool needs { std.sys.Net } {
     true
 }
 
-/// Lets time pass for both until `to`, by a clock of the test's own. How often the address became another.
+/// Lets time pass for both until `to`, by a clock of the test's own, ten times as fast as the real one: some machines sleep far longer than they
+/// are told. How often the address became another.
 priv fn pass(mut m: Mapper, mut r: Router, mut now: u64, to: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let changes: u64 = 0
     while now < to {
+        let began = std.perf.now_ns()
         if m.step(now) { changes += 1 }
         r.work()?
         if m.stage == .Rest { now = std.num.max(now, std.num.min(to, m.due(now))) } else {
-            now = std.num.min(to, now + 10 * MILLI)
             std.sys.Clock.sleep(std.time.millis(1))
+            now = std.num.min(to, now + std.num.min(10 * (std.perf.now_ns() - began), PACE_NS))
         }
     }
     changes
@@ -164,8 +166,9 @@ priv fn pass(mut m: Mapper, mut r: Router, mut now: u64, to: u64) -> u64 needs {
 
 priv const HOUR: u64 = 3_600 * SECOND
 
-/// What a router of this kind hears in the first seconds, in the next six minutes and at the end, and what we have after the first.
-priv fn story(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+/// What a router of this kind hears in the first seconds, in the next six minutes and at the end, and what we have after the first. The end is
+/// left out unless `to_end`: where we have no port nothing comes, and that takes two seconds to see.
+priv fn story(ways: Ways, to_end: bool = true) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     let r = router(ways)?
     errdefer r.drop()
     let m = Mapper.new(5000, r.rules()?)?
@@ -173,7 +176,8 @@ priv fn story(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Cl
     let told = try tell(mut m, mut r, mut now)
     m.close()
     // Even on one machine a packet may come a moment after it was sent.
-    for _ in 0..2_000 {
+    let until = std.perf.now_ns() + 2 * SECOND
+    while to_end && std.perf.now_ns() < until {
         r.work() ?? ()
         if !r.heard.is_empty() { break }
         std.sys.Clock.sleep(std.time.millis(1))
@@ -201,7 +205,7 @@ test "each protocol gets us a port, asks for it again every five minutes and giv
 
 /// The first part of a story: what the router heard in ten seconds, and what we had then.
 priv fn start(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
-    let parts = story(ways)?.split(" | ")
+    let parts = story(ways, false)?.split(" | ")
     "${parts[0]} | ${parts[1]}"
 }
 

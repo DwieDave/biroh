@@ -243,9 +243,10 @@ test "an answer to the question for our address counts although it comes two sec
         defer b.close()
         let e = wonders_at(a.addr)?
         // The questions wait in the server's socket meanwhile.
-        for _ in 0..20 {
+        let until = std.sys.Clock.now() + 2 * SECOND
+        while std.sys.Clock.now() < until {
             e.scout_tick(std.sys.Clock.now())
-            std.sys.Clock.sleep(std.time.millis(100))
+            std.sys.Clock.sleep(std.time.millis(10))
         }
         let (early, tried) = (e.socks[0].seen, e.socks[0].scouted)
         let who = try introduced(mut e, mut a)

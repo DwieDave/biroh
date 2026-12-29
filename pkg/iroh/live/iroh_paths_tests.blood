@@ -334,7 +334,10 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
     // The system takes real time to hand over what was sent, and nothing may come late because of that. What is not there
     // after half a second is not coming.
     let still = false
-    for _ in 0..25_000 {
+    let until = std.perf.now_ns() + SECOND / 2
+    for k in 0..25_000u64 {
+        // A few looks at least, also when this machine was busy with something else.
+        if k > 100 && std.perf.now_ns() >= until { break }
         if !Town.is_stalled() { for k in 0..s.relay.len_linear() { s.relay[k].step(0)? } }
         s.four.step(0)?
         s.six.step(0)?
