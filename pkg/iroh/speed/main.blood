@@ -39,36 +39,56 @@ priv fn tls(size: u64, rounds: u64) -> u64 needs { bquic.native.Native, std.sys.
     (std.perf.now_ns() - start) / rounds
 }
 
-priv const URL: str = "http://127.0.0.1:45000"
-priv const TLS_URL: str = "https://localhost:45000"
+/// `port` is the relay's, and the two after it are the ends'. `key` is the first byte of both keys, or 0. With their own of both,
+/// several rounds can run at once.
+priv struct Place { how: str, port: u16 = 45_000, key: u8 = 0 }
+
+priv fn Place.of(how: str, args: Vec<str>) -> Place fails { std.Malformed, std.Overflow } {
+    let p = Place { how: how.clone() }
+    for a in args {
+        if a.starts_with("port=") { p.port = std.num.min(std.num.parse_u64(a[5..])?, 65_000).to_u16() }
+        if a.starts_with("key=") { p.key = std.num.min(std.num.parse_u64(a[4..])?, 255).to_u8() }
+    }
+    p
+}
+
+priv fn Place.url(p: Place) -> str { if p.how == "tls" { "https://localhost:${p.port}" } else { "http://127.0.0.1:${p.port}" } }
+
+/// The key of end 1 or 2.
+priv fn Place.key_of(p: Place, end: u8) -> iroh.SecretKey {
+    let bytes = [end; 32]
+    if p.key > 0 { bytes[0] = p.key }
+    iroh.SecretKey.from_bytes(bytes)
+}
+
 /// Of `testdata/ca.pem`.
 priv const CA_SHA256: str = "f5c8b7ac5c3210689629ff75ae6e9397cf9a675b282bb501645ec3bc31145ce5"
 
-priv fn relay_at(how: str) -> iroh.Relay {
-    if how != "tls" { return iroh.Relay { url: URL } }
+priv fn Place.relay(p: Place) -> iroh.Relay {
+    if p.how != "tls" { return iroh.Relay { url: p.url() } }
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(CA_SHA256, mut pin) ?? 0
-    iroh.Relay { url: TLS_URL, ca_sha256: .Some(pin) }
+    iroh.Relay { url: p.url(), ca_sha256: .Some(pin) }
 }
 
-priv fn goes_by_relay(how: str) -> bool { how != "direct" && how != "shaped" }
+priv fn Place.goes_by_relay(p: Place) -> bool { p.how != "direct" && p.how != "shaped" }
 
-/// Where `take` is. For `shaped` that is only on IPv6, and `line.c` stands before it at port 45003.
-priv fn other(how: str) -> iroh.EndpointAddr {
-    let two = iroh.SecretKey.from_bytes([2u8; 32])
+/// Where `take` is. For `shaped` that is only on IPv6, and `line.c` stands before it at the port after its own.
+priv fn Place.other(p: Place) -> iroh.EndpointAddr {
+    let two = p.key_of(2)
     defer two.wipe()
-    if goes_by_relay(how) { return iroh.EndpointAddr { id: two.id(), relay: .Some(relay_at(how).url) } }
-    iroh.EndpointAddr { id: two.id(), direct: [std.sys.SocketAddr.localhost(if how == "shaped" { 45_003 } else { 45_002 })] }
+    if p.goes_by_relay() { return iroh.EndpointAddr { id: two.id(), relay: .Some(p.url()) } }
+    iroh.EndpointAddr { id: two.id(), direct: [std.sys.SocketAddr.localhost(p.port + (if p.how == "shaped" { 3 } else { 2 }))] }
 }
 
-priv fn bound(byte: u8, how: str, base: iroh.Config) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
-    let key = iroh.SecretKey.from_bytes([byte; 32])
+priv fn bound(end: u8, p: Place, base: iroh.Config) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+    let key = p.key_of(end)
     defer key.wipe()
-    let relayed = goes_by_relay(how)
+    let relayed = p.goes_by_relay()
     let config = base.clone()
-    if relayed { config.relay = .Some(relay_at(how)) } else {
-        let port = 45_000 + byte.to_u16()
-        config.listen = [if how == "shaped" && byte == 2 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }]
+    if relayed { config.relay = .Some(p.relay()) } else {
+        let port = p.port + end.to_u16()
+        config.listen = [if p.how == "shaped" && end == 2 { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }]
     }
     let at = iroh.Endpoint.bind(key, config)?
     while relayed && iroh.Endpoint.address(at)?.relay == .None {
@@ -149,8 +169,8 @@ priv fn take(at: iroh.Binding, mut ears: Ears, pauses: bool) needs { iroh.Endpoi
 }
 
 /// How long one byte takes there and back every 5 ms, for 2 seconds alone and for `seconds` beside a stream that never ends.
-priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { iroh.Endpoint, std.sys.Dns, std.sys.Stdio } fails { iroh.Error } {
-    let conn = iroh.Endpoint.connect(at, other(how), "speed")?
+priv fn keys(at: iroh.Binding, p: Place, mut ears: Ears, seconds: u64) needs { iroh.Endpoint, std.sys.Dns, std.sys.Stdio } fails { iroh.Error } {
+    let conn = iroh.Endpoint.connect(at, p.other(), "speed")?
     while !(ears.next(at, 1_000)? is .Some(.Connected { .. })) {}
     let (key, bulk) = (iroh.Endpoint.open(conn)?, iroh.Endpoint.open(conn)?)
     let (block, got) = (std.bytes.Bytes.zeroed(65_536), std.bytes.Bytes.new())
@@ -190,20 +210,20 @@ priv fn keys(at: iroh.Binding, how: str, mut ears: Ears, seconds: u64) needs { i
 }
 
 /// `take` or `keys`.
-priv fn listen(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { iroh.Endpoint, std.sys.Dns, std.sys.Poll, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
+priv fn listen(what: str, p: Place, args: Vec<str>, config: iroh.Config) needs { iroh.Endpoint, std.sys.Dns, std.sys.Poll, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
     let by_work = args.contains("work")
-    let at = bound(if what == "take" { 2 } else { 1 }, how, config)?
+    let at = bound(if what == "take" { 2 } else { 1 }, p, config)?
     let ears = Ears { poller: [], events: [] }
     if by_work { ears.poller.push(iroh.Endpoint.lend(at)?) }
-    if what == "take" { take(at, mut ears, args.contains("pauses"))? } else { keys(at, how, mut ears, if args.contains("longer") { 40 } else if args.contains("long") { 12 } else { 5 })? }
+    if what == "take" { take(at, mut ears, args.contains("pauses"))? } else { keys(at, p, mut ears, if args.contains("longer") { 40 } else if args.contains("long") { 12 } else { 5 })? }
     iroh.Endpoint.close_within(at, 3_000)?
     if by_work { std.sys.Poll.close(mut ears.poller[0])? }
 }
 
 /// Sends `rounds` streams of 100 MiB, one after the other.
-priv fn give(how: str, rounds: u64, config: iroh.Config) needs { iroh.Endpoint } fails { iroh.Error } {
-    let at = bound(1, how, config)?
-    let conn = iroh.Endpoint.connect(at, other(how), "speed")?
+priv fn give(p: Place, rounds: u64, config: iroh.Config) needs { iroh.Endpoint } fails { iroh.Error } {
+    let at = bound(1, p, config)?
+    let conn = iroh.Endpoint.connect(at, p.other(), "speed")?
     while !(iroh.Endpoint.next(at, 1_000)? is .Some(.Connected { .. })) {}
     let block = std.bytes.Bytes.zeroed(65_536)
     for _ in 0..rounds {
@@ -222,12 +242,54 @@ priv fn give(how: str, rounds: u64, config: iroh.Config) needs { iroh.Endpoint }
     iroh.Endpoint.close_within(at, 3_000)?
 }
 
-priv fn relay(how: str, args: Vec<str>) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error, std.Malformed, std.Overflow } {
-    let config = iroh.live.RelayServerConfig { listen: std.sys.SocketAddr.localhost(45_000) }
-    if how == "tls" {
+/// Two ends with two connections over the relay, the older of which moves to the direct path. End 1 says its last words and leaves, while
+/// end 2 does nothing, and for `late` ms more. Says how many goodbyes end 2 then hears, and after how long.
+priv fn leave(p: Place, late: u64, config: iroh.Config) needs { iroh.Endpoint, std.sys.Clock, std.sys.Stdio } fails { iroh.Error } {
+    let (one, two) = (config.clone(), config.clone())
+    one.listen = [std.sys.SocketAddr.localhost(p.port + 1)]
+    two.listen = [std.sys.SocketAddr.localhost(p.port + 2)]
+    let (a, b) = (bound(1, p, one)?, bound(2, p, two)?)
+    let (first, up, moved, end) = (iroh.Endpoint.connect(a, p.other(), "speed")?, 0u64, 0u64, std.perf.now_ns() + 20_000_000_000)
+    // Each end tells of both connections and of the first one's move.
+    while up < 4 || moved < 2 {
+        if std.perf.now_ns() > end { fail .Io { why: "$up of 4 up and $moved of 2 moved after 20 s" } }
+        for at in [a, b] {
+            match iroh.Endpoint.next(at, 5)? {
+                .Some(.Connected { conn, .. }) => {
+                    up += 1
+                    if at == b && up <= 2 { iroh.Endpoint.trust(conn) }
+                },
+                .Some(.Moved { direct: .Some(_), .. }) => {
+                    moved += 1
+                    if moved == 2 { let _ = iroh.Endpoint.connect(a, p.other(), "speed")? }
+                },
+                _ => (),
+            }
+        }
+    }
+    let _ = iroh.Endpoint.write(iroh.Endpoint.open(first)?, "the last words")?
+    let start = std.perf.now_ns()
+    iroh.Endpoint.close_within(a, 3_000)?
+    let closed = std.perf.now_ns()
+    std.sys.Clock.sleep(std.time.millis(late.to_i64()))
+    let (again, heard, lost) = (std.perf.now_ns(), 0u64, 0u64)
+    while heard + lost < 2 && std.perf.now_ns() < again + 40_000_000_000 {
+        match iroh.Endpoint.next(b, 100)? {
+            .Some(.Closed { why: .ByPeer { .. }, .. }) => heard += 1,
+            .Some(.Closed { .. }) => lost += 1,
+            _ => (),
+        }
+    }
+    std.sys.Stdio.eprintln("Closed ${if heard == 2 { "heard" } else { "NOT heard" }}: $heard of 2 after ${(std.perf.now_ns() - again) / 1_000} us, close_within took ${(closed - start) / 1_000_000} ms")
+    iroh.Endpoint.close(b)?
+}
+
+priv fn relay(p: Place, args: Vec<str>) needs { std.sys.Fs, bquic.native.Native, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error, std.Malformed, std.Overflow } {
+    let config = iroh.live.RelayServerConfig { listen: std.sys.SocketAddr.localhost(p.port) }
+    if p.how == "tls" {
         let chain = std.bytes.Bytes.new()
         for name in ["cert", "ca"] { chain.push_bytes(std.sys.Fs.read("pkg/iroh/live/testdata/$name.pem") ?? []) }
-        config.urls = [TLS_URL.clone()]
+        config.urls = [p.url()]
         config.cert = .Some(iroh.live.RelayCert { chain, key: std.bytes.Bytes.from_vec(std.sys.Fs.read("pkg/iroh/live/testdata/key.pem") ?? []) })
     }
     let r = iroh.live.RelayServer.bind(config)?
@@ -238,11 +300,16 @@ priv fn relay(how: str, args: Vec<str>) needs { std.sys.Fs, bquic.native.Native,
     while true { r.step(1_000)? }
 }
 
-priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, bquic.native.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+priv fn run(what: str, p: Place, args: Vec<str>, config: iroh.Config) needs { std.tasks.Tasks, bquic.native.Native, iroh.Endpoint, iroh.live.Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Fs } fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     match what {
-        "relay" => relay(how, args)?,
-        "take" | "keys" => listen(what, how, args, config)?,
-        "give" => give(how, 6, config)?,
+        "relay" => relay(p, args)?,
+        "take" | "keys" => listen(what, p, args, config)?,
+        "give" => give(p, 6, config)?,
+        "leave" => {
+            let late: u64 = 0
+            for a in args { if a.starts_with("late=") { late = std.num.parse_u64(a[5..])? } }
+            leave(p, late, config)?
+        },
         _ => {
             for size in [16_000u64, 1_200u64] {
                 let ns = tls(size, 200_000)?
@@ -257,10 +324,13 @@ priv fn run(what: str, how: str, args: Vec<str>, config: iroh.Config) needs { st
 /// accept no packet longer than Ethernet carries, as iroh does; with `bbr` they use that instead of CUBIC, and with
 /// `window=BYTES` a stream's window grows up to that. `keys` with `long` has 12 seconds beside the stream, and `take` with
 /// `pauses` stops reading for 3 of them. `relay` has a thread for each core, or `threads=N`, or with 0 calls `step` in one.
+/// `leave` beside a `relay` is both ends in one: whether a goodbye is heard by an end that was busy, and with `late=MS` for that much longer.
+/// All of them take `port=N` and `key=BYTE`, see `Place`, the same for those that belong together.
 pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let ids: Vec<iroh.EndpointId> = []
-    for byte in [1u8, 2u8] {
-        let key = iroh.SecretKey.from_bytes([byte; 32])
+    let place = provide { std.sys.Host } { Place.of(std.os.args().get_cloned(1) ?? "direct", std.os.args())? }
+    for end in [1u8, 2u8] {
+        let key = place.key_of(end)
         ids.push(key.id())
         key.wipe()
     }
@@ -278,7 +348,7 @@ pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malfor
         if args.contains("1452") { config.max_packet = 1_452 }
         if args.contains("bbr") { config.congestion = .Bbr }
         for a in args { if a.starts_with("window=") { config.max_stream_window = std.num.parse_u64(a[7..])? } }
-        run(args.get_cloned(0) ?? "tls", args.get_cloned(1) ?? "direct", args, config)?
+        run(args.get_cloned(0) ?? "tls", place, args, config)?
     }
     0
 }
