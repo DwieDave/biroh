@@ -4,8 +4,19 @@
 
 bquic is v0.3.3 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
 
+**Take this version if you let peers connect that you don't fully trust.** It mends a weakness that came from reading our own code. We know of no case where somebody used it.
+
+- **A peer could set the pace at which biroh looks for a direct path to it,** and so how fast your side sends short packets to the addresses which that peer names: one that you dialled, and one that called you, if it came directly or your app trusts it. These could be addresses inside your own network, too. The packets carry nothing of yours, and the peer did not learn what came back. **Every version before 0.3.4 was open to this unless you changed something, since biroh has direct paths on by itself** (bquic alone has them off): with peers that keep to one path since 0.1.0, with several paths since 0.3.0. Now biroh looks up to five times in a row on a connection, while the peer's addresses come in, and from then on every five seconds at most, or after a minute if a peer names more than 64 addresses in between. A change of your own network still counts at once. bquic holds the pace of a peer that called you. If you take calls from strangers and can't update yet, set `max_paths`, which is there since 0.3.0, to 1: then biroh looks only for peers that your app trusts, and a connection has one path at a time.
+
+Also mended:
+
+- **Whoever tells you your own address,** the relay's host or a reflector, could make every connection look for paths again with each new answer, and the lookup server be told each time. Now a second change within five seconds waits for the next answer.
+- **A relay that lets you in and hangs up right away** was dialled again every second. Now the pauses grow to 30 seconds, and start over once it has kept you for that long.
+- **A relay of yours looked at all its clients after every request that `Admission.answer` got,** also a stranger's. Now it does so once a second, whoever asks. So somebody who may not stay is let go after a second or so, and no longer at once.
 - **Whoever receives a lot over a relay needs less memory at the peak.** One turn takes less from the relay's connection before QUIC reads it, and no message is copied on the way. Nothing changes for whoever sends, nor over a direct path.
 - For whoever measures: `take` and `keys` of `iroh-interop` take `--at URL` and then go only over the relay there, so that iroh's two ends and ours can be compared over the same one.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.3/docs/changes.md).
 
 ## 0.3.3
 
@@ -16,6 +27,10 @@ bquic is v0.3.2 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; 
 - For whoever measures: every round of `iroh_speed` takes `port=N` and `key=BYTE`, so that several can run side by side. `leave` shows whether a peer on a relay that was busy hears the goodbye.
 
 What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.2/docs/changes.md).
+
+Known:
+
+- **A peer can set the pace at which biroh looks for a direct path to it,** and so make your side send short packets to addresses of its choice. All versions before 0.3.4 have it, [which mends it and says more](#034).
 
 ## 0.3.2
 
