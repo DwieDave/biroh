@@ -394,6 +394,8 @@ pub shareable service Endpoint {
     /// read what was sent last, for a second at most. A peer whose goodbye gets lost notices only after its `idle_ms`.
     fn close(at: Binding) fails { Error };
     /// The same, but first says goodbye to every peer and waits until each has answered, or can't be reached, for `ms` at most, never
-    /// more than a minute. 3,000 is what iroh takes. Whoever sends meanwhile is told again.
+    /// more than a minute. 3,000 is what iroh takes. Whoever sends meanwhile is told again. That it returns is no promise that the
+    /// goodbye was heard: a peer that stays silent counts as out of reach after three timeouts, on a fast line a tenth of a second. It
+    /// still hears the goodbye if it reads later and nothing got lost.
     fn close_within(at: Binding, ms: u64) fails { Error };
 }

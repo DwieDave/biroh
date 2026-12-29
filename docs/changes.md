@@ -22,7 +22,7 @@ What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/bl
 
 New:
 
-- `close_within(at, ms)` closes an endpoint like `close`, but first waits until every peer has answered the goodbye or can't be reached any more, for `ms` at most and never longer than a minute. iroh waits up to 3,000.
+- `close_within(at, ms)` closes an endpoint like `close`, but first waits until every peer has answered the goodbye or can't be reached any more, for `ms` at most and never longer than a minute. iroh waits up to 3,000. That it returns is no promise that the goodbye was heard: a peer that stays silent counts as out of reach after three timeouts, on a fast line a tenth of a second. It still hears the goodbye if it reads later and nothing got lost.
 - `accept` in `iroh.wait` also gives you a peer that opened a stream, spoke and went before you looked. One that sent only messages and went is still not accepted.
 - A relay on several threads sends a small packet that is alone from the thread that read it when the other one sleeps. Before, it woke the other one for it.
 
@@ -41,6 +41,7 @@ Known:
 
 - **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
 - A large transfer with short messages beside it may be a little slower through our relay than with 0.3.0. We saw that in an earlier state of 0.3.2 and have not measured the final one.
+- **A short message beside a large transfer waits longer than with 0.3.1's relay** when the relay runs on several threads: more of the transfer may now lie before it. 0.3.1's relay kept that wait short by throwing packets away.
 
 ## 0.3.1
 
@@ -67,7 +68,7 @@ Known:
 - **What you have not read when the peer's goodbye comes is lost.** Data that had arrived but was not read yet can't be read any more: `read` and `read_datagram` fail with `NotOpen`, also when the sender had its `Event.Delivered`. Until 0.3.2, let the side that receives last close the connection. We tested this on 0.2.2, 0.3.0 and 0.3.1, on a Mac. By the code it is the same in every earlier version and on every system. iroh still gives such data out, but the documentation of its `Connection::close` warns that they may be lost, and gives the same advice.
 - **A closed connection may seem open to the other side for a while,** until `idle_ms` is over, 30 seconds unless you set it. 0.3.0 has this too. It can happen in two ways:
   - On a Mac, over a direct path: when the peer closed the connection and its program ended at once, our side could close its socket for that peer without reading the goodbye that lay in it. By the code, the last data the peer sent just before can go with it. On Linux there is no such socket, which we also know from the code only. 0.3.2 mends this.
-  - The goodbye gets lost on its way. It is sent once and not repeated. 0.3.2 says it again when no answer comes, but not when a program closes its whole endpoint with `close`. For that there will be `close_within`, which waits for the answer.
+  - The goodbye gets lost on its way. It is sent once and not repeated. 0.3.2 says it again when no answer comes, but not when a program closes its whole endpoint with `close`. For that there will be `close_within`, which waits for the answer for a while.
 
 ## 0.3.0
 
