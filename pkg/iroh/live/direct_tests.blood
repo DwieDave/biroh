@@ -1161,6 +1161,8 @@ priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bqui
 }
 
 test "a peer that says goodbye and is gone at once is heard, though its port no longer answers" {
+    // Linux has no socket for one address alone.
+    if std.os.linux() { return }
     provide { std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try gone_at_once(move a, mut b, false)
@@ -1170,6 +1172,7 @@ test "a peer that says goodbye and is gone at once is heard, though its port no 
 }
 
 test "a goodbye is read although the socket has an error to tell, too" {
+    if std.os.linux() { return }
     provide { std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try gone_at_once(move a, mut b, true)
