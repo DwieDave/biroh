@@ -99,6 +99,10 @@ linear struct Worker {
     /// The relay's numbers, and what it has counted and not put there yet.
     numbers: Meter,
     tally: RelayCounts = RelayCounts {},
+    /// The turn of `settings` up to which it has taken what is new, and what each of its clients may say.
+    settings: RelaySettings,
+    seen: u64 = 0,
+    rate: Option<Rate> = .None,
 }
 
 /// Serves with `threads` threads beside this one, 64 at most, until its task scope is cancelled. Then all of them have ended, and
@@ -123,7 +127,7 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     for k in 0..threads {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
-        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0, numbers: s.meter() }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0, numbers: s.meter(), settings: s.settings(), seen: s.seen, rate: s.rate }))
         pollers.push_linear(std.sync.Mutex.new(move poller))
         match move made { .Ok(w) => h.wakers.push_linear(move w), .Err(e) => fail io(e) }
     }
@@ -333,9 +337,10 @@ priv fn Hall.pass_on(h: Hall, left: Vec<Seat>, id: [u8; 32], told: Set<Seat>) {
 }
 
 fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net, Admission } {
-    let Worker { guests, numbers, .. } = move w
+    let Worker { guests, numbers, settings, .. } = move w
     std.Vec.drain_with(move guests) { move g => let_go(move g, numbers) }
     numbers.close()
+    settings.close()
 }
 
 priv fn work_shift(mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, k: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } {
@@ -375,6 +380,7 @@ fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync
 {
     let now = std.sys.Clock.now()
     w.helped = 0
+    w.take_news(now)
     w.pauses.end(mut w.guests, w.at, mut poller, now)
     for event in ready {
         if event.token.raw != WAKE && w.at.lookup(event.token.raw) is .Some(i) {
@@ -438,6 +444,8 @@ priv fn Worker.seat(w: Worker, i: u64) -> Seat { Seat { worker: w.k, n: w.guests
 priv fn Worker.sit_down(mut w: Worker, move g: Guest, mut poller: std.sys.Poller, h: Hall, mut busy: Vec<u64>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let n = g.n
     let known = (try std.sys.Poll.register_fd(mut poller, g.fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))).is_ok()
+    // The door may know another rate than this thread.
+    g.toll = Toll.new(w.rate, g.heard)
     w.at.insert(n, w.guests.len_linear())
     w.guests.push_linear(move g)
     let i = w.guests.len_linear() - 1
