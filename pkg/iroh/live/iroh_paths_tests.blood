@@ -595,22 +595,24 @@ priv fn over(road: Road, first: bool, dice: u64, limit: u64) -> u64 needs { std.
     Town.shake(1)
 }
 
-test "two find each other over a bad line" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
-        let lost: Vec<u64> = []
-        // In rows as on the air, which a short talk seldom meets, and one by one.
-        for (first, rows) in [(true, true), (false, true), (true, false), (false, false)] {
-            for k in 0..9u64 {
-                let (rate, ms, some, burst) = BAD_ROADS[k]
-                let road = Road { ms, rate, lost: some, burst: if rows { burst } else { 1 } }
-                let n = provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } { over(road, first, 1_000 + k * 77 + if first { 1 } else { 0 }, 20_000 + k * 10_000)? } } }
-                lost.push(n)
-            }
-        }
-        let all: u64 = 0
-        for n in lost { all += n }
-        assert all > 50
+/// Over every bad road, on the way to the `first` of the two or to the other. How many packets were lost.
+priv fn over_all(first: bool, rows: bool) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let all: u64 = 0
+    for k in 0..9u64 {
+        let (rate, ms, some, burst) = BAD_ROADS[k]
+        let road = Road { ms, rate, lost: some, burst: if rows { burst } else { 1 } }
+        all += provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } { over(road, first, 1_000 + k * 77 + if first { 1 } else { 0 }, 20_000 + k * 10_000)? } } }
     }
+    all
+}
+
+// Two tests of eighteen talks each, since each switches between threads so often that it takes many times as long on a busy machine.
+test "two find each other over a bad line that loses packets in rows" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, true)? + over_all(false, true)? > 0 }
+}
+
+test "two find each other over a bad line that loses packets one by one" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, false)? + over_all(false, false)? > 50 }
 }
 
 /// Which way is taken in the end, when IPv4 and IPv6 take so long one way: 4, 6, or 0 for the relay.
