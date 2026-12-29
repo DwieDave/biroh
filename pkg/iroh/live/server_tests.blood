@@ -1046,3 +1046,101 @@ test "a client that says far more than its rate and falls silent does not keep i
         }
     } }
 }
+
+/// Says later whom it admits.
+priv shareable service Verdict {
+    /// 0: not yet, 1: whoever comes, 2: nobody.
+    fn say(word: u64);
+    /// How often it has been asked while it could not say.
+    fn asked() -> u64;
+}
+
+@derive(Copy)
+priv struct Mind { word: u64, asked: u64 }
+
+priv layer Later: Admission, Verdict {
+    let state: std.sync.Shared<std.sync.Mutex<Mind>> = std.sync.Shared.new_mutex<Mind>(Mind { word: 1, asked: 0 })
+    defer unwarp_later(move state)
+    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.word == 0 { s.asked += 1 }
+            s.word == 0
+        }
+    }
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+        let word = std.sync.Shared.with_mutex(state) { mut s => s.word }
+        if word != 1 || token != .Some("t") { fail Refused { why: "not you" } }
+    }
+    fn say(word: u64) { std.sync.Shared.with_mutex(state) { mut s => s.word = word } }
+    fn asked() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.asked } }
+}
+
+priv fn unwarp_later(move state: std.sync.Shared<std.sync.Mutex<Mind>>) { std.sync.Shared.release_mutex<Mind>(move state) }
+
+test "a client nobody has decided about waits, is not read and holds up nobody, and is refused after ten seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Later } { provide { WarpClock } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let waker = relay.waker()
+        defer waker.release()
+        let all = guests(mut relay, [0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        for word in [1u64, 2, 0] {
+            let _ = all[0].news()
+            Verdict.say(0)
+            all.push_linear(raw_open(relay, .Some("t"))?)
+            let k = all.len_linear() - 1
+            assert until(mut relay, mut all) { _, all => all[k].asked }?
+            all[k].log_in(0x19, url_of(relay))?
+            // It does not wait to be let in: a word that comes together with its login, or more than is read at once.
+            if word == 1 { all[k].put(packet_to(0x33, "hello"))? } else { for _ in 0..4 { all[k].put(packet_to(0x33, "x".repeat(50_000)))? } }
+            assert until(mut relay, mut all) { relay, _ => relay.undecided.len() == 1 }?
+            let before = Verdict.asked()
+            let (steps, start) = (0u64, std.sys.Clock.now())
+            while std.sys.Clock.now() < start + SECOND / 2 {
+                all[k].turn(true)
+                relay.step(1_000)?
+                steps += 1
+            }
+            assert steps <= 4
+            // The other one goes on, and nobody is asked for each of its turns.
+            for _ in 0..20 {
+                all[0].mark()
+                assert until(mut relay, mut all) { _, all => all[0].owed == 0 }?
+            }
+            assert Verdict.asked() <= before + 3
+            assert all[k].news().is_empty() && !all[k].over && all[0].news().is_empty() && inside(relay, 0x19) == (if word == 1 { 0 } else { 1 })
+            for g in relay.guests.view_linear() { assert g.rx.len() <= 70_000 }
+            if word == 0 { Warp.skip(11) } else {
+                Verdict.say(word)
+                waker.wake()
+            }
+            let start = std.sys.Clock.now()
+            assert until(mut relay, mut all) { _, all => !all[k].heard.is_empty() }?
+            let news = all[k].news()
+            if word == 1 {
+                // By the waker, not by the look once a second.
+                assert std.sys.Clock.now() < start + SECOND / 2
+                assert news == [iroh.RelayFrame.Confirmed]
+                assert until(mut relay, mut all) { _, all => all[0].packets == ["hello"] }?
+                assert inside(relay, 0x19) == 1
+            } else {
+                assert news == [iroh.RelayFrame.Denied { why: if word == 2 { "not you" } else { "nobody has decided in time" } }]
+                assert until(mut relay, mut all) { _, all => all[k].over }?
+                assert inside(relay, 0x19) == 1 && all[0].packets.is_empty()
+            }
+            assert relay.undecided.is_empty()
+        }
+    } }
+}
+
+test "everybody may use a relay but those who are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Unlisted([id_of(0x33)]) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .None)?
+        defer raw_close_all(move all)
+        assert inside(relay, 0x19) == 1 && inside(relay, 0x33) == 0
+        assert all[1].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }]
+    }
+}

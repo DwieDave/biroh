@@ -686,3 +686,30 @@ test "a relay counts who comes, what they say to each other and what it drops, b
         }
     }
 }
+
+test "with threads, too, a client waits until somebody has decided about it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Later } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        scope {
+            let work = fork { crew_at(2, false, there)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let all = crew_guests(at, false, [0x33])?
+            defer raw_close_all(move all)
+            let _ = all[0].news()
+            Verdict.say(0)
+            all.push_linear(raw_at(at, "http://${at.text()}", .Some("t"))?)
+            assert all_until(mut all) { all => all[1].asked }
+            all[1].log_in(0x19, "http://${at.text()}")?
+            all[1].put(packet_to(0x33, "hello"))?
+            assert all_until(mut all) { _ => Verdict.asked() > 0 }
+            all[0].mark()
+            assert all_until(mut all) { all => all[0].owed == 0 }
+            assert all[1].news().is_empty() && all[0].packets.is_empty()
+            Verdict.say(1)
+            assert all_until(mut all) { all => all[0].packets == ["hello"] }
+            assert all[1].news() == [iroh.RelayFrame.Confirmed]
+        }
+    }
+}
