@@ -53,7 +53,7 @@ fn End.ask_anew(mut e: End) needs { bquic.native.Native } {
 fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> bquic.Connection needs { bquic.native.Native } fails { bquic.Error, iroh.Error } {
     let host = iroh.RelayUrl.parse(r.url)?.name()
     // As iroh's client. Its packets also keep the NAT's mapping.
-    let transport = bquic.TransportConfig { take_observed: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: bquic.MIN_INITIAL_UDP_PAYLOAD }
+    let transport = bquic.TransportConfig { take_observed: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: bquic.MIN_INITIAL_UDP_PAYLOAD, initial_max_streams_bidi: 0, initial_max_streams_uni: 0 }
     let near = e.socks.view_linear()[i].near
     if r.ca_sha256 is .None && !e.trusted.is_empty_linear() { return bquic.Connection.client_with_tls(e.trusted.view_linear()[1], host, transport, near, to, now)? }
     let ctx = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: [DISCOVERY] })?
