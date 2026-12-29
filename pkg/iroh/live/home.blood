@@ -128,12 +128,16 @@ fn End.add_relay(mut e: End, relay: iroh.Relay, now: u64) needs { bquic.native.N
     if i == 0 { return e.settle_at(0, now) }
     // Whoever had one relay never measured it.
     if i == 1 && e.survey.at == .None { e.survey.at = .Some(0) }
+    // Ours is lost, or nobody has answered yet: until there is one nobody can reach us, so this one is dialled before it is measured.
+    let lost = if e.link(e.home) is .Some(k) { !e.relay_up && e.links[k].fails > 0 } else { e.survey.asking.is_empty() }
     if e.survey.asking.is_empty() {
         if !e.survey.took.is_empty() { e.survey.took.push(0) }
-        return e.look_around()
+        e.survey.due = now
+    } else {
+        e.ask_near(i, now)
+        e.survey.due = now + ANSWER_NS
     }
-    e.ask_near(i, now)
-    e.survey.due = now + ANSWER_NS
+    if lost { e.settle_at(i, now) }
 }
 
 /// One relay less. Connections that go through it stay there. If it was ours the nearest of the others takes its place.

@@ -263,3 +263,37 @@ priv fn iroh_stays() -> bool needs { std.sys.Host, bquic.native.Native, std.test
 test "a connection to iroh stays while our relays change" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_stays()? }
 }
+
+/// What is wrong with a relay that is named a second after a round began, or "fine".
+priv fn named_soon(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let now = 100 * SECOND
+    e.survey.began = now - SECOND
+    e.survey.due = now + SURVEY_NS
+    // Ours is there: it stays, and the other is measured at once.
+    let home = e.home
+    e.relay_up = true
+    e.add_relay(at_port(2), now)?
+    if e.home != home || e.survey.due != now { return "beside ours: due at ${e.survey.due}" }
+    // Ours is lost.
+    e.relay_up = false
+    e.links[0].fails = 1
+    e.survey.due = now + SURVEY_NS
+    e.add_relay(at_port(3), now)?
+    let .Some(k) = e.link(e.home) else { return "lost, and none is dialled" }
+    if e.links[k].text != "http://127.0.0.1:3/" || e.links[k].due > now || e.survey.at != .Some(2) { return "lost, and ${e.links[k].text} is dialled" }
+    // There is none.
+    for p in 1..4 { e.remove_relay("http://127.0.0.1:$p", now)? }
+    e.add_relay(at_port(4), now)?
+    let .Some(n) = e.link(e.home) else { return "none, and none is dialled" }
+    if e.links[n].text != "http://127.0.0.1:4/" || e.links[n].due > now { return "none, and ${e.links[n].text} is dialled" }
+    "fine"
+}
+
+test "a relay that is named while we have none is dialled at once, and measured at once beside ours" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_relays([1])?
+        let said = try named_soon(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert said? == "fine"
+    }
+}
