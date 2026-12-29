@@ -172,6 +172,7 @@ linear struct End {
     tickets: Vec<Ticket> = [],
     most_tickets: u64,
     counts: iroh.Counters = iroh.Counters {},
+    recent: Vec<Recent> = [],
     /// The rest of what was recorded of connections that are over.
     logs: Vec<(u64, std.bytes.Bytes)> = [],
     /// Our addresses that the app named by hand.
@@ -498,6 +499,7 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
 
 /// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
 fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { bquic.native.Native } {
+    e.keep_ways(i)
     let taken = try take_line(mut e.lines, i)
     let .Ok(gone) = move taken else { return }
     let (raw, up, incoming, early) = (gone.raw, gone.up, gone.incoming, gone.early)
@@ -590,6 +592,7 @@ priv fn take_line(mut lines: Vec<Line>, i: u64) -> Line fails { std.NotFound } {
 
 /// Line `i`, which has said goodbye, is gone for the app.
 priv fn End.part_with(mut e: End, i: u64) needs { bquic.native.Native } {
+    e.keep_ways(i)
     let taken = try take_line(mut e.lines, i)
     let .Ok(gone) = move taken else { return }
     if !gone.incoming { e.drop_ways(gone.raw) }
@@ -1011,6 +1014,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
     e.end_plans()
     e.end_leaving(now)
     e.end_ended(now)
+    e.end_recent(now)
     e.end_knocks(now)
     let i: u64 = 0
     while i < e.lines.len_linear() {
@@ -1140,7 +1144,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for l in e.ended { next = std.num.min(next, if l.until == 0 { now + ENDED_NS } else { l.until }) }
     if !e.reflectors.is_empty() { for s in e.socks.view_linear() { next = std.num.min(next, scout_due(s)) } }
     for l in e.links.view_linear() {
-        next = std.num.min(next, if l.stage != .Ready { l.due } else if l.doubt is .Asked { until } { std.num.min(until, l.heard + QUIET_NS) } else { l.heard + QUIET_NS })
+        next = std.num.min(next, if l.stage != .Ready { l.due } else if l.doubt is .Asked { until } { until } else { l.heard + PING_NS })
         if l.raw != e.home { next = std.num.min(next, l.needed + KEEP_NS) }
     }
     for d in e.dials { next = std.num.min(next, d.until) }
@@ -1771,6 +1775,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn read_qlog(conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read_qlog(conn, mut into)? } }
     fn report(at: iroh.Binding) -> iroh.NetReport fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].report() } }
     fn peer(at: iroh.Binding, id: iroh.EndpointId) -> Option<iroh.PeerStatus> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].peer(id) } }
+    fn lookup_counts(at: iroh.Binding) -> Vec<iroh.LookupCount> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].lookup_counts() } }
     fn counters(at: iroh.Binding) -> iroh.Counters fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].counts } }
     fn connect_with(at: iroh.Binding, to: iroh.EndpointAddr, how: iroh.Dial) -> iroh.Conn fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.connect_with(at, to, how)? } }
     fn add_external(at: iroh.Binding, addr: std.sys.SocketAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_external(addr, true)? } }

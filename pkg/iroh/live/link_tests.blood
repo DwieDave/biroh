@@ -88,12 +88,20 @@ test "a relay that lets us in and hangs up is dialled ever less often, until it 
             Link.take(mut l, [2u8], key, mut notes)?
             assert l.stage == .Ready
             now += held * SECOND
-            l.heard = now - QUIET_NS
+            // It was asked and did not answer.
+            l.doubt = .Asked { until: now }
             stepped(mut l, mut poller, key, now, mut notes)
             assert downs(notes) == ["the relay went silent"]
-            pauses.push((l.due - now) / SECOND)
+            pauses.push(l.due - now)
         }
-        assert pauses == [1, 2, 4, 8, 16, 30, 30, 1, 2]
+        let parts: Set<u64> = Set.new()
+        let full = [1u64, 2, 4, 8, 16, 30, 30, 1, 2]
+        for k in 0..full.len() {
+            let part = pauses[k] / (full[k] * MILLI)
+            assert part >= 800 && part <= 1_200
+            let _ = parts.insert(part)
+        }
+        assert parts.len() > 1
     }
 }
 
@@ -385,4 +393,28 @@ priv fn is_in_at_iroh(version: u64) -> bool needs { std.sys.Host, bquic.native.N
 @tag("iroh")
 test "iroh's relay takes our login in the way of every version" {
     provide { std.sys.Host, bquic.native.Native } { for version in 1..4u64 { assert is_in_at_iroh(version)? } }
+}
+
+test "a link that is held asks for its name at once, and dials only when its time has come" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        for url in ["http://relay.example:1", "http://127.0.0.1:1"] {
+            let l = page_new(iroh.Relay { url: url.clone() }, "GET", "/ping", b"")?
+            defer link_close(move l, mut poller)
+            l.hold = SECOND
+            let notes: Vec<Note> = []
+            stepped(mut l, mut poller, key, 0, mut notes)
+            if url.contains("example") {
+                assert asked(notes) == 1
+                link_found(mut l, "relay.example", ["127.0.0.1"])
+            }
+            for now in [1u64, SECOND - 1] { stepped(mut l, mut poller, key, now, mut notes) }
+            assert l.stage == .Waiting && l.due == SECOND && l.homes.len() == 1 && l.fd is .None
+            stepped(mut l, mut poller, key, SECOND, mut notes)
+            assert l.fd is .Some(_) || downs(notes).len() == 1
+        }
+    }
 }

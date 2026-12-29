@@ -1,0 +1,99 @@
+/// A peer is dialled again by its id alone, for a while after a connection to it.
+namespace iroh.live
+
+/// Dials `to` by its id alone from `from`, and says whether that connects within two seconds. `other` is the peer.
+priv fn again(from: iroh.Binding, other: iroh.Binding, to: iroh.EndpointId) -> bool needs { iroh.Endpoint } fails { iroh.Error } {
+    let conn = iroh.Endpoint.connect(from, iroh.EndpointAddr { id: to }, NET)?
+    let up = both(from, other, 2_000) { at, e => at == from && e is .Connected { conn: c, .. } && c == conn }? is .Some(_)
+    iroh.Endpoint.close_conn(conn, 0, "")?
+    let _ = both(from, other, 50) { _, _ => false }?
+    up
+}
+
+priv fn met_again(a: iroh.Binding, b: iroh.Binding) needs { iroh.Endpoint, Warp, std.test.Asserts } fails { iroh.Error, std.NotFound } {
+    let nowhere: Result<iroh.Conn, iroh.Error> = .Err(.Invalid { why: "no address to connect to" })
+    assert (try iroh.Endpoint.connect(b, iroh.EndpointAddr { id: id_of(0x33) }, NET)) == nowhere
+    let (first, _) = joined(a, b)?
+    // While there is a connection, and after it, from both sides.
+    assert again(a, b, id_of(0x77))? && again(b, a, id_of(0x33))?
+    iroh.Endpoint.close_conn(first, 0, "")?
+    let _ = both(a, b, 100) { _, _ => false }?
+    assert again(a, b, id_of(0x77))? && again(b, a, id_of(0x33))?
+    // Who dialled a moment ago is known as long again.
+    for _ in 0..2 {
+        Warp.skip(40)
+        assert again(b, a, id_of(0x33))?
+    }
+    Warp.skip(61)
+    let _ = both(a, b, 50) { _, _ => false }?
+    assert (try iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77) }, NET)) == nowhere
+    assert (try iroh.Endpoint.connect(b, iroh.EndpointAddr { id: id_of(0x33) }, NET)) == nowhere
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+}
+
+test "whoever was connected a moment ago is dialled again by its id alone, for a minute and no longer" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } { met_again(on_udp(0x33)?, on_udp(0x77)?)? } } }
+}
+
+priv fn met_again_by_relay(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [], relay: .Some(iroh.Relay { url: url.clone() }) }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    for at in [a, b] { let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })? }
+    let (first, _) = joined(a, b)?
+    iroh.Endpoint.close_conn(first, 0, "")?
+    let _ = both(a, b, 100) { _, _ => false }?
+    assert again(a, b, id_of(0x77))? && again(b, a, id_of(0x33))?
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+}
+
+test "whoever was connected through the relay a moment ago is dialled there again by its id alone" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try met_again_by_relay(url) }?
+    }
+}
+
+test "a dial by id asks the app all the same, and does not wait for it if the peer was there a moment ago" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], own_lookup: true }
+        let (a, b) = (bind_as(0x33, config)?, on_udp(0x77)?)
+        let (first, _) = joined(a, b)?
+        iroh.Endpoint.close_conn(first, 0, "")?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77) }, NET)?
+        assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: id_of(0x77) }
+        assert both(a, b, 2_000) { at, e => at == a && e is .Connected { conn: c, .. } && c == conn }? is .Some(_)
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+/// What `a` keeps of `b` after a connection in which others were named: by `b`, and by a server.
+priv fn kept_of(mut a: End, mut b: End, named: [std.sys.SocketAddr]) -> (bool, Option<iroh.EndpointAddr>, u64) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let (peer, far, now) = (b.key.id(), b.socks[0].near, std.sys.Clock.now())
+    // One more than there is room for in all.
+    for k in 0..256u64 { a.recent.push(Recent { addr: iroh.EndpointAddr { id: id_of((k % 100).to_u8()), direct: [far] }, until: NEVER }) }
+    meet(mut a, mut b)?
+    b.lines[0].quic.add_address(named[0]) ?? ()
+    a.lines[0].punch.known = .Some(named[1])
+    let count: u64 = 100
+    for _ in 0..20 {
+        alone(mut b, 5, mut count)?
+        alone(mut a, 5, mut count)?
+    }
+    let heard = a.lines[0].quic.peer_addresses().contains(named[0])
+    a.close_line(0, 0, "", now)
+    (heard, a.recent_ways(peer, now), a.recent.len())
+}
+
+test "of a peer only the ways that a connection went are kept, not what it or a server named, and only so many peers" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let far = b.socks[0].near
+        let got = try kept_of(mut a, mut b, [std.sys.SocketAddr.localhost(20_001), std.sys.SocketAddr.localhost(20_002)])
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (heard, ways, count) = got?
+        assert heard && ways is .Some(w) && w.direct == [far] && w.relay == .None && count == 256
+    }
+}

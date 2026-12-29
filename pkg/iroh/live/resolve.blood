@@ -1,12 +1,13 @@
 /// Questions to name servers, by UDP, TCP, TLS and HTTPS.
 namespace iroh.live
 
-/// When a question goes to the next server, counted from the first time. The same one gets it again when there is no other.
+/// When a question goes to the next server, counted from the first time, or up to a fifth of that sooner or later, as in iroh: many who
+/// ask at once then do not ask again at once. The same one gets it again when there is no other.
 priv const ASK_AT: [u64; 6] = [0, 200 * MILLI, 500 * MILLI, 1_100 * MILLI, 2_100 * MILLI, 3_000 * MILLI]
 /// How long an answer may take in all.
 priv const NAME_NS: u64 = 5 * SECOND
-/// A server that is silent for so long by UDP is asked by TCP as well: some networks let only that through.
-priv const BY_TCP_NS: u64 = 1_100 * MILLI
+/// In this round and later, a server that is silent by UDP is asked by TCP as well: some networks let only that through.
+priv const BY_TCP: u64 = 4
 /// Whoever has a name's addresses of one kind waits so long for those of the other.
 priv const OTHER_KIND_NS: u64 = 200 * MILLI
 
@@ -26,6 +27,8 @@ struct Question {
     until: u64 = 0
     due: u64 = 0
     sent: u64 = 0
+    /// How much sooner or later each round is, see `vary`.
+    luck: Vec<u8> = []
     /// Whose turn it is.
     turn: u64 = 0
     /// Without EDNS when false, which a server did not understand.
@@ -118,8 +121,11 @@ fn End.ask_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.
             e.finder.asks[k].began = now
             e.finder.asks[k].until = now + NAME_NS
             // Nobody can guess it, so nobody else can answer.
-            match try std.sys.Random.bytes(2) {
-                .Ok(random) => e.finder.asks[k].number = std.bytes.load_u16_be(random, 0),
+            match try std.sys.Random.bytes(2 + ASK_AT.len()) {
+                .Ok(random) => {
+                    e.finder.asks[k].number = std.bytes.load_u16_be(random, 0)
+                    e.finder.asks[k].luck = random.slice(2, random.len())
+                },
                 .Err(_) => e.finder.asks[k].over = .Some(.Err("no randomness")),
             }
         }
@@ -136,6 +142,9 @@ fn End.ask_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.
     e.sweep_talks(mut poller)
 }
 
+/// `ns`, or up to a fifth less or more, by a random byte.
+fn vary(ns: u64, luck: u8) -> u64 { ns - ns / 5 + ns / 5 * 2 * luck.to_u64() / 255 }
+
 /// The next round of `asks[k]`.
 priv fn End.ask_next(mut e: End, k: u64, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let a = e.finder.asks[k].clone()
@@ -147,7 +156,7 @@ priv fn End.ask_next(mut e: End, k: u64, mut poller: std.sys.Poller, now: u64) n
     while a.lost.contains(server) { server = (server + 1) % a.servers.len() }
     e.finder.asks[k].turn = (server + 1) % a.servers.len()
     e.finder.asks[k].sent = a.sent + 1
-    e.finder.asks[k].due = if a.sent + 1 == ASK_AT.len() { NEVER } else { a.began + ASK_AT[a.sent + 1] }
+    e.finder.asks[k].due = if a.sent + 1 == ASK_AT.len() { NEVER } else { a.began + vary(ASK_AT[a.sent + 1], a.luck[a.sent + 1]) }
     e.ask_server(k, server, mut poller, now)
 }
 
@@ -168,7 +177,7 @@ priv fn End.ask_server(mut e: End, k: u64, server: u64, mut poller: std.sys.Poll
                 let .Some(i) = t else { return e.lose_server(k, server, "no socket for it") }
                 let _ = std.sys.Net.send_to(e.talks.view_linear()[i].fd, at, packet.view_of()) ?? 0
             }
-            if (is_cut || now >= a.began + BY_TCP_NS) && !e.ask_stream(a.n, server, at, .None, packet, mut poller) && is_cut { e.lose_server(k, server, "no way to it by TCP") }
+            if (is_cut || a.sent >= BY_TCP) && !e.ask_stream(a.n, server, at, .None, packet, mut poller) && is_cut { e.lose_server(k, server, "no way to it by TCP") }
         },
         .Tcp { at } => if !e.ask_stream(a.n, server, at, .None, packet, mut poller) { e.lose_server(k, server, "no way to it") },
         .Tls { at, name } => if !e.ask_stream(a.n, server, at, .Some(name.clone()), packet, mut poller) { e.lose_server(k, server, "no way to it") },
