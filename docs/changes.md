@@ -40,8 +40,7 @@ What a program may have to change:
 Known:
 
 - **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
-- A large transfer with short messages beside it may be a little slower through our relay than with 0.3.0. We saw that in an earlier state of 0.3.2 and have not measured the final one.
-- **A short message beside a large transfer waits longer than with 0.3.1's relay** when the relay runs on several threads: more of the transfer may now lie before it. 0.3.1's relay kept that wait short by throwing packets away.
+- **A short message beside a large transfer waits longer than with 0.3.1's relay** when the relay runs on several threads: more of the transfer may now lie before it. In the median a key press came back after 0.91 ms instead of 0.49, and through iroh's relay after 1.26. 0.3.1's relay kept that wait short by throwing packets away. The transfer beside it now runs at 977 MB/s instead of 593. That was over https on a busy Mac, with nothing but the relay between the two, on 29 December 2026.
 
 ## 0.3.1
 
