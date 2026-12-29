@@ -13,6 +13,8 @@ const LOST_NS: u64 = 30 * SECOND
 /// How often a client over its rate gets some of it back, as in iroh. And at least so long between two looks at who may speak again.
 priv const REFILL_NS: u64 = 100 * MILLI
 priv const GAP_NS: u64 = 5 * MILLI
+/// The threads that count: the door, or whoever calls `step`, and the workers.
+priv const ROWS: u64 = 65
 priv const HEAD_MAX: u64 = 16_384
 /// The largest body of a request that `Admission.answer` gets.
 priv const BODY_MAX: u64 = 131_072
@@ -102,6 +104,99 @@ pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admis
         if token is .Some(t) && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
         fail Refused { why: "not admitted to this relay" }
     }
+}
+
+/// What a relay has done since it was bound.
+@derive(Eq, Show)
+pub struct RelayCounts {
+    /// Connections that are in now, how many ever were, and how many of these have left.
+    pub clients: u64 = 0
+    pub came: u64 = 0
+    pub left: u64 = 0
+    /// Messages with packets that clients had for each other, and their bytes. A message holds one packet, or several of one size.
+    pub packets: u64 = 0
+    pub bytes: u64 = 0
+    /// Of these messages, those that were dropped: nobody with that id was here, or too much waited for its client already.
+    pub for_nobody: u64 = 0
+    pub too_many: u64 = 0
+    /// Connections that have been over `RelayServerConfig.rate`, and how many bytes they said that made them pause.
+    pub slowed: u64 = 0
+    pub slowed_bytes: u64 = 0
+}
+
+/// What one thread has counted. As long as two lines of the processor's cache, so that no two threads write to the same one.
+struct Row {
+    left: std.sync.Atomic<u64>, came: std.sync.Atomic<u64>, packets: std.sync.Atomic<u64>, bytes: std.sync.Atomic<u64>,
+    for_nobody: std.sync.Atomic<u64>, too_many: std.sync.Atomic<u64>, slowed: std.sync.Atomic<u64>, slowed_bytes: std.sync.Atomic<u64>,
+    space: [u64; 8] = [0u64; 8],
+}
+
+priv fn Row.new() -> Row {
+    Row {
+        left: std.sync.Atomic.new(0u64), came: std.sync.Atomic.new(0u64), packets: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64),
+        for_nobody: std.sync.Atomic.new(0u64), too_many: std.sync.Atomic.new(0u64), slowed: std.sync.Atomic.new(0u64), slowed_bytes: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn put(cell: std.sync.Atomic<u64>, n: u64) { if n > 0 { let _ = cell.fetch_add(n, .AcqRel) } }
+
+priv fn Row.add(r: Row, c: RelayCounts) {
+    // Who leaves has come before.
+    put(r.came, c.came)
+    put(r.left, c.left)
+    put(r.packets, c.packets)
+    put(r.bytes, c.bytes)
+    put(r.for_nobody, c.for_nobody)
+    put(r.too_many, c.too_many)
+    put(r.slowed, c.slowed)
+    put(r.slowed_bytes, c.slowed_bytes)
+}
+
+priv fn Row.read(r: Row) -> RelayCounts {
+    RelayCounts {
+        left: r.left.load(.Acquire), came: r.came.load(.Acquire), packets: r.packets.load(.Acquire), bytes: r.bytes.load(.Acquire),
+        for_nobody: r.for_nobody.load(.Acquire), too_many: r.too_many.load(.Acquire), slowed: r.slowed.load(.Acquire), slowed_bytes: r.slowed_bytes.load(.Acquire),
+    }
+}
+
+/// Reads a relay's numbers, from any thread, also while `run` has the relay, and after its end. What a thread counts is there after its round.
+pub linear struct Meter { priv rows: std.sync.Shared<Vec<Row>> }
+
+fn Meter.new() -> Meter {
+    let rows: Vec<Row> = Vec.with_capacity(ROWS)
+    for _ in 0..ROWS { rows.push(Row.new()) }
+    Meter { rows: std.sync.Shared.new(move rows) }
+}
+
+pub fn Meter.close(move m: Meter) {
+    let Meter { rows } = move m
+    rows.release()
+}
+
+pub fn Meter.read(m: Meter) -> RelayCounts {
+    m.rows.with { rows =>
+        let all = RelayCounts {}
+        for k in 0..ROWS {
+            let r = rows[k].read()
+            all.left += r.left
+            all.came += r.came
+            all.packets += r.packets
+            all.bytes += r.bytes
+            all.for_nobody += r.for_nobody
+            all.too_many += r.too_many
+            all.slowed += r.slowed
+            all.slowed_bytes += r.slowed_bytes
+        }
+        all.clients = all.came - all.left
+        all
+    }
+}
+
+/// Thread `k` puts what it has counted to the rest, and begins again.
+fn Meter.add(m: Meter, k: u64, mut c: RelayCounts) {
+    if c == (RelayCounts {}) { return }
+    m.rows.with { rows => rows[k].add(c) }
+    c = RelayCounts {}
 }
 
 /// PEM text: the certificates, the server's own first and its CA last, and the private key.
@@ -267,6 +362,9 @@ pub linear struct RelayServer {
     priv queue: u64,
     priv rate: Option<Rate>,
     priv pauses: Pauses,
+    priv numbers: Meter,
+    /// Not in `numbers` yet.
+    priv tally: RelayCounts,
     priv listener: std.os.Fd,
     priv listening: bool,
     priv poller: std.sys.Poller,
@@ -320,7 +418,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
         std.sys.Poll.register_fd(mut poller, reflectors[0].fd.borrow(), std.sys.Token { raw: REFLECTOR }, reading) catch { e => fail io(e) }
     }
     RelayServer {
-        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, listener: move listener, listening: true,
+        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, numbers: Meter.new(), tally: RelayCounts {}, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
         fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
@@ -359,10 +457,14 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
         s.tick = now + SECOND
         s.look_after(now)
     }
+    s.numbers.add(0, mut s.tally)
     let fresh = std.mem.replace(mut s.fresh, [])
     for n in fresh { if s.at.lookup(n) is .Some(i) { s.guests[i].fresh = false } }
     s.flush(fresh)
 }
+
+/// Its numbers. Whoever asks for them closes them.
+pub fn RelayServer.meter(s: RelayServer) -> Meter { Meter { rows: s.numbers.rows.share() } }
 
 /// Ends every connection of an endpoint that may no longer be here.
 pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
@@ -372,8 +474,9 @@ pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { b
 }
 
 pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
-    let RelayServer { listener, poller, tls, reflectors, guests, .. } = move s
-    std.Vec.drain_with(move guests) { move g => let_go(move g) }
+    let RelayServer { listener, poller, tls, reflectors, guests, numbers, .. } = move s
+    std.Vec.drain_with(move guests) { move g => let_go(move g, numbers) }
+    numbers.close()
     std.Vec.drain_with(move reflectors) { move r => r.close() }
     std.Vec.drain_with(move tls) { move t => t.close() }
     std.sys.Net.close_quiet(move listener)
@@ -391,9 +494,12 @@ fn key_of(id: [u8; 32]) -> Vec<u8> {
 }
 
 /// The end of every client, whichever way it comes to that.
-fn let_go(move g: Guest) needs { bquic.native.Native, std.sys.Net, Admission } {
+fn let_go(move g: Guest, m: Meter) needs { bquic.native.Native, std.sys.Net, Admission } {
     let Guest { fd, tls, n, who, phase, .. } = move g
-    if phase == .In && who is .Some(id) { Admission.left(id, n) }
+    if phase == .In && who is .Some(id) {
+        m.add(0, mut RelayCounts { left: 1 })
+        Admission.left(id, n)
+    }
     std.Vec.drain_with(move tls) { move pipe => pipe.close() }
     std.sys.Net.close_quiet(move fd)
 }
@@ -451,7 +557,7 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) ne
         wants_room: false, fresh: false, lent: false, told: Set.new(), seats: Set.new(), toll: Toll.new(s.rate, now),
     }
     if !ok {
-        let_go(move g)
+        let_go(move g, s.numbers)
         return
     }
     s.next += 1
@@ -474,7 +580,7 @@ priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.
     let was_in = s.guests[i].phase == .In
     let told = std.mem.replace(mut s.guests[i].told, Set.new())
     let g = lift(mut s.poller, mut s.guests, mut s.at, i) catch { std.NotFound {} => { return } }
-    let_go(move g)
+    let_go(move g, s.numbers)
     if !was_in { return }
     let key = key_of(id)
     let left = (s.who.get_cloned(key) ?? []).filter { x => x != n }
@@ -508,13 +614,15 @@ priv fn RelayServer.refresh(mut s: RelayServer, i: u64) {
 }
 
 /// Queues a frame, unless too much waits already.
-priv fn RelayServer.queue_frame(mut s: RelayServer, i: u64, opcode: u8, payload: [u8]) {
-    if s.guests[i].waiting() + payload.len() > s.queue { return }
+/// False: too much waits for it already.
+priv fn RelayServer.queue_frame(mut s: RelayServer, i: u64, opcode: u8, payload: [u8]) -> bool {
+    if s.guests[i].waiting() + payload.len() > s.queue { return false }
     http.ws_encode_frame_into(mut s.guests[i].tx, true, opcode, payload, .None)
     s.refresh(i)
+    true
 }
 
-fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
+fn RelayServer.say(mut s: RelayServer, i: u64, message: [u8]) { let _ = s.queue_frame(i, http.WS_OPCODE_BINARY, message) }
 
 /// Deadlines, pings, who has to go, and a listener that had to pause.
 priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
@@ -612,10 +720,14 @@ priv fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
         let .Some(i) = s.at.lookup(n) else { continue }
         s.refresh(i)
         let more = s.guests[i].rx.len() - s.guests[i].had
-        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) } else if s.guests[i].phase == .In && s.guests[i].toll.pay(more, now) && s.guests[i].pause(mut s.pauses, mut s.poller) {
-            let message = std.bytes.Bytes.new()
-            iroh.push_rate_limited(mut message)
-            s.say(i, message.view_of())
+        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) } else if s.guests[i].phase == .In && s.guests[i].toll.pay(more, now) {
+            s.tally.slowed_bytes += more
+            if s.guests[i].pause(mut s.pauses, mut s.poller) {
+                s.tally.slowed += 1
+                let message = std.bytes.Bytes.new()
+                iroh.push_rate_limited(mut message)
+                s.say(i, message.view_of())
+            }
         }
     }
     for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
@@ -826,7 +938,7 @@ priv fn RelayServer.read_frames(mut s: RelayServer, i: u64, now: u64) needs { Ad
     while s.guests[i].phase == .Proving || s.guests[i].phase == .In {
         match s.guests[i].next_said(mut at)? {
             .None => { break },
-            .Some(.Ping(payload)) => s.queue_frame(i, http.WS_OPCODE_PONG, payload),
+            .Some(.Ping(payload)) => { let _ = s.queue_frame(i, http.WS_OPCODE_PONG, payload) },
             .Some(.Message(message)) => s.take_message(i, move message, now)?,
         }
     }
@@ -868,10 +980,15 @@ priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u
     if s.guests[i].phase == .Proving { return s.log_in(i, message, now) }
     match iroh.ClientFrame.decode(message) catch { std.Malformed { .. } => fail Over {} } {
         .Packets { to } => {
-            let .Some(j) = s.newest(to) else { return }
+            s.tally.packets += 1
+            s.tally.bytes += message.len()
+            let .Some(j) = s.newest(to) else {
+                s.tally.for_nobody += 1
+                return
+            }
             if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, s.guests[i].id)
-            s.say(j, message)
+            if !s.queue_frame(j, http.WS_OPCODE_BINARY, message) { s.tally.too_many += 1 }
             let _ = s.guests[i].told.insert(s.guests[j].n)
         },
         .Ping(ping) => {
@@ -930,6 +1047,7 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
     s.guests[i].token = .None
     s.guests[i].id = id.to_bytes()
     s.guests[i].who = .Some(id)
+    s.tally.came += 1
     Admission.came(id, s.guests[i].n)
     if s.newest(s.guests[i].id) is .Some(older) {
         answer.clear()
