@@ -92,7 +92,7 @@ pub struct NetReport {
     pub varies: Option<bool>
     /// The router let us in when asked.
     pub mapped: Option<std.sys.SocketAddr>
-    /// Somebody answers in the place of others, as before the login of a hotel. None: not known.
+    /// Somebody answers in the place of others, as before the login of a hotel. None: not known, as always behind a proxy.
     pub captive: Option<bool>
     pub relays: Vec<RelayStatus>
 }

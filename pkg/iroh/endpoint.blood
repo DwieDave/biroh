@@ -375,6 +375,9 @@ pub enum Event {
     RelayFailed { why: str, proxy: Option<TunnelError> },
     /// Another endpoint with our key is at our relay as well, came later and gets our packets now (`ours` false), or has left and we get them again.
     /// Comes once each time, and at most once a second.
+    ///
+    /// Do not let one key run in two places for longer than a move takes: whoever sees the packets of the one can end its connections with what
+    /// the other answers. Both derive from the key how they tell a peer that they have lost its connection, so that it hears that after a restart.
     SameKey { ours: bool },
     /// The lookup server did not take our address, so nobody finds us by our id. It is tried again; this comes once until
     /// it works.
