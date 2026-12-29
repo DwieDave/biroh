@@ -158,12 +158,17 @@ priv fn push_signed(mut out: std.bytes.Bytes, key: SecretKey, text: [u8; 32]) {
     out.push_bytes(key.sign(text))
 }
 
+/// The same for the login of versions 1 and 2, which holds for any relay: whoever got it from the client may have passed it on.
+pub fn read_old_login(message: [u8], challenge: [u8; 16]) -> Option<EndpointId> { signer_of(message, [std.hash.blake3_derive_key(OLD_LOGIN_CONTEXT, challenge)]) }
+
 /// Who sent this answer to `challenge`, once the signature proves it for a relay at one of `urls`.
-pub fn read_login(message: [u8], challenge: [u8; 16], urls: Vec<RelayUrl>) -> Option<EndpointId> {
+pub fn read_login(message: [u8], challenge: [u8; 16], urls: Vec<RelayUrl>) -> Option<EndpointId> { signer_of(message, urls.map({ url => login_text(challenge, url) })) }
+
+priv fn signer_of(message: [u8], texts: Vec<[u8; 32]>) -> Option<EndpointId> {
     if message.len() != 98 || message[0] != 1 || message[33] != 64 { return .None }
     let who = try EndpointId.from_bytes(exactly_32(message[1..33]) ?? [0u8; 32])
     let .Ok(id) = who else { return .None }
-    if urls.any({ url => id.verify(login_text(challenge, url), message[34..98]) }) { .Some(id) } else { .None }
+    if texts.any({ text => id.verify(text, message[34..98]) }) { .Some(id) } else { .None }
 }
 
 /// What a client that is logged in says to the relay.
@@ -220,8 +225,13 @@ pub fn push_ping(mut out: std.bytes.Bytes, ping: [u8; 8]) {
     out.push_bytes(ping)
 }
 
-/// Whether another connection took over the client's id, or it has it back.
-pub fn push_replaced(mut out: std.bytes.Bytes, replaced: bool) {
+/// Whether another connection took over the client's id, or it has it back. Version 1 only has a text for that, which is iroh's.
+pub fn push_replaced(mut out: std.bytes.Bytes, replaced: bool, version: u64 = 3) {
+    if version == 1 {
+        out.push_byte(11)
+        out.push_str(if replaced { "Another endpoint connected with the same endpoint id. No more messages will be received." } else { "The connection is healthy and has recovered from previous problems" })
+        return
+    }
     out.push_byte(13)
     out.push_byte(if replaced { 1 } else { 0 })
 }

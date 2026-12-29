@@ -130,6 +130,18 @@ test "the relay's own frames come back out of the client's decoder" {
     assert RelayFrame.decode(out.view_of())? == RelayFrame.Replaced
 }
 
+test "a login of an older version counts only as such" {
+    let key = SecretKey.from_bytes([42u8; 32])
+    defer key.wipe()
+    let here: Vec<RelayUrl> = [RelayUrl.parse("https://relay.example")?]
+    let (old, new) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    push_old_login(mut old, key, [7; 16])
+    push_login(mut new, key, [7; 16], here[0])
+    assert read_old_login(old.view_of(), [7; 16]) == .Some(key.id()) && read_login(new.view_of(), [7; 16], here) == .Some(key.id())
+    assert read_old_login(old.view_of(), [8; 16]) == .None && read_old_login(old.view_of()[0..97], [7; 16]) == .None && read_old_login(b"", [7; 16]) == .None
+    assert read_old_login(new.view_of(), [7; 16]) == .None && read_login(old.view_of(), [7; 16], here) == .None
+}
+
 test "the relay passes a client's packets on under the sender's id" {
     let one = unhex("04${KEY_42}03$HELLO")
     assert ClientFrame.decode(one)? == ClientFrame.Packets { to: id_2a() }

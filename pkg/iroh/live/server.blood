@@ -244,6 +244,9 @@ pub struct RelayServerConfig {
     /// `run` eight times that may wait while only the client's thread is late, and 64 times for all clients of a thread together.
     pub queue: u64 = 262_144
     pub rate: Option<Rate> = .None
+    /// The oldest version of the protocol that a client may speak, 1 to 3. iroh speaks 3 since 1.6. A login of version 1 or 2 does not say
+    /// which relay it is for: another relay that such a client logs in to can come here in its name.
+    pub min_version: u64 = 3
 }
 
 @derive(Copy, Eq)
@@ -342,6 +345,8 @@ linear struct Guest {
     asked: u64,
     challenge: [u8; 16],
     token: Option<str>,
+    /// Of the protocol, 1 to 3.
+    version: u64 = 3,
     /// Zeros until it is in.
     id: [u8; 32],
     /// The same, once it is logged in.
@@ -375,6 +380,7 @@ pub linear struct RelayServer {
     pub addr: std.sys.SocketAddr,
     priv urls: Vec<iroh.RelayUrl>,
     priv max_clients: u64,
+    priv min_version: u64,
     priv queue: u64,
     priv rate: Option<Rate>,
     priv pauses: Pauses,
@@ -424,6 +430,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let listeners: Vec<std.os.Fd> = Vec.new_linear()
     errdefer std.Vec.drain_with(move listeners) { move l => std.sys.Net.close_quiet(move l) }
+    if config.min_version < 1 || config.min_version > 3 { fail iroh.Error.Invalid { why: "a relay knows versions 1 to 3" } }
     if config.captive is .Some(_) && config.cert is .None { fail iroh.Error.Invalid { why: "a relay without a certificate answers /generate_204 itself" } }
     let addr = listen_at(mut listeners, mut poller, config.listen, LISTENER)?
     let captive: Option<std.sys.SocketAddr> = if config.captive is .Some(at) { .Some(listen_at(mut listeners, mut poller, at, CAPTIVE)?) } else { .None }
@@ -438,7 +445,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     }
     let bell = poller.waker(std.sys.Token { raw: BELL }) catch { e => fail io(e) }
     RelayServer {
-        addr, bell: move bell, undecided: [], urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, settings: RelaySettings.new(addr, config.cert is .Some(_)), seen: 0, numbers: Meter.new(), tally: RelayCounts {}, listeners: move listeners, captive, listening: true,
+        addr, bell: move bell, undecided: [], urls: move urls, max_clients: config.max_clients, min_version: config.min_version, queue: config.queue, rate: config.rate, pauses: Pauses {}, settings: RelaySettings.new(addr, config.cert is .Some(_)), seen: 0, numbers: Meter.new(), tally: RelayCounts {}, listeners: move listeners, captive, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
         fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
@@ -637,7 +644,7 @@ priv fn RelayServer.drop_guest(mut s: RelayServer, i: u64) needs { bquic.native.
     // An older connection takes over again, and with it who has to hear when the id leaves.
     if s.at.lookup(left[left.len() - 1]) is .Some(j) {
         for peer in told.items_view() { let _ = s.guests[j].told.insert(peer) }
-        iroh.push_replaced(mut message, false)
+        iroh.push_replaced(mut message, false, s.guests[j].version)
         s.say(j, message.view_of())
     }
     s.who.insert(key, move left)
@@ -777,7 +784,8 @@ fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
                 s.tally.slowed += 1
                 let message = std.bytes.Bytes.new()
                 iroh.push_rate_limited(mut message)
-                s.say(i, message.view_of())
+                // Version 1 has no word for it, and iroh does not say it there either.
+                if s.guests[i].version > 1 { s.say(i, message.view_of()) }
             }
         }
     }
@@ -823,7 +831,7 @@ fn Guest.watch(mut g: Guest, mut poller: std.sys.Poller) -> bool needs { std.sys
     (if was { try std.sys.Poll.modify_fd(mut poller, g.fd.borrow(), token, interest) } else { try std.sys.Poll.register_fd(mut poller, g.fd.borrow(), token, interest) }).is_ok()
 }
 
-/// Listens to it no more until its pause is over. True: it has not been told yet that it says too much.
+/// Listens to it no more until its pause is over. True: that is so for the first time.
 fn Guest.pause(mut g: Guest, mut pauses: Pauses, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
     g.paused = true
     pauses.add(g.n, g.toll.until)
@@ -951,18 +959,23 @@ priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { s
             if !s.urls.any({ u => u.target() == path || u.probe_target() == path }) { return s.read_page(i, move rx, head, end, now) }
             if head.method != .Get { s.answer(i, "404 Not Found", "", now) }
             else if s.urls.any({ u => u.target() == path }) {
-                if !versions_of(rx, head).contains(iroh.RELAY_PROTOCOL) {
-                    s.answer(i, "426 Upgrade Required", "upgrade: websocket\r\nsec-websocket-protocol: ${iroh.RELAY_PROTOCOL}\r\n", now)
+                let known: Vec<str> = [iroh.RELAY_PROTOCOL.clone()]
+                // The newest first.
+                for v in 0..3 - s.min_version { known.push(iroh.OLD_RELAY_PROTOCOLS[1 - v].clone()) }
+                let offered = versions_of(rx, head)
+                let .Some(k) = known.find_index({ v => offered.contains(v) }) else {
+                    s.answer(i, "426 Upgrade Required", "upgrade: websocket\r\nsec-websocket-protocol: ${std.text.join(known, ", ")}\r\n", now)
                     return
                 }
                 let ok = http.is_upgrade_request(rx.view_of(), head) && value_of(rx, head, "Upgrade").eq_ignore_ascii_case("websocket")
                     && value_of(rx, head, "Sec-WebSocket-Version") == "13"
-                    && http.write_websocket_upgrade(mut s.guests[i].tx, value_of(rx, head, "Sec-WebSocket-Key"), "Sec-WebSocket-Protocol: ${iroh.RELAY_PROTOCOL}\r\n", b"")
+                    && http.write_websocket_upgrade(mut s.guests[i].tx, value_of(rx, head, "Sec-WebSocket-Key"), "Sec-WebSocket-Protocol: ${known[k]}\r\n", b"")
                 if !ok {
                     s.answer(i, "400 Bad Request", "sec-websocket-version: 13\r\n", now)
                     return
                 }
                 s.guests[i].token = token_of(rx, head)
+                s.guests[i].version = 3 - k
                 let challenge = nonce() catch { std.os.Errno { .. } => fail Over {} }
                 let message = std.bytes.Bytes.new()
                 iroh.push_challenge(mut message, challenge)
@@ -1081,7 +1094,8 @@ priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u
 
 priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u64) needs { Admission } {
     let answer = std.bytes.Bytes.new()
-    let .Some(id) = iroh.read_login(message, s.guests[i].challenge, s.urls) else {
+    let proven = if s.guests[i].version == 3 { iroh.read_login(message, s.guests[i].challenge, s.urls) } else { iroh.read_old_login(message, s.guests[i].challenge) }
+    let .Some(id) = proven else {
         iroh.push_denied(mut answer, "signature invalid")
         s.say(i, answer.view_of())
         s.leave(i, now)
@@ -1158,7 +1172,7 @@ priv fn RelayServer.decide(mut s: RelayServer, i: u64, id: iroh.EndpointId, now:
     Admission.came(id, s.guests[i].n)
     if s.newest(s.guests[i].id) is .Some(older) {
         answer.clear()
-        iroh.push_replaced(mut answer, true)
+        iroh.push_replaced(mut answer, true, s.guests[older].version)
         s.say(older, answer.view_of())
     }
     let key = key_of(s.guests[i].id)

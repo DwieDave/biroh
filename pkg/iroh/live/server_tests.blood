@@ -34,7 +34,7 @@ priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { 
 
 fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } { raw_at(relay.addr, url_of(relay), token)? }
 
-fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "/relay") -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
+fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "/relay", version: u64 = 3) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
     let url = iroh.RelayUrl.parse(at_url)?
@@ -44,7 +44,7 @@ fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "
     errdefer wire.close()
     let headers: Vec<(str, str)> = []
     if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }
-    let ws = http.WsClient.connect(at.text(), path, nonce()?, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {})?
+    let ws = http.WsClient.connect(at.text(), path, nonce()?, headers, .Some("iroh-relay-v$version"), http.WsClientConfig {})?
     let fd = std.sys.Net.connect(at, .None)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -138,14 +138,14 @@ fn Raw.news(mut r: Raw) -> Vec<iroh.RelayFrame> {
     std.mem.replace(mut r.heard, [])
 }
 
-/// Answers the challenge as `seed`, for a relay at `url`.
-fn Raw.log_in(mut r: Raw, seed: u8, url: str) fails { http.WsError, iroh.Error, std.NotFound } {
+/// Answers the challenge as `seed`, for a relay at `url`, in the way of versions 1 and 2 when it is `old`.
+fn Raw.log_in(mut r: Raw, seed: u8, url: str, old: bool = false) fails { http.WsError, iroh.Error, std.NotFound } {
     let news = r.news()
     let .Some(.Challenge(challenge)) = news.get_cloned(0) else { fail std.NotFound {} }
     let key = iroh.SecretKey.from_bytes([seed; 32])
     defer key.wipe()
     let message = std.bytes.Bytes.new()
-    iroh.push_login(mut message, key, challenge, iroh.RelayUrl.parse(url)?)
+    if old { iroh.push_old_login(mut message, key, challenge) } else { iroh.push_login(mut message, key, challenge, iroh.RelayUrl.parse(url)?) }
     r.put(message)?
 }
 
@@ -476,6 +476,78 @@ test "a relay answers what is not a client in plain HTTP" {
         defer raw_close_all(move nobody)
         assert until(mut relay, mut nobody) { relay, _ => relay.guests.is_empty_linear() }?
     }
+}
+
+test "a relay speaks an older version only when it is told to, and then the newest that the client knows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
+        let head = "GET /relay HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n"
+        let cases: Vec<(u64, str, u64)> = [
+            (3, "v2, iroh-relay-v1", 0), (3, "v1, iroh-relay-v3", 3), (2, "v1, iroh-relay-v2", 2), (2, "v1", 0), (2, "v2, iroh-relay-v3", 3),
+            (1, "v1", 1), (1, "v1, iroh-relay-v2", 2), (1, "v3, iroh-relay-v2, iroh-relay-v1", 3), (1, "v4, iroh-relay-v0", 0), (1, "", 0),
+        ]
+        for (min, offer, version) in cases {
+            let config = plain()
+            config.min_version = min
+            let relay = RelayServer.bind(config)?
+            defer relay.close()
+            let said = ask(mut relay, "${head}Sec-WebSocket-Protocol: iroh-relay-$offer\r\n\r\n", "")?
+            if version != 0 { assert said.starts_with("HTTP/1.1 101 ") && said.contains("Sec-WebSocket-Protocol: iroh-relay-v$version\r\n") } else {
+                let known = ["v3, iroh-relay-v2, iroh-relay-v1", "v3, iroh-relay-v2", "v3"][min - 1]
+                assert said.starts_with("HTTP/1.1 426 ") && said.contains("sec-websocket-protocol: iroh-relay-$known\r\n")
+            }
+        }
+        for min in [0u64, 4] {
+            let config = plain()
+            config.min_version = min
+            let made = try RelayServer.bind(config)
+            match move made { .Ok(r) => { r.close(); assert false }, .Err(e) => assert e is .Invalid { .. } }
+        }
+    }
+}
+
+/// What a client of version 1 hears of `Status`, which that version does not have.
+const PROBLEM: iroh.RelayFrame = .Other
+
+test "clients of every version share a relay, and each logs in and is told things in the way of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+        let config = plain()
+        config.min_version = 1
+        config.rate = .Some(Rate { bytes_per_second: 1_000_000, burst: .Some(3_000) })
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let url = url_of(relay)
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        // The signature of one version is none for another.
+        for (version, old, is_in) in [(1u64, true, true), (2, true, true), (3, false, true), (1, false, false), (2, false, false), (3, true, false)] {
+            all.push_linear(raw_at(relay.addr, url, .Some("t"), "/relay", version)?)
+            run(mut relay, mut all)?
+            let last = all.len_linear() - 1
+            all[last].log_in(0x33, url, old)?
+            run(mut relay, mut all)?
+            assert all[last].news() == [if is_in { iroh.RelayFrame.Confirmed } else { iroh.RelayFrame.Denied { why: "signature invalid" } }]
+        }
+        assert all[0].news() == [PROBLEM] && all[1].news() == [iroh.RelayFrame.Replaced]
+        // The newest leaves, and then the next.
+        for (gone, back, hears) in [(2u64, 1u64, iroh.RelayFrame.Healthy), (1, 0, PROBLEM)] {
+            raw_close(std.mem.replace(mut all[gone], raw_open(relay, .None)?))
+            assert until(mut relay, mut all) { _, all => !all[back].heard.is_empty() }?
+            assert all[back].news() == [hears.clone()]
+        }
+        // Packets are the same in all versions, and version 1 has no word for a rate.
+        all.push_linear(raw_at(relay.addr, url, .Some("t"), "/relay", 2)?)
+        run(mut relay, mut all)?
+        let last = all.len_linear() - 1
+        all[last].log_in(0x19, url, true)?
+        run(mut relay, mut all)?
+        let _ = all[last].news()
+        all[0].put(packet_to(0x19, "x".repeat(5_000)))?
+        all[last].put(packet_to(0x33, "y".repeat(5_000)))?
+        assert until(mut relay, mut all) { _, all => all[last].packets.len() == 1 && all[0].packets.len() == 1 && all[last].heard.len() == 2 }?
+        Warp.skip(1)
+        run(mut relay, mut all)?
+        assert all[last].heard.contains(iroh.RelayFrame.RateLimited) && all[0].heard.len() == 1
+    } }
 }
 
 test "a relay tells who asks that nobody stands between them" {
