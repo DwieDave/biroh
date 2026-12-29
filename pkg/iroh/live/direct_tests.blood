@@ -751,19 +751,22 @@ priv layer StrayNet: std.sys.Net needs { std.sys.Net, Strangers } {
     ..
 }
 
-/// `b` takes back an address and names another, `times` times, some 25 ms apart. That is also the round trip, so `a` looks for a
-/// better path all the while. When `a` may look next after its last round.
-priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
-{
+/// Connects them, and goes on until the round trip that `meet` saw is forgotten: it is some 25 ms now, so `a` looks for a better path.
+priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
-    let count: u64 = 50
-    // Until the round trip that `meet` saw is forgotten.
     for _ in 0..40 {
         a.lines[0].quic.send_datagram(b"x") ?? ()
         alone(mut a, 25, mut count)?
         alone(mut b, 1, mut count)?
     }
+}
+
+/// `b` takes back an address and names another, `times` times, some 25 ms apart. When `a` may look next after its last round.
+priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+{
+    let count: u64 = 50
+    far_apart(mut a, mut b, mut count)?
     for k in 0..times {
         if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost((20_000 + k - 1).to_u16())) }
         b.lines[0].quic.add_address(std.sys.SocketAddr.localhost((20_000 + k).to_u16()))?
@@ -781,15 +784,39 @@ priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
 
 test "a peer that names ever more addresses makes us send no faster" {
     // As many as a peer with many addresses has, and more than that.
-    for (times, wait) in [(20u64, LEAST_NS), (100, LOOK_NS)] {
+    for (times, wait) in [(40u64, LEAST_NS), (100, LOOK_NS)] {
         provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
             let (a, b) = two_here()?
             let got: Option<u64> = try renamed(mut a, mut b, times)
             end_close(move a, std.sys.Clock.now())
             end_close(move b, std.sys.Clock.now())
             assert got == .Some(wait)
-            assert Strangers.count() > 0 && Strangers.count() <= 10
+            // Five rounds at once, and what the last one asks while it goes on.
+            assert Strangers.count() > 0 && Strangers.count() <= 20
         }
+    }
+}
+
+/// Whether `a` asks an address of `b`'s as soon as it hears of it, though its round has long been under way.
+priv fn asked_at_once(mut a: End, mut b: End) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+{
+    let count: u64 = 50
+    far_apart(mut a, mut b, mut count)?
+    let under_way = a.lines[0].punch.begun is .Some(_) && Strangers.count() == 0
+    b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(20_000))?
+    alone(mut b, 1, mut count)?
+    for _ in 0..3 { alone(mut a, 5, mut count)? }
+    under_way && Strangers.count() > 0
+}
+
+test "an address that a peer names late is asked at once" {
+    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        let (a, b) = two_here()?
+        let got: Option<bool> = try asked_at_once(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert got == .Some(true)
     }
 }
 
