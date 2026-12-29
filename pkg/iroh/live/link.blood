@@ -12,6 +12,8 @@ priv const QUIET_NS: u64 = 45 * SECOND
 /// Another endpoint with our key wants the relay as well. Each time it takes our place we wait twice as long, up
 /// to 64 seconds, and start over once we were there undisturbed for longer than that.
 priv const CALM_NS: u64 = 120 * SECOND
+/// So many times 65,536 bytes are read from a relay in one turn. All of it is held until QUIC gets it at the end of the turn.
+priv const READS: u64 = 4
 /// Bytes queued for the relay before packets are dropped. QUIC sends them again.
 priv const BACKLOG: u64 = 1_048_576
 
@@ -407,7 +409,7 @@ priv fn link_flush(mut l: Link, mut poller: std.sys.Poller) needs { bquic.native
 priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<Note>) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { Broken } {
     let (raw, bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let events: Vec<http.WsEvent> = []
-    for _ in 0..16 {
+    for _ in 0..READS {
         let .Some(fd) = l.fd else { return }
         raw.clear()
         bytes.clear()
@@ -436,9 +438,9 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
             let m = link_mask(mut l) catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
             if !l.ws.encode_next_reply(m) { break }
         }
-        for event in events {
-            match event {
-                .Message(.Binary(message)) => l.take(message, key, mut notes)?,
+        while move events.try_remove(0) is .Some(event) {
+            match move event {
+                .Message(.Binary(message)) => l.take(move message, key, mut notes)?,
                 .Closed(_) => fail Broken { why: "the relay closed the connection" },
                 .Opened { .. } | .Message(.Text(_)) | .Ping(_) | .Pong(_) => (),
             }
@@ -448,7 +450,7 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
     }
 }
 
-priv fn Link.take(mut l: Link, message: Vec<u8>, key: iroh.SecretKey, mut notes: Vec<Note>) needs { std.sys.Random } fails { Broken } {
+priv fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes: Vec<Note>) needs { std.sys.Random } fails { Broken } {
     let frame = iroh.RelayFrame.decode(message) catch { std.Malformed { .. } => fail Broken { why: "the relay sent nonsense" } }
     let answer = std.bytes.Bytes.new()
     match frame {
@@ -460,7 +462,7 @@ priv fn Link.take(mut l: Link, message: Vec<u8>, key: iroh.SecretKey, mut notes:
             notes.push(.Up)
         },
         .Denied { why } => fail Broken { why: "the relay denied access: $why" },
-        .Packets { from, segment, at, .. } => if l.stage == .Ready { notes.push(.Packets { message: message.clone(), from, segment, at }) },
+        .Packets { from, segment, at, .. } => if l.stage == .Ready { notes.push(.Packets { message: move message, from, segment, at }) },
         .Ping(ping) => iroh.push_pong(mut answer, ping),
         .Replaced => fail Broken { why: iroh.OUSTED.clone() },
         // The relay hangs up when it restarts, and we dial again then.
