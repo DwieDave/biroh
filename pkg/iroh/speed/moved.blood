@@ -1,0 +1,62 @@
+/// The two ends for `moved.py`: one is told that its network has changed, and the other goes on sending.
+namespace iroh_speed
+
+/// Nanoseconds since 1970, which both ends and `moved.py` count alike.
+priv fn wall() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+/// End 1, which stays: takes one connection, and sends a numbered message every 5 ms until `until`.
+fn tell(p: Place, own: u16, until: u64, base: iroh.Config) needs { iroh.Endpoint, std.sys.Clock } fails { iroh.Error } {
+    let config = base.clone()
+    config.listen = [std.sys.SocketAddr.localhost(own)]
+    let at = bound(1, p, config)?
+    let conn = loop {
+        if wall() > until { fail .Io { why: "nobody came" } }
+        if iroh.Endpoint.next(at, 1_000)? is .Some(.Connected { conn, .. }) { break conn }
+    }
+    let (due, n, message) = (std.perf.now_ns(), 0u64, std.bytes.Bytes.new())
+    while wall() < until {
+        let now = std.perf.now_ns()
+        if now < due {
+            let _ = iroh.Endpoint.next(at, (due - now) / 1_000_000)?
+            continue
+        }
+        message.clear()
+        message.push_u64_le(n)
+        message.push_u64_le(wall())
+        let _ = iroh.Endpoint.send_datagram(conn, message, false)?
+        n += 1
+        due += 5_000_000
+    }
+    std.sys.Clock.sleep(std.time.millis(500))
+    iroh.Endpoint.close_within(at, 3_000)?
+}
+
+/// End 2, which moves at `change`: calls end 1 at `[::1]:far`, and says of each message its number, when it was sent and when it came.
+/// Not `told`: it has to find out by itself.
+fn hear(p: Place, far: u16, change: u64, until: u64, told: bool, base: iroh.Config) needs { iroh.Endpoint, std.sys.Clock, std.sys.Stdio } fails { iroh.Error, std.sys.IoError } {
+    let config = base.clone()
+    config.listen = [std.sys.SocketAddr.localhost_v6(0)]
+    let at = bound(2, p, config)?
+    let one = p.key_of(1)
+    defer one.wipe()
+    let _ = iroh.Endpoint.connect(at, iroh.EndpointAddr { id: one.id(), relay: .Some(p.url()), direct: [std.sys.SocketAddr.localhost_v6(far)] }, "speed")?
+    let (got, said, left) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), told)
+    while wall() < until {
+        let now = wall()
+        if left && now >= change {
+            iroh.Endpoint.network_changed(at)
+            left = false
+        }
+        let ms = if left { std.num.min((change - std.num.min(change, now)) / 1_000_000, 100) } else { 100 }
+        if iroh.Endpoint.next(at, ms)? is .Some(.Datagram { conn }) {
+            while true {
+                got.clear()
+                if !iroh.Endpoint.read_datagram(conn, mut got)? { break }
+                let r = std.bytes.Reader.new(got.view_of())
+                said.push_str("${r.u64_le() ?? 0} ${r.u64_le() ?? 0} ${wall()}\n")
+            }
+        }
+    }
+    std.sys.Stdio.write_out(said)?
+    iroh.Endpoint.close_within(at, 3_000)?
+}

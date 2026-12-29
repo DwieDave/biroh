@@ -8,6 +8,7 @@
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
 //!   iroh-interop take [--shaped] [--pauses] [--at URL]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
+//!   iroh-interop tell | hear --at URL ...        the two ends for moved.py, as `iroh_speed` has them
 //!   iroh-interop keys [--port N] [--long | --longer] [--at URL]   what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
 //!                                                 With --at both only go over the relay there.
 //!
@@ -434,6 +435,53 @@ async fn lookup() -> Res<()> {
 }
 
 /// Reads all that comes until the other side goes, and sends key presses back.
+/// Nanoseconds since 1970, which both ends and `moved.py` count alike.
+fn wall() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// As `tell` in moved.blood.
+async fn tell(url: RelayUrl, port: u16, far: u16, until: u64) -> Res<()> {
+    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), Some(url), None, false, (Ipv4Addr::LOCALHOST, port).into(), true).await?;
+    // Where the end that moves reaches this one. iroh tries only addresses that the other end names, and nobody here could tell it this one.
+    ep.add_external_addr((Ipv6Addr::LOCALHOST, far).into()).await;
+    let conn = ep.accept().await.ok_or("closed")?.await?;
+    let mut due = tokio::time::interval(Duration::from_millis(5));
+    let mut n = 0u64;
+    while wall() < until {
+        due.tick().await;
+        let message = [n.to_le_bytes(), wall().to_le_bytes()].concat();
+        conn.send_datagram(message.into())?;
+        n += 1;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ep.close().await;
+    Ok(())
+}
+
+/// As `hear` in moved.blood.
+async fn hear(url: RelayUrl, far: u16, change: u64, until: u64, told: bool) -> Res<()> {
+    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), Some(url.clone()), None, false, (Ipv6Addr::LOCALHOST, 0).into(), true).await?;
+    let one = SecretKey::from_bytes(&[1; 32]).public();
+    let to = EndpointAddr::new(one).with_relay_url(url).with_ip_addr((Ipv6Addr::LOCALHOST, far).into());
+    let conn = ep.connect(to, SPEED).await?;
+    if told {
+        let ep = ep.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_nanos(change.saturating_sub(wall()))).await;
+            ep.network_change().await;
+        });
+    }
+    let mut said = String::new();
+    while let Ok(Ok(m)) = tokio::time::timeout(Duration::from_nanos(until.saturating_sub(wall())), conn.read_datagram()).await {
+        let part = |k: usize| m.get(k..k + 8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes);
+        said += &format!("{} {} {}\n", part(0), part(8), wall());
+    }
+    print!("{said}");
+    ep.close().await;
+    Ok(())
+}
+
 async fn take(shaped: bool, pauses: bool, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>) -> Res<()> {
     // Behind line.c on IPv6 only: iroh would find the way past it otherwise.
     let at = if shaped { (Ipv6Addr::LOCALHOST, 45_002).into() } else { (Ipv4Addr::LOCALHOST, 45_002).into() };
@@ -647,6 +695,11 @@ async fn main() -> Res<()> {
         }
         #[cfg(feature = "lookup")]
         Some("lookup") => lookup().await?,
+        Some(what @ ("tell" | "hear")) => {
+            let number = |name: &str| -> Res<u64> { Ok(value(name).ok_or(format!("{name} is missing"))?.parse()?) };
+            let (url, port, until) = (at.ok_or("--at is missing")?, number("--port")? as u16, number("--until")?);
+            if what == "tell" { tell(url, port, number("--far")? as u16, until).await? } else { hear(url, port, number("--change")?, until, !flag("--quiet")).await? }
+        }
         Some("take") => take(flag("--shaped"), flag("--pauses"), at, ca).await?,
         Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--longer") { 40 } else if flag("--long") { 12 } else { 5 }, at, ca).await?,
         Some(what @ ("load" | "idle")) => {

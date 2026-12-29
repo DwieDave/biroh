@@ -41,7 +41,7 @@ priv fn tls(size: u64, rounds: u64) -> u64 needs { bquic.native.Native, std.sys.
 
 /// `port` is the relay's, and the two after it are the ends'. `key` is the first byte of both keys, or 0. With their own of both,
 /// several rounds can run at once.
-priv struct Place { how: str, port: u16 = 45_000, key: u8 = 0 }
+struct Place { how: str, port: u16 = 45_000, key: u8 = 0 }
 
 priv fn Place.of(how: str, args: Vec<str>) -> Place fails { std.Malformed, std.Overflow } {
     let p = Place { how: how.clone() }
@@ -52,10 +52,10 @@ priv fn Place.of(how: str, args: Vec<str>) -> Place fails { std.Malformed, std.O
     p
 }
 
-priv fn Place.url(p: Place) -> str { if p.how == "tls" { "https://localhost:${p.port}" } else { "http://127.0.0.1:${p.port}" } }
+fn Place.url(p: Place) -> str { if p.how == "tls" { "https://localhost:${p.port}" } else { "http://127.0.0.1:${p.port}" } }
 
 /// The key of end 1 or 2.
-priv fn Place.key_of(p: Place, end: u8) -> iroh.SecretKey {
+fn Place.key_of(p: Place, end: u8) -> iroh.SecretKey {
     let bytes = [end; 32]
     if p.key > 0 { bytes[0] = p.key }
     iroh.SecretKey.from_bytes(bytes)
@@ -81,7 +81,7 @@ priv fn Place.other(p: Place) -> iroh.EndpointAddr {
     iroh.EndpointAddr { id: two.id(), direct: [std.sys.SocketAddr.localhost(p.port + (if p.how == "shaped" { 3 } else { 2 }))] }
 }
 
-priv fn bound(end: u8, p: Place, base: iroh.Config) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
+fn bound(end: u8, p: Place, base: iroh.Config) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error } {
     let key = p.key_of(end)
     defer key.wipe()
     let relayed = p.goes_by_relay()
@@ -309,6 +309,13 @@ priv fn run(what: str, p: Place, args: Vec<str>, config: iroh.Config) needs { st
             let late: u64 = 0
             for a in args { if a.starts_with("late=") { late = std.num.parse_u64(a[5..])? } }
             leave(p, late, config)?
+        },
+        // For `moved.py`.
+        "tell" | "hear" => {
+            let named: Map<str, u64> = Map.new()
+            for a in args { if (try a.find("=")) is .Ok(k) { named.insert(a[0..k].clone(), std.num.parse_u64(a[k + 1..a.len()]) ?? 0) } }
+            let port = (named.lookup("at") ?? 0).to_u16()
+            if what == "tell" { tell(p, port, named.lookup("until") ?? 0, config)? } else { hear(p, port, named.lookup("change") ?? 0, named.lookup("until") ?? 0, !args.contains("quiet"), config)? }
         },
         _ => {
             for size in [16_000u64, 1_200u64] {
