@@ -399,3 +399,119 @@ test "sockets that are shut down below a connection are made anew" {
         assert wrong? == ""
     }
 }
+
+/// Where a test says that the machine is, and by how much its wall clock is ahead.
+priv shareable service Place {
+    fn move_to(addrs: Vec<str>);
+    fn addrs() -> Vec<str>;
+    fn sleep(ns: i64);
+    fn slept() -> i64;
+}
+
+priv struct Placed { addrs: Vec<str>, slept: i64 }
+
+priv fn drop_place(move all: std.sync.Shared<std.sync.Mutex<Placed>>) { std.sync.Shared.release_mutex<Placed>(move all) }
+
+priv layer Place.Told: Place {
+    let all: std.sync.Shared<std.sync.Mutex<Placed>> = std.sync.Shared.new_mutex<Placed>(Placed { addrs: ["127.0.0.1", "10.0.0.5"], slept: 0 })
+    defer drop_place(move all)
+    fn move_to(addrs: Vec<str>) { std.sync.Shared.with_mutex(all) { mut s => s.addrs = addrs.clone() } }
+    fn addrs() -> Vec<str> { std.sync.Shared.with_mutex(all) { mut s => s.addrs.clone() } }
+    fn sleep(ns: i64) { std.sync.Shared.with_mutex(all) { mut s => s.slept += ns } }
+    fn slept() -> i64 { std.sync.Shared.with_mutex(all) { mut s => s.slept } }
+}
+
+/// The machine's real way out is not asked for.
+priv layer PlaceNet: std.sys.Net needs { std.sys.Net, Place } {
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        let all: Vec<std.sys.Ipv4Addr> = []
+        for a in Place.addrs() { all.push(std.sys.Ipv4Addr.parse(a) catch { _ => fail std.sys.io(.Invalid, "") }) }
+        all
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv layer PlaceClock: std.sys.Clock needs { std.sys.Clock, Place } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + Place.slept() } }
+    ..
+}
+
+/// What became of one step: how often the network counted as changed, and what the app heard last.
+priv fn looked(mut e: End, at_ms: u64) -> (u64, Vec<str>) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+    let before = e.counts.network_changes
+    e.watch_tick(at_ms * MILLI)
+    let told: Vec<str> = []
+    for x in e.events { if x is .Address(a) { for d in a.direct { told.push(d.ip().text()) } } }
+    e.events.clear()
+    (e.counts.network_changes - before, told)
+}
+
+/// The steps of a machine that changes networks and sleeps. What went wrong.
+priv fn travels(mut e: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Place } {
+    let none: (u64, Vec<str>) = (0, [])
+    if looked(mut e, 0) != none || looked(mut e, 5_000) != none { return "a change where there is none" }
+    // The same in another order, and an address that a machine gives itself.
+    Place.move_to(["169.254.7.7", "10.0.0.5", "127.0.0.1"])
+    if looked(mut e, 10_000) != none || looked(mut e, 10_250) != none { return "another order counts" }
+    // There and back between two looks.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    if looked(mut e, 15_000) != none || e.watch.at != 15_250 * MILLI { return "it does not wait for the change to settle" }
+    Place.move_to(["127.0.0.1", "10.0.0.5"])
+    if looked(mut e, 15_250) != none || looked(mut e, 20_250) != none { return "there and back counts" }
+    // Another network. Once.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    if looked(mut e, 25_250) != none { return "too soon" }
+    let (times, told) = looked(mut e, 25_500)
+    if times != 1 || !told.contains("192.168.1.9") || told.contains("10.0.0.5") { return "another network: $times times, $told" }
+    if looked(mut e, 30_500) != none { return "twice" }
+    // None at all: the next look comes soon.
+    Place.move_to(["127.0.0.1"])
+    if looked(mut e, 35_500) != none || looked(mut e, 35_750).0 != 1 || e.watch.at != 36_750 * MILLI { return "no network" }
+    // A short nap, a clock set back, and a sleep of a minute.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    let _ = looked(mut e, 36_750)
+    if looked(mut e, 37_000).0 != 1 { return "not back" }
+    Place.sleep(5_000_000_000)
+    if looked(mut e, 42_000) != none { return "a nap counts" }
+    Place.sleep(-3_600_000_000_000)
+    if looked(mut e, 47_000) != none { return "a clock set back counts" }
+    Place.sleep(60_000_000_000)
+    if looked(mut e, 52_000) != (1, []) || looked(mut e, 57_000) != none { return "sleep" }
+    ""
+}
+
+test "another network and a long sleep are noticed once each, and nothing else is" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        let wrong = travels(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == ""
+    } }
+}
+
+test "an endpoint notices by itself that the machine is elsewhere, unless it is told not to" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } { provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)] }
+        let a = bind_as(0x33, config)?
+        config.watch_network = false
+        let b = bind_as(0x77, config)?
+        for at in [a, b] { assert iroh.Endpoint.next(at, 50)? == .None }
+        Place.move_to(["127.0.0.1", "192.168.1.9"])
+        // It waits in one piece until there is something to tell.
+        assert iroh.Endpoint.next(a, 8_000)? is .Some(.Address(x)) && x.direct.any({ d => d.ip().text() == "192.168.1.9" })
+        assert iroh.Endpoint.next(b, 50)? == .None
+        assert iroh.Endpoint.counters(a)?.network_changes == 1 && iroh.Endpoint.counters(b)?.network_changes == 0
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "the system says from which address it would send, and sends nothing" {
+    provide { std.sys.Host, bquic.native.Native } {
+        assert way_out(std.sys.SocketAddr.localhost(9)) == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+        assert way_out(std.sys.SocketAddr.localhost_v6(9)) == .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
+    }
+}
