@@ -34,7 +34,7 @@ priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { 
 
 fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } { raw_at(relay.addr, url_of(relay), token)? }
 
-fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
+fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "/relay") -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
     let url = iroh.RelayUrl.parse(at_url)?
@@ -44,7 +44,7 @@ fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>) -> Raw needs 
     errdefer wire.close()
     let headers: Vec<(str, str)> = []
     if token is .Some(t) { headers.push(("Authorization", "Bearer $t")) }
-    let ws = http.WsClient.connect(at.text(), "/relay", nonce()?, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {})?
+    let ws = http.WsClient.connect(at.text(), path, nonce()?, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {})?
     let fd = std.sys.Net.connect(at, .None)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -179,10 +179,10 @@ fn is_packet_from(f: iroh.RelayFrame, seed: u8) -> bool { f is .Packets { from, 
 
 /// What an HTTP client that sends `request` gets back, up to the first frame when it is an upgrade. The `rest` goes
 /// out once the relay has the request, and has not answered it.
-priv fn ask(mut relay: RelayServer, request: str, rest: str) -> str
+priv fn ask(mut relay: RelayServer, request: str, rest: str, at: Option<std.sys.SocketAddr> = .None) -> str
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.Malformed }
 {
-    let fd = std.sys.Net.connect(relay.addr, .None)?
+    let fd = std.sys.Net.connect(at ?? relay.addr, .None)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     std.sys.Net.send(fd, std.bytes.of_str(request))?
@@ -475,6 +475,89 @@ test "a relay answers what is not a client in plain HTTP" {
         let nobody: Vec<Raw> = Vec.new_linear()
         defer raw_close_all(move nobody)
         assert until(mut relay, mut nobody) { relay, _ => relay.guests.is_empty_linear() }?
+    }
+}
+
+test "a relay tells who asks that nobody stands between them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let get = "GET /generate_204 HTTP/1.1\r\nHost: x\r\n"
+        let long = "a".repeat(63)
+        for (challenge, said) in [("ts_relay.Example-1", true), (long.clone(), true), ("a$long", false), ("", false), ("a b", false), ("a\u{e4}", false), ("a:", false)] {
+            let line = if said { "x-iroh-response: response $challenge\r\n" } else { "" }
+            assert ask(mut relay, "${get}X-Iroh-Challenge: $challenge\r\n\r\n", "")? == "HTTP/1.1 204 No Content\r\n${line}connection: close\r\n\r\n"
+        }
+        assert ask(mut relay, "$get\r\n", "")? == "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n"
+        assert ask(mut relay, "POST /generate_204 HTTP/1.1\r\nHost: x\r\n\r\n", "")?.starts_with("HTTP/1.1 404 ")
+        assert relay.captive() == .None
+        // It does so itself, and needs no second place for it.
+        let twice = plain()
+        twice.captive = .Some(std.sys.SocketAddr.localhost(0))
+        let made = try RelayServer.bind(twice)
+        match move made { .Ok(r) => { r.close(); assert false }, .Err(e) => assert e is .Invalid { .. } }
+    }
+}
+
+/// Whether our endpoint finds somebody between it and the relay whose answers it gets at `port`.
+priv fn is_caught(mut relay: RelayServer, port: u16) -> Option<bool> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "https://relay.example:1/" }), listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+    e.survey.portal.port = port
+    let count: u64 = 0
+    for _ in 0..300 {
+        let went = try {
+            relay.step(0)?
+            alone(mut e, 10, mut count)?
+        }
+        end_found(mut e, "relay.example", ["127.0.0.1"])
+        if went is .Err(_) || e.survey.portal.captive is .Some(_) { break }
+    }
+    let captive = e.survey.portal.captive
+    end_close(move e, std.sys.Clock.now())
+    captive
+}
+
+test "a relay with a certificate answers that one page in the open, and nothing else there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
+        let config = https()
+        config.captive = .Some(std.sys.SocketAddr.localhost(0))
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let at = relay.captive()
+        assert at is .Some(a) && a.port() != 0 && a != relay.addr
+        let tail = " HTTP/1.1\r\nHost: x\r\nX-Iroh-Challenge: abc\r\n"
+        assert ask(mut relay, "GET /generate_204$tail\r\n", "", at)? == "HTTP/1.1 204 No Content\r\nx-iroh-response: response abc\r\nconnection: close\r\n\r\n"
+        let upgrade = "Connection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n"
+        for path in ["/relay", "/ping", "/", "/v1/x"] { assert ask(mut relay, "GET $path$tail$upgrade\r\n", "", at)?.starts_with("HTTP/1.1 404 ") }
+        assert is_caught(mut relay, (at ?? relay.addr).port())? == .Some(false)
+    }
+}
+
+test "a client may bring its token in the address when it has no header for it" {
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("", "Authorization: Bearer abc\r\n", .Some("abc")), ("", "authorization: bEARER abc\r\n", .Some("abc")), ("", "", .None),
+        ("?token=abc", "", .Some("abc")), ("?a=1&token=a%20b%2Bc+d%C3%BC&token=x", "", .Some("a b+c d\u{fc}")), ("?tokens=abc", "", .None), ("?token=", "", .Some("")),
+        // Whoever has a header means that.
+        ("?token=abc", "Authorization: Bearer other\r\n", .Some("other")), ("?token=abc", "Authorization: Basic eDp5\r\n", .Some("abc")),
+        ("?token=abc", "Authorization: Basic eDp5\r\nX: y\r\nAuthorization: Bearer other\r\n", .Some("other")),
+        ("?token=%ff", "", .Some("%ff")),
+    ]
+    for (query, lines, token) in cases {
+        let .Some(a) = Ask.read("GET /relay$query HTTP/1.1\r\nHost: x\r\n$lines\r\n") else { fail std.NotFound {} }
+        assert token_of(a.rx, a.head) == token
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("a b")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for path in ["/relay?token=a%20b", "/relay?token=a"] { all.push_linear(raw_at(relay.addr, url_of(relay), .None, path)?) }
+        run(mut relay, mut all)?
+        for i in 0..2 { all[i].log_in(0x19 + i.to_u8(), url_of(relay))? }
+        run(mut relay, mut all)?
+        assert all[0].news() == [iroh.RelayFrame.Confirmed] && all[1].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }]
     }
 }
 
