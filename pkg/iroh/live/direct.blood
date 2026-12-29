@@ -373,13 +373,14 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     }
 }
 
-/// Has every line with several paths look again: our addresses or our relay changed.
-fn End.look_again(mut e: End) {
+/// Has every line with several paths look again: our addresses or our relay changed. Only when the machine `moved` to another network does a
+/// peer get its early rounds again: whoever runs our relay or sees our address from outside could say so again and again.
+fn End.look_again(mut e: End, moved: bool = false) {
     for i in 0..e.lines.len_linear() {
         if !e.lines[i].up || !e.lines[i].quic.is_multipath() { continue }
         e.lines[i].punch.at = 0
         e.lines[i].punch.begun = .None
-        e.lines[i].punch.early = 0
+        if moved { e.lines[i].punch.early = 0 }
     }
 }
 

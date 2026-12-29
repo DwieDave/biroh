@@ -1401,7 +1401,7 @@ fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     e.renew()
     for l in mut e.lost { l.at = 0 }
     e.look_around()
-    e.look_again()
+    e.look_again(true)
     e.wake()
 }
 
