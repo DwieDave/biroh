@@ -598,7 +598,7 @@ priv layer PlaceEnv: std.sys.Env needs { std.sys.Env, Place } {
 /// The proxy that these variables name, as one line, or why there is none.
 priv fn named_by(vars: Vec<str>, relay: str) -> str needs { std.sys.Env, Place } {
     Place.move_to(vars)
-    let found = try proxy_from_env(relay) { name => std.sys.Env.var(name) }
+    let found = try { iroh.Relay { url: relay.clone() }.by(proxy_from_env() { name => std.sys.Env.var(name) }?)?.proxy }
     match found {
         .Ok(.Some(p)) => "${if p.tls { "tls " } else { "" }}${p.host} ${p.port} ${p.hello}"
         .Ok(.None) => "none"
@@ -636,7 +636,7 @@ test "a proxy's login goes along, and nothing in it becomes a line of its own" {
     for (login, sent) in [
         ("Aladdin:open%20sesame", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), ("user", "dXNlcjo="), ("u:p%3Aq%40r", "dTpwOnFAcg=="), ("u:%0d%0aX:%20y", "dToNClg6IHk=")
     ] {
-        let p = proxy_at("http://$login@b:2", iroh.RelayUrl.parse("http://127.0.0.1:1")?)?
+        let p = iroh.Proxy.through("http://$login@b:2", "http://127.0.0.1:1")?
         assert p.hello == "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nProxy-Authorization: Basic $sent\r\n\r\n"
     }
 }
@@ -645,10 +645,10 @@ test "a relay is reached through the proxy that the environment names" {
     provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceEnv } {
         for (scheme, tls) in [("http", false), ("https", true)] {
             Place.move_to(["https_proxy=$scheme://user:word@127.0.0.1:2"])
-            let by = proxy_from_env(TESTDATA_URL) { name => std.sys.Env.var(name) }?
-            assert by is .Some(p) && p.tls == tls
-            let _ = iroh.Relay.check(iroh.Relay { url: TESTDATA_URL.clone(), proxy: by.clone() })?
-            assert talk_through(TESTDATA_URL, by, tls, "HTTP/1.1 200 OK\r\n\r\n", 7)? == "welcome"
+            let relay = iroh.Relay { url: TESTDATA_URL.clone() }.by(proxy_from_env() { name => std.sys.Env.var(name) }?)?
+            assert relay.proxy is .Some(p) && p.tls == tls
+            let _ = relay.check()?
+            assert talk_through(TESTDATA_URL, relay.proxy, tls, "HTTP/1.1 200 OK\r\n\r\n", 7)? == "welcome"
         }
     } }
 }
@@ -981,4 +981,66 @@ priv fn iroh_answers() -> str needs { std.sys.Host, bquic.native.Native, Warp } 
 @tag("iroh")
 test "iroh's relay says that it is still there after a change of network" {
     provide { std.sys.Host, bquic.native.Native, Warped } { assert iroh_answers()? == "" }
+}
+
+/// A proxy that lets nobody through, and says where each wanted to go.
+priv fn be_doorman(up: std.sync.Channel<std.sys.SocketAddr>, asked: std.sync.Channel<str>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(up)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = up.try_send(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?))
+    std.sys.Net.set_nonblocking(listener, true)?
+    while !stop.load(.Acquire) {
+        let came = try std.sys.Net.accept(listener)
+        let .Ok(client) = move came else {
+            std.tasks.sleep(std.time.millis(1)) ?? ()
+            continue
+        }
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, false) ?? ()
+        let head = std.bytes.Bytes.new()
+        while !head.view_of().ends_with(b"\r\n\r\n") { if (std.sys.Net.recv_upto(client, mut head, 1) ?? 0) == 0 { break } }
+        let _ = asked.try_send((head.to_str() ?? "").lines().get_cloned(0) ?? "")
+        std.sys.Net.send(client, b"HTTP/1.1 403 No\r\n\r\n") ?? ()
+    }
+}
+
+/// Whom the proxy at `at` is asked for by an endpoint with these settings that also dials a peer on `theirs`, until all of `wanted` came.
+priv fn asks_for(config: iroh.Config, theirs: str, asked: std.sync.Channel<str>, wanted: Vec<str>) -> Vec<str> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let all: Vec<str> = []
+    provide { OnlyHere } { provide { Live } {
+        let at = bind_as(0x33, config)?
+        defer iroh.Endpoint.close(at) ?? ()
+        let _ = iroh.Endpoint.connect(at, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(theirs.clone()) }, NET)?
+        for _ in 0..500 {
+            let _ = iroh.Endpoint.next(at, 10)?
+            while asked.try_recv() is .Ok(line) { if !all.contains(line) { all.push(line) } }
+            if wanted.all({ w => all.contains(w) }) { break }
+        }
+    } }
+    all.sort()
+    all
+}
+
+test "the endpoint's proxy leads to every relay and lookup server, a peer's relay too, but not past a relay's own" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks } {
+        let up = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer std.sync.Channel.release(move up)
+        let asked = std.sync.Channel.new<str>(64)
+        defer std.sync.Channel.release(move asked)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let standing = fork { be_doorman(up, asked, stop)? }
+            defer standing.cancel()
+            defer stop.store(true, .Release)
+            let port = up.recv()?.port()
+            let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://ours.example" }), lookup: .Some(iroh.Lookup { url: "http://dns.example/pkarr" }), proxy: .Some("http://127.0.0.1:$port"), watch_network: false }
+            let (ours, theirs, found) = ("CONNECT ours.example:80 HTTP/1.1", "CONNECT theirs.example:80 HTTP/1.1", "CONNECT dns.example:80 HTTP/1.1")
+            assert asks_for(config, "http://theirs.example", asked, [found.clone(), ours.clone(), theirs.clone()])? == [found.clone(), ours.clone(), theirs.clone()]
+            // What the app names for one goes first, and the others still have the endpoint's.
+            let own = "CONNECT by.example:1 HTTP/1.1"
+            config.relay = .Some(iroh.Relay { url: "http://ours.example", proxy: .Some(iroh.Proxy { host: "127.0.0.1", port, hello: "$own\r\n\r\n" }) })
+            assert asks_for(config, "http://theirs.example", asked, [own.clone(), found.clone(), theirs.clone()])? == [own.clone(), found.clone(), theirs.clone()]
+        }
+    }
 }

@@ -1,0 +1,183 @@
+/// Has a page of the app's own say who may use a relay, as iroh's relay can.
+namespace iroh.live
+
+/// So many questions are under way at once, and so many are known at all. Whoever comes on top is asked about later.
+priv const HOOK_PAGES: u64 = 32
+priv const HOOK_MOST: u64 = 256
+/// So long an answer counts for a client that has left meanwhile.
+priv const HOOK_NS: u64 = 10 * SECOND
+
+/// The page that is asked, by an empty POST with the client's id in `X-Iroh-Endpoint-Id`, in hex. It hears nothing else about the client.
+/// Only a 200 with `true` for a body lets the client in. Anything else keeps it out, a redirect too, and so does an answer that is late
+/// or longer than 64 kB.
+pub struct HookConfig {
+    /// https, or http on this machine.
+    pub url: str
+    /// What the relay itself shows there, as `Authorization: Bearer`.
+    pub token: Option<str> = .None
+    /// The one CA to go by, instead of the system's.
+    pub ca_sha256: Option<[u8; 32]> = .None
+}
+
+/// Between `Admission.Hook` and `run_hook`.
+pub shareable service Hooks {
+    /// Up to `most` whom nobody has asked about.
+    fn unasked(most: u64, now: u64) -> Vec<iroh.EndpointId>;
+    fn hear(id: iroh.EndpointId, may: bool, now: u64);
+    /// Who asks is woken by `bell` from now on, and begins again.
+    fn wake_by(move bell: std.sys.Waker);
+}
+
+@derive(Copy)
+priv struct HookAsk { id: iroh.EndpointId, at: u64 = 0, taken: bool = false, may: Option<bool> = .None }
+
+priv linear struct HookState { asked: Vec<HookAsk>, bells: Vec<std.sys.Waker> }
+
+priv fn HookState.new() -> HookState { HookState { asked: [], bells: Vec.new_linear() } }
+
+priv fn end_hook(move state: std.sync.Shared<std.sync.Mutex<HookState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let HookState { bells, .. } = move s
+        std.Vec.drain_with(move bells) { move b => b.release() }
+    }
+}
+
+/// Admits whom a page says yes to. Nobody gets in unless `run_hook` runs in a task beside the relay.
+pub layer Admission.Hook: Admission, Hooks {
+    let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState.new())
+    defer end_hook(move state)
+    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.waits(id) } }
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+        if !std.sync.Shared.with_mutex(state, { mut s => s.lets_in(id) }) { fail Refused { why: "not admitted to this relay" } }
+    }
+    fn unasked(most: u64, now: u64) -> Vec<iroh.EndpointId> { std.sync.Shared.with_mutex(state) { mut s => s.unasked(most, now) } }
+    fn hear(id: iroh.EndpointId, may: bool, now: u64) { std.sync.Shared.with_mutex(state) { mut s => s.hear(id, may, now) } }
+    fn wake_by(move bell: std.sys.Waker) { std.sync.Shared.with_mutex(state) { mut s => s.wake_by(move bell) } }
+}
+
+priv fn HookState.waits(mut s: HookState, id: iroh.EndpointId) -> bool {
+    if s.asked.find_index({ a => a.id == id }) is .Some(k) { return s.asked[k].may is .None }
+    if s.asked.len() < HOOK_MOST {
+        s.asked.push(HookAsk { id })
+        for b in s.bells.view_linear() { b.wake() }
+    }
+    true
+}
+
+/// An answer counts for one login.
+priv fn HookState.lets_in(mut s: HookState, id: iroh.EndpointId) -> bool {
+    let .Some(k) = s.asked.find_index({ a => a.id == id && a.may is .Some(_) }) else { return false }
+    let may = s.asked[k].may == .Some(true)
+    s.asked.retain() { a => a.id != id }
+    may
+}
+
+priv fn HookState.unasked(mut s: HookState, most: u64, now: u64) -> Vec<iroh.EndpointId> {
+    // Whoever they were for has left.
+    s.asked.retain() { a => a.may is .None || now < a.at + HOOK_NS }
+    let out: Vec<iroh.EndpointId> = []
+    for k in 0..s.asked.len() {
+        if s.asked[k].taken || out.len() >= most { continue }
+        s.asked[k].taken = true
+        out.push(s.asked[k].id)
+    }
+    out
+}
+
+priv fn HookState.hear(mut s: HookState, id: iroh.EndpointId, may: bool, now: u64) {
+    if s.asked.find_index({ a => a.id == id }) is .Some(k) {
+        s.asked[k].may = .Some(may)
+        s.asked[k].at = now
+    }
+}
+
+priv fn HookState.wake_by(mut s: HookState, move bell: std.sys.Waker) {
+    std.Vec.drain_with(std.mem.replace(mut s.bells, Vec.new_linear())) { move b => b.release() }
+    s.bells.push_linear(move bell)
+    for a in mut s.asked { a.taken = false }
+}
+
+priv linear struct HookPage { id: iroh.EndpointId, l: Link }
+
+/// Asks `hook` about every client that waits at a relay with `Admission.Hook`, until its task is cancelled. `relay` is that relay's
+/// `waker`. Give it a task of its own, which looks up the page's name too.
+pub fn run_hook(hook: HookConfig, relay: std.sys.Waker)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, Hooks } fails { iroh.Error }
+{
+    let server = iroh.Relay { url: hook.url.clone(), token: hook.token.clone(), ca_sha256: hook.ca_sha256 }
+    let url = server.check()?
+    // The answer decides who gets in, so nobody on the way may write it.
+    if !url.tls && !url.is_local() { fail iroh.Error.Invalid { why: "a hook elsewhere needs https" } }
+    let parts = std.url.parse(hook.url) catch { std.Malformed { .. } => fail iroh.Error.Invalid { why: "not a URL: ${hook.url}" } }
+    let target = if parts.query is .Some(q) { "${parts.path}?$q" } else { parts.path.clone() }
+    let poller = std.sys.Poll.open() catch { e => fail io(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    Hooks.wake_by(poller.waker(std.sys.Token { raw: 0 }) catch { e => fail io(e) })
+    // A link wants one. A page asks for no login.
+    let key = iroh.SecretKey.from_bytes([1u8; 32])
+    defer key.wipe()
+    let none: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
+    defer distrust(move none)
+    let pages: Vec<HookPage> = Vec.new_linear()
+    defer std.Vec.drain_with(move pages) { move p => p.close(mut poller) }
+    let count: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        for id in Hooks.unasked(HOOK_PAGES - pages.len_linear(), now) {
+            count += 1
+            pages.push_linear(HookPage { id, l: hook_link(server, target, id, count)? })
+        }
+        let i: u64 = 0
+        while i < pages.len_linear() {
+            let .Some(may) = pages[i].step(mut poller, key, none.view_linear(), now) else {
+                i += 1
+                continue
+            }
+            Hooks.hear(pages[i].id, may, now)
+            relay.wake()
+            let done = pages.swap_remove(i) catch { std.NotFound {} => { break } }
+            done.close(mut poller)
+        }
+        let wait = if pages.view_linear().any({ p => p.l.stage == .Waiting }) { 0 } else if pages.is_empty_linear() { SECOND } else { SECOND / 4 }
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wait)) catch { e => {
+            if std.tasks.scope_cancelled() { return }
+            fail io(e)
+        } }
+        for i in 0..pages.len_linear() { if ready.any({ r => r.token.raw == iroh.OURS + pages[i].l.raw }) { pages[i].l.ready = true } }
+    }
+}
+
+priv fn hook_link(server: iroh.Relay, target: str, id: iroh.EndpointId, raw: u64) -> Link fails { iroh.Error } {
+    let l = link_new(server)?
+    l.is_page = true
+    l.raw = raw
+    let hex = std.enc.hex_str(id.to_bytes())
+    // iroh sends the older name of that header, too.
+    l.request.push_str("POST $target HTTP/1.1\r\nHost: ${l.url.authority()}\r\nX-Iroh-Endpoint-Id: $hex\r\nX-Iroh-NodeId: $hex\r\n")
+    if server.token is .Some(token) { l.request.push_str("Authorization: Bearer $token\r\n") }
+    l.request.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    l
+}
+
+/// What the page says, once that is known. The link gives up after `LOGIN_NS`.
+priv fn HookPage.step(mut p: HookPage, mut poller: std.sys.Poller, key: iroh.SecretKey, none: [bquic.ClientTlsCtx], now: u64) -> Option<bool>
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns }
+{
+    let notes: Vec<Note> = []
+    link_step(mut p.l, mut poller, key, none, now, mut notes)
+    for note in notes {
+        match note {
+            .LookUp { host } => link_found(mut p.l, host, (try std.sys.Dns.resolve(host)).unwrap_or([])),
+            .Page { reply, .. } => { return .Some(reply.status == 200 && reply.body == std.bytes.of_str("true")) },
+            .Down { .. } => { return .Some(false) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn HookPage.close(move p: HookPage, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let HookPage { l, .. } = move p
+    link_close(move l, mut poller)
+}

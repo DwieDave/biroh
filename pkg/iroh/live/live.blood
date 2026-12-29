@@ -135,6 +135,8 @@ linear struct End {
     links: Vec<Link>,
     /// What our relay is, or can be, and which of several it is.
     ours: Vec<iroh.Relay>,
+    /// The app's proxy for those that have none of their own. Those in `ours` and `servers` know their way by it already.
+    proxy: Option<str>,
     survey: Survey,
     /// Relays that are being measured by QUIC.
     gauges: Vec<Gauge>,
@@ -277,8 +279,9 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
-    let ours = config.relays.clone()
-    if config.relay is .Some(r) { ours = [r.clone()] }
+    let ours: Vec<iroh.Relay> = []
+    if config.relay is .Some(r) { ours.push(r.by(config.proxy)?) }
+    for r in config.relays { ours.push(r.by(config.proxy)?) }
     let servers = servers_of(config)?
     let only: Option<iroh.Relay> = if ours.len() == 1 { .Some(ours[0].clone()) } else { .None }
     let links = links_to(only)?
@@ -315,7 +318,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
+        ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e.watch.told = local_addrs(e)
@@ -1407,7 +1410,7 @@ fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     for l in mut e.lost { l.at = 0 }
     for k in 0..e.links.len_linear() { e.links[k].doubt = .New }
     e.look_around()
-    e.look_again()
+    e.look_again(true)
     e.wake()
 }
 
@@ -1434,11 +1437,14 @@ priv fn State.write(mut s: State, stream: iroh.Stream, bytes: [u8], fin: bool) -
 
 fn State.set_relay(mut s: State, at: iroh.Binding, relay: Option<iroh.Relay>) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
     let e = s.end(at.raw)?
-    s.ends[e].move_home(links_to(relay)?)
-    s.ends[e].ours = if relay is .Some(r) { [r.clone()] } else { [] }
+    let ours: Vec<iroh.Relay> = []
+    if relay is .Some(r) { ours.push(r.by(s.ends[e].proxy)?) }
+    let only = ours.get_cloned(0)
+    s.ends[e].move_home(links_to(only)?)
+    s.ends[e].ours = move ours
     s.ends[e].survey = Survey {}
     s.ends[e].wake()
-    s.ends[e].reflect_at(relay)
+    s.ends[e].reflect_at(only)
     if s.ends[e].relay_up {
         s.ends[e].relay_up = false
         s.ends[e].tell_address()

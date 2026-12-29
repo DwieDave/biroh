@@ -36,12 +36,16 @@ priv const MOST_HANDS: u64 = 4
 
 priv const LISTENER: u64 = 0
 priv const REFLECTOR: u64 = 1
+priv const BELL: u64 = std.u64.MAX
 
 /// Decides who may use a relay. It is asked between two packets of everybody else, so it must not wait.
 pub shareable service Admission {
     /// `id` is proven, `token` is what the client's Authorization header bears. Fails with what the client
     /// is told.
     fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused };
+    /// True: it cannot say yet, and the client waits at the door, where nothing is read from it. It is asked again when
+    /// `RelayServer.waker` wakes the relay, and every second. Once it says false `admit` is asked. After ten seconds the client is refused.
+    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool { false }
     /// Whether one that was admitted may still be here. Asked every second.
     fn stays(id: iroh.EndpointId) -> bool { true }
     /// A connection of `id` is in, and has the number `n`, which no other gets. Each is told once, and before `left`. An endpoint may have
@@ -102,6 +106,11 @@ pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admis
         if token is .Some(t) && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
         fail Refused { why: "not admitted to this relay" }
     }
+}
+
+/// Admits everybody but these. Without any that is everybody.
+pub layer Admission.Unlisted(ids: Vec<iroh.EndpointId>): Admission {
+    fn admit(id: iroh.EndpointId, given: Option<str>) fails { Refused } { if ids.contains(id) { fail Refused { why: "not admitted to this relay" } } }
 }
 
 /// What a relay has done since it was bound.
@@ -234,6 +243,8 @@ pub struct RelayServerConfig {
 enum Phase {
     Asking
     Proving
+    /// Has proven its id, and `Admission` has not decided yet. Nothing is read from it, so only its deadline ends the wait.
+    Undecided
     /// Has proven its id, and is about to go from the door of `run` to a worker.
     Moving
     In
@@ -360,6 +371,9 @@ pub linear struct RelayServer {
     priv queue: u64,
     priv rate: Option<Rate>,
     priv pauses: Pauses,
+    priv bell: std.sys.Waker,
+    /// The clients that `Admission` has not decided about.
+    priv undecided: Vec<u64>,
     priv settings: RelaySettings,
     /// The turn of `settings` up to which it has taken what is new.
     priv seen: u64,
@@ -413,8 +427,9 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
         reflectors.push_linear(Reflector.bind(at)?)
         std.sys.Poll.register_fd(mut poller, reflectors[0].fd.borrow(), std.sys.Token { raw: REFLECTOR }, reading) catch { e => fail io(e) }
     }
+    let bell = poller.waker(std.sys.Token { raw: BELL }) catch { e => fail io(e) }
     RelayServer {
-        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, settings: RelaySettings.new(addr, config.cert is .Some(_)), seen: 0, numbers: Meter.new(), tally: RelayCounts {}, listener: move listener, listening: true,
+        addr, bell: move bell, undecided: [], urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, settings: RelaySettings.new(addr, config.cert is .Some(_)), seen: 0, numbers: Meter.new(), tally: RelayCounts {}, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
         fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
@@ -437,10 +452,10 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
     s.take_news(now)
     s.pauses.end(mut s.guests, s.at, mut s.poller, now)
     let speaking: Vec<u64> = []
-    let knocks = false
+    let (knocks, rings) = (false, false)
     for event in ready {
         let n = event.token.raw
-        if n == LISTENER { knocks = true } else if n == REFLECTOR { reflect(s.reflectors[0]) } else if s.at.lookup(n) is .Some(i) && s.guests[i].paused { s.refresh(i) } else { speaking.push(n) }
+        if n == LISTENER { knocks = true } else if n == BELL { rings = true } else if n == REFLECTOR { reflect(s.reflectors[0]) } else if s.at.lookup(n) is .Some(i) && s.guests[i].paused { s.refresh(i) } else { speaking.push(n) }
     }
     let done: u64 = 0
     while done < speaking.len() {
@@ -450,6 +465,7 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
     }
     // Only now, so that no newcomer takes the place of one whose login is here already.
     if knocks { s.accept_all(now) }
+    if rings || now >= s.tick { s.ask_again(now) }
     if now >= s.tick {
         s.tick = now + SECOND
         s.look_after(now)
@@ -459,6 +475,9 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
     for n in fresh { if s.at.lookup(n) is .Some(i) { s.guests[i].fresh = false } }
     s.flush(fresh)
 }
+
+/// Has the relay ask `Admission.undecided` again, from any thread. Whoever asks for it releases it.
+pub fn RelayServer.waker(s: RelayServer) -> std.sys.Waker { s.bell.share() }
 
 /// Its numbers. Whoever asks for them closes them.
 pub fn RelayServer.meter(s: RelayServer) -> Meter { Meter { rows: s.numbers.rows.share() } }
@@ -474,7 +493,8 @@ pub fn RelayServer.disconnect(mut s: RelayServer, id: iroh.EndpointId) needs { b
 }
 
 pub fn RelayServer.close(move s: RelayServer) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
-    let RelayServer { listener, poller, tls, reflectors, guests, numbers, settings, .. } = move s
+    let RelayServer { listener, poller, tls, reflectors, guests, numbers, settings, bell, .. } = move s
+    bell.release()
     std.Vec.drain_with(move guests) { move g => let_go(move g, numbers) }
     numbers.close()
     settings.close()
@@ -721,7 +741,10 @@ fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
         let .Some(i) = s.at.lookup(n) else { continue }
         s.refresh(i)
         let more = s.guests[i].rx.len() - s.guests[i].had
-        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) } else if s.guests[i].phase == .In && s.guests[i].toll.pay(more, now) {
+        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) } else if s.guests[i].phase == .Undecided {
+            s.guests[i].paused = true
+            if !s.guests[i].watch(mut s.poller) { s.drop_guest(i) }
+        } else if s.guests[i].phase == .In && s.guests[i].toll.pay(more, now) {
             s.tally.slowed_bytes += more
             if s.guests[i].pause(mut s.pauses, mut s.poller) {
                 s.tally.slowed += 1
@@ -1008,7 +1031,35 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
         s.leave(i, now)
         return
     }
-    if (try Admission.admit(id, s.guests[i].token)) is .Err(refused) {
+    s.guests[i].who = .Some(id)
+    s.guests[i].due = now + PROVE_NS
+    s.decide(i, id, now)
+}
+
+/// Asks again about those who wait.
+priv fn RelayServer.ask_again(mut s: RelayServer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, Admission } {
+    for n in std.mem.replace(mut s.undecided, []) {
+        if s.at.lookup(n) is .Some(i) && s.guests[i].who is .Some(id) {
+            s.decide(i, id, now)
+            if s.guests[i].phase == .Undecided { continue }
+            s.guests[i].paused = false
+            // It may have said more than its login.
+            if !s.guests[i].watch(mut s.poller) || (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) }
+        }
+    }
+}
+
+/// Lets a client in that has proven to be `id`, or not, or has it wait.
+priv fn RelayServer.decide(mut s: RelayServer, i: u64, id: iroh.EndpointId, now: u64) needs { Admission } {
+    let answer = std.bytes.Bytes.new()
+    let late = now >= s.guests[i].due
+    if !late && Admission.undecided(id, s.guests[i].token) {
+        s.guests[i].phase = .Undecided
+        s.undecided.push(s.guests[i].n)
+        return
+    }
+    let said: Result<(), Refused> = if late { .Err(Refused { why: "nobody has decided in time" }) } else { try Admission.admit(id, s.guests[i].token) }
+    if said is .Err(refused) {
         iroh.push_denied(mut answer, refused.why)
         s.say(i, answer.view_of())
         s.leave(i, now)
@@ -1019,7 +1070,6 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
         s.guests[i].phase = .Moving
         s.guests[i].token = .None
         s.guests[i].id = id.to_bytes()
-        s.guests[i].who = .Some(id)
         s.moving.push(s.guests[i].n)
         return
     }
@@ -1046,7 +1096,6 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
     s.guests[i].due = std.u64.MAX
     s.guests[i].token = .None
     s.guests[i].id = id.to_bytes()
-    s.guests[i].who = .Some(id)
     // Before anybody can find it gone.
     s.tally.came += 1
     s.numbers.add(0, mut s.tally)
