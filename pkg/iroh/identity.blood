@@ -114,6 +114,8 @@ pub fn SecretKey.to_bytes(key: SecretKey) -> [u8; 32] {
 /// The id other endpoints know this one by.
 pub fn SecretKey.id(key: SecretKey) -> EndpointId { EndpointId { key: key.seed.ed25519_public() } }
 
+/// Never sign 16 bytes that somebody else chose: they can be what lets them in at a relay as you (`PROOF_HEADER`). Put words of your own
+/// before them.
 pub fn SecretKey.sign(key: SecretKey, message: [u8]) -> [u8; 64] { key.seed.ed25519_sign_bytes(message) }
 
 pub fn SecretKey.wipe(move key: SecretKey) {

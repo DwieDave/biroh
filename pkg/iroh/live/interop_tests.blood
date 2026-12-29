@@ -512,6 +512,47 @@ test "iroh gets the key we export, and as many streams as we allow at the moment
     provide { std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
 }
 
+test "over TLS iroh's relay takes our proof with the first request, and ours takes iroh's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x42), id_of(0x19)], .None) } {
+        let host = spawn(peer_path()?, ["serve", "--relay", "--tls"])?
+        defer host.abort()
+        let seen = std.bytes.Bytes.new()
+        let url = said(mut host, mut seen, "relay")?
+        let pin = said(mut host, mut seen, "pin")?
+        let key = iroh.SecretKey.from_bytes([0x19; 32])
+        defer key.wipe()
+        for good in [true, false] {
+            let r = raw_at(std.sys.SocketAddr.localhost(iroh.RelayUrl.parse(url)?.port()), url, .None, "/relay", 3, pin)?
+            defer raw_close(move r)
+            r.ws = http.WsClient.closed()
+            for _ in 0..2_000 {
+                r.turn(true)
+                if r.wire.shared(id_of(0x19))? is .Some(_) { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let .Some(proof) = r.proof(0x19, id_of(0x19)) else { fail std.NotFound {} }
+            r.ask_with(if good { proof } else { iroh.proof_text(key, [7u8; 32]) })?
+            for _ in 0..2_000 {
+                r.turn(true)
+                if r.asked { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert r.asked && (r.heard[0] is .Confirmed) == good && (r.heard[0] is .Challenge(_)) != good
+        }
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        let theirs = spawn(peer_path()?, ["serve", "--at", "https://${relay.addr.text()}", "--ca", std.sys.Fs.resolve("$TESTDATA/ca.pem")?])?
+        defer theirs.abort()
+        let (in_, end) = (false, std.sys.Clock.now() + 10 * SECOND)
+        while !in_ && std.sys.Clock.now() < end {
+            relay.step(5)?
+            for g in relay.guests.view_linear() { if g.phase == .In && g.challenge == [0u8; 16] { in_ = true } }
+        }
+        assert in_
+    }
+}
+
+@tag("iroh")
 test "at iroh's relay neither the longest message nor an empty packet costs us our connection to it" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native } {
         let host = spawn(peer_path()?, ["serve", "--relay"])?

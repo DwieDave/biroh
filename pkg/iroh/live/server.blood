@@ -792,7 +792,7 @@ fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
     for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
 }
 
-priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
+priv fn RelayServer.obey(mut s: RelayServer, i: u64, now: u64) needs { bquic.native.Native, std.sys.Random, Admission } fails { Over } {
     if s.guests[i].phase == .Asking { s.read_request(i, now)? }
     if s.guests[i].phase == .Proving || s.guests[i].phase == .In { s.read_frames(i, now)? }
 }
@@ -841,6 +841,12 @@ fn Guest.pause(mut g: Guest, mut pauses: Pauses, mut poller: std.sys.Poller) -> 
 
 /// When it last said something, or could have. A pause excuses it for a minute only, or one that has left would keep its place for hours.
 fn Guest.last(g: Guest) -> u64 { std.num.max(g.heard, std.num.min(g.toll.until, g.heard + 60 * SECOND)) }
+
+/// What both ends of its TLS connection know, for a proof of `id`. None without TLS.
+priv fn Guest.shared(g: Guest, id: iroh.EndpointId) -> Option<[u8; 32]> needs { bquic.native.Native } {
+    if g.tls.is_empty_linear() { return .None }
+    (try g.tls.view_linear()[0].export_keying_material(iroh.PROOF_LABEL, id.to_bytes())).ok()
+}
 
 /// What waits for it.
 fn Guest.waiting(g: Guest) -> u64 { g.tx.len() + g.sealed.len() - g.sealed_at }
@@ -941,7 +947,7 @@ priv fn RelayServer.read_page(mut s: RelayServer, i: u64, move rx: std.bytes.Byt
     s.guests[i].due = now + TAKE_NS
 }
 
-priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
+priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { bquic.native.Native, std.sys.Random, Admission } fails { Over } {
     let scanned = s.guests[i].scanned
     let step = http.next_head(s.guests[i].rx.view_of(), mut scanned, http.ConnLimits { max_head: HEAD_MAX })
     s.guests[i].scanned = scanned
@@ -976,6 +982,12 @@ priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { s
                 }
                 s.guests[i].token = token_of(rx, head)
                 s.guests[i].version = 3 - k
+                if iroh.Proof.read(value_of(rx, head, iroh.PROOF_HEADER)) is .Some(p) && s.guests[i].shared(p.id) is .Some(shared) && p.is_right(shared) {
+                    s.guests[i].rx.push_bytes(rx.view_of()[end..rx.len()])
+                    s.proven(i, p.id, now)
+                    return
+                }
+                // It brought no proof, or somebody between us has two connections: then it is asked.
                 let challenge = nonce() catch { std.os.Errno { .. } => fail Over {} }
                 let message = std.bytes.Bytes.new()
                 iroh.push_challenge(mut message, challenge)
@@ -1101,6 +1113,11 @@ priv fn RelayServer.log_in(mut s: RelayServer, i: u64, message: Vec<u8>, now: u6
         s.leave(i, now)
         return
     }
+    s.proven(i, id, now)
+}
+
+/// This client is `id`. Whether it may come in is another question.
+priv fn RelayServer.proven(mut s: RelayServer, i: u64, id: iroh.EndpointId, now: u64) needs { Admission } {
     s.guests[i].who = .Some(id)
     s.guests[i].due = now + PROVE_NS
     s.decide(i, id, now)

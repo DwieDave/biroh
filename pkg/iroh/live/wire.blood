@@ -105,6 +105,13 @@ pub fn Wire.write(mut w: Wire, plain: [u8]) -> u64 needs { bquic.native.Native }
     w.tls[0].seal(plain, mut w.tx) catch { e => fail tls_broken(w.url.authority(), e) }
 }
 
+/// What both ends of the TLS connection with the relay know, for a proof of `id`. None without TLS, or before its handshake is over. It
+/// fails if this connection will never tell.
+fn Wire.shared(w: Wire, id: iroh.EndpointId) -> Option<[u8; 32]> needs { bquic.native.Native } fails { bquic.Error } {
+    if w.tls.is_empty_linear() { return .None }
+    match try w.tls.view_linear()[0].export_keying_material(iroh.PROOF_LABEL, id.to_bytes()) { .Ok(shared) => .Some(shared), .Err(.InvalidState { .. }) => .None, .Err(e) => fail e }
+}
+
 /// Appends what the socket has to send now.
 pub fn Wire.take(mut w: Wire, mut out: std.bytes.Bytes) needs { bquic.native.Native } fails { Broken } {
     if w.is_open() && !w.tls.is_empty_linear() { let _ = w.tls[0].seal(b"", mut w.tx) catch { e => fail tls_broken(w.url.authority(), e) } }

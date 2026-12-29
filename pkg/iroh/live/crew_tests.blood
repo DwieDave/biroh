@@ -137,6 +137,32 @@ test "with several threads packets go to the newest connection of an id, and who
     }
 }
 
+test "a proof in the first request leads to a thread as an answer does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        scope {
+            let work = fork { crew_at(2, true, there)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let all = crew_guests(at, true, [0x33])?
+            defer raw_close_all(move all)
+            let _ = all[0].news()
+            all.push_linear(raw_at(at, "https://${at.text()}", .None)?)
+            all[1].ws = http.WsClient.closed()
+            assert all_until(mut all) { all => (all[1].wire.shared(id_of(0x19)) ?? .None) is .Some(_) }
+            let .Some(proof) = all[1].proof(0x19, id_of(0x19)) else { fail std.NotFound {} }
+            all[1].ask_with(proof, "t")?
+            assert all_until(mut all) { all => !all[1].heard.is_empty() }
+            assert all[1].news() == [iroh.RelayFrame.Confirmed]
+            all[0].put(packet_to(0x19, "there"))?
+            all[1].put(packet_to(0x33, "back"))?
+            assert all_until(mut all) { all => !all[0].packets.is_empty() && !all[1].packets.is_empty() }
+            assert all[1].packets == ["there"] && all[0].packets == ["back"] && is_packet_from(all[0].news()[0], 0x19)
+        }
+    }
+}
+
 test "from thread to thread packets arrive whole and in order, over TLS" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
         let there = std.sync.Channel.new<std.sys.SocketAddr>(1)

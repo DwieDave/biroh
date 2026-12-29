@@ -56,6 +56,8 @@ priv linear struct Link {
     fd: Option<std.os.Fd>,
     ws: http.WsClient,
     proxy: Option<iroh.Proxy>,
+    /// With TLS: the request waits for the end of the handshake, for it proves who we are by that. This goes into it.
+    hello: Option<[u8; 16]>,
     /// It may be asked for older versions, and the version this try asks for.
     is_old: bool,
     version: u64,
@@ -113,7 +115,7 @@ priv linear struct Link {
 priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     let url = relay.check()?
     Link {
-        raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
+        raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(), hello: .None,
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
         stage: .Waiting, due: 0, hold: 0, heard: 0, doubt: .None, fails: 0, why: "", replaced: false, ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, head_only: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
@@ -368,6 +370,7 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
     if !l.ready { return }
     l.ready = false
     l.receive(key, now, mut notes)?
+    l.say_hello(key)?
     link_flush(mut l, mut poller)?
     // With TLS it goes only now, after the last of the handshake.
     l.note_asked(now)
@@ -413,9 +416,11 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.Clien
     l.named = false
     if l.homes.is_empty() { fail l.blame(.Unreachable { detail: "no address for its name" }, Broken { why: "no address for the relay ${l.url.host}" }) }
     let random = nonce() catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
-    let headers: Vec<(str, str)> = []
-    if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
-    if !l.is_page { l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(if l.version == 3 { iroh.RELAY_PROTOCOL } else { iroh.OLD_RELAY_PROTOCOLS[l.version - 1] }), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } } }
+    l.hello = .None
+    if l.is_page { () } else if l.url.tls {
+        l.ws = http.WsClient.closed()
+        l.hello = .Some(random)
+    } else { l.ask_in(random, "")? }
     l.end_wire()
     l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy, trusted)?)
     let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)) }
@@ -434,6 +439,27 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.Clien
     if l.fd is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + l.raw }, std.sys.Interest.of(.Readable).with(.Writable)) catch { e => fail io_broken(e) }
     }
+}
+
+/// Asks for the WebSocket, with a proof of who we are or without.
+priv fn Link.ask_in(mut l: Link, random: [u8; 16], proof: str) fails { Broken } {
+    let headers: Vec<(str, str)> = []
+    if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
+    if proof != "" { headers.push((iroh.PROOF_HEADER.clone(), proof.clone())) }
+    l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(if l.version == 3 { iroh.RELAY_PROTOCOL } else { iroh.OLD_RELAY_PROTOCOLS[l.version - 1] }), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } }
+}
+
+/// Once TLS is up. This saves the relay's question and our answer, unless it wants to ask all the same.
+priv fn Link.say_hello(mut l: Link, key: iroh.SecretKey) needs { bquic.native.Native } fails { Broken } {
+    let .Some(random) = l.hello else { return }
+    let proof = match try l.wire[0].shared(key.id()) {
+        .Ok(.None) => { return },
+        .Ok(.Some(shared)) => iroh.proof_text(key, shared),
+        // Then the relay asks.
+        .Err(_) => "",
+    }
+    l.hello = .None
+    l.ask_in(random, proof)?
 }
 
 /// The relay is silent, or the network is another. Whether the way still leads there shows only when somebody asks.

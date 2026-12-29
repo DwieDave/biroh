@@ -160,6 +160,41 @@ priv fn push_signed(mut out: std.bytes.Bytes, key: SecretKey, text: [u8; 32]) {
     out.push_bytes(key.sign(text))
 }
 
+/// The header by which a client proves its id with its first request, and no question is needed. Both ends of its TLS connection export the
+/// same 32 bytes under this label, with the id as the context (RFC 8446, section 7.5). No other connection has them.
+pub const PROOF_HEADER: str = "x-iroh-relay-client-auth-v1"
+pub const PROOF_LABEL: str = "iroh-relay handshake v1"
+
+/// What a client says in that header: its id, a signature over the first half of what it exported, and the other half as it is, so that the
+/// relay can see whether somebody stands between them.
+pub struct Proof { pub id: EndpointId, signature: [u8; 64], rest: [u8; 16] }
+
+pub fn proof_text(key: SecretKey, shared: [u8; 32]) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(key.id().to_bytes())
+    all.push_byte(64)
+    all.push_bytes(key.sign(shared[0..16]))
+    all.push_bytes(shared[16..32])
+    std.enc.base64_str(all.view_of(), .UrlNoPad)
+}
+
+/// None if it is none. Nothing of it is proved before `is_right`.
+pub fn Proof.read(text: str) -> Option<Proof> {
+    // 113 bytes.
+    if text.len() != 151 { return .None }
+    let made = try std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)
+    let .Ok(all) = made else { return .None }
+    if all.len() != 113 || all[32] != 64 { return .None }
+    let who = try EndpointId.from_bytes(exactly_32(all[0..32]) ?? [0u8; 32])
+    let .Ok(id) = who else { return .None }
+    let signature: [u8; 64] = [0u8; 64]
+    for i in 0..64 { signature[i] = all[33 + i] }
+    .Some(Proof { id, signature, rest: exactly_16(all[97..113]) ?? [0u8; 16] })
+}
+
+/// Whether whoever wrote it holds the key of `id` and is at the other end of the connection that exported `shared` for it.
+pub fn Proof.is_right(p: Proof, shared: [u8; 32]) -> bool { p.rest == shared[16..32] && p.id.verify(shared[0..16], p.signature) }
+
 /// The same for the login of versions 1 and 2, which holds for any relay: whoever got it from the client may have passed it on.
 pub fn read_old_login(message: [u8], challenge: [u8; 16]) -> Option<EndpointId> { signer_of(message, [std.hash.blake3_derive_key(OLD_LOGIN_CONTEXT, challenge)]) }
 

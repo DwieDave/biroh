@@ -34,9 +34,9 @@ priv fn url_of(relay: RelayServer) -> str { "${if relay.tls.is_empty_linear() { 
 
 fn raw_open(relay: RelayServer, token: Option<str>) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } { raw_at(relay.addr, url_of(relay), token)? }
 
-fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "/relay", version: u64 = 3) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
+fn raw_at(at: std.sys.SocketAddr, at_url: str, token: Option<str>, path: str = "/relay", version: u64 = 3, ca: str = TEST_CA_SHA256) -> Raw needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, http.WsError, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
-    let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin) ?? 0
+    let _ = std.enc.hex_decode(ca, mut pin) ?? 0
     let url = iroh.RelayUrl.parse(at_url)?
     let none: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     defer distrust(move none)
@@ -251,6 +251,94 @@ test "nobody gets in unless they are listed or bring the token" {
         all[0].log_in(0x19, url_of(relay))?
         run(mut relay, mut all)?
         assert all[0].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }]
+    }
+}
+
+/// Asks for the WebSocket with this proof.
+fn Raw.ask_with(mut r: Raw, proof: str, token: str = "none") needs { std.sys.Random } fails { std.os.Errno, http.WsError } {
+    r.ws = http.WsClient.connect("relay", "/relay", nonce()?, [(iroh.PROOF_HEADER.clone(), proof.clone()), ("Authorization", "Bearer $token")], .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {})?
+}
+
+/// What the holder of `seed`'s key would prove itself with here, as `id`.
+fn Raw.proof(r: Raw, seed: u8, id: iroh.EndpointId) -> Option<str> needs { bquic.native.Native } {
+    let .Some(shared) = r.wire.shared(id) ?? .None else { return .None }
+    let key = iroh.SecretKey.from_bytes([seed; 32])
+    defer key.wipe()
+    .Some(iroh.proof_text(key, shared))
+}
+
+@tag("security")
+test "a proof made on one connection lets its maker in there at once, and is worth nothing anywhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(1), id_of(2)], .None) } {
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for i in 0..5 {
+            all.push_linear(raw_open(relay, .None)?)
+            all[i].ws = http.WsClient.closed()
+        }
+        // TLS is up, and nobody has asked for anything yet.
+        assert until(mut relay, mut all) { _, all =>
+            let up = true
+            for r in all.view_linear() { if (r.wire.shared(id_of(1)) ?? .None) == .None { up = false } }
+            up
+        }?
+        let .Some(own) = all[0].proof(1, id_of(1)) else { fail std.NotFound {} }
+        let .Some(unlisted) = all[4].proof(5, id_of(5)) else { fail std.NotFound {} }
+        // Signed by 3 with what this connection has for 1, and then 1's id over it.
+        let .Some(other) = all[2].wire.shared(id_of(1))? else { fail std.NotFound {} }
+        let three = iroh.SecretKey.from_bytes([3; 32])
+        defer three.wipe()
+        let forged = std.enc.base64_decode_vec(std.bytes.of_str(iroh.proof_text(three, other)), .UrlNoPad)?
+        for i in 0..32 { forged[i] = id_of(1).to_bytes()[i] }
+        all[0].ask_with(own)?
+        all[1].ask_with(own)?
+        all[2].ask_with(std.enc.base64_str(forged, .UrlNoPad))?
+        all[3].ask_with("nonsense")?
+        all[4].ask_with(unlisted)?
+        assert until(mut relay, mut all) { _, all =>
+            let said = true
+            for r in all.view_linear() { if r.heard.is_empty() { said = false } }
+            said
+        }?
+        assert all[0].news() == [iroh.RelayFrame.Confirmed]
+        for i in 1..4 { assert all[i].heard.len() == 1 && all[i].heard[0] is .Challenge(_) }
+        assert all[4].news()[0] is .Denied { .. }
+        assert inside(relay, 1) == 1
+        // Whoever is asked gets in with the answer, as before.
+        all[1].log_in(2, url_of(relay))?
+        assert until(mut relay, mut all) { relay, _ => inside(relay, 2) == 1 }?
+        assert inside(relay, 1) == 1
+    }
+}
+
+test "our own client proves itself with its first request over TLS, and is asked without" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+        for tls in [false, true] {
+            let s = RelayServer.bind(if tls { https() } else { plain() })?
+            defer s.close()
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller) ?? ()
+            let key = iroh.SecretKey.from_bytes([0x33; 32])
+            defer key.wipe()
+            let l = link_new(iroh.Relay { url: url_of(s), ca_sha256: if tls { .Some(test_pin()?) } else { .None } })?
+            defer link_close(move l, mut poller)
+            let none: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
+            defer distrust(move none)
+            let notes: Vec<Note> = []
+            let got: Vec<std.sys.PollEvent> = []
+            for _ in 0..2_000 {
+                got.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut got, .Some(1_000_000))?
+                l.ready = true
+                link_step(mut l, mut poller, key, none.view_linear(), std.sys.Clock.now(), mut notes)
+                s.step(1)?
+                if l.stage == .Ready { break }
+            }
+            assert l.stage == .Ready && inside(s, 0x33) == 1
+            assert (s.guests.view_linear()[0].challenge == [0u8; 16]) == tls
+        }
     }
 }
 
@@ -1396,6 +1484,34 @@ test "a client nobody has decided about waits, is not read and holds up nobody, 
             assert relay.undecided.is_empty()
         }
     } }
+}
+
+@tag("security")
+test "a proof in the first request does not get past the wait for a decision" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Later } {
+        let relay = RelayServer.bind(https())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for word in [1u64, 2] {
+            Verdict.say(0)
+            let k = all.len_linear()
+            all.push_linear(raw_open(relay, .None)?)
+            all[k].ws = http.WsClient.closed()
+            assert until(mut relay, mut all) { _, all => (all[k].wire.shared(id_of(0x19)) ?? .None) is .Some(_) }?
+            let .Some(proof) = all[k].proof(0x19, id_of(0x19)) else { fail std.NotFound {} }
+            all[k].ask_with(proof, "t")?
+            assert until(mut relay, mut all) { relay, _ => relay.undecided.len() == 1 }?
+            for _ in 0..50 {
+                all[k].turn(true)
+                relay.step(1)?
+            }
+            assert all[k].heard.is_empty() && inside(relay, 0x19) == k
+            Verdict.say(word)
+            assert until(mut relay, mut all) { _, all => !all[k].heard.is_empty() }?
+            assert all[k].news() == [if word == 1 { iroh.RelayFrame.Confirmed } else { iroh.RelayFrame.Denied { why: "not you" } }] && inside(relay, 0x19) == 1
+        }
+    }
 }
 
 test "everybody may use a relay but those who are named" {

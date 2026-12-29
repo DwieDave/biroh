@@ -162,6 +162,26 @@ test "the relay passes a client's packets on under the sender's id" {
     }
 }
 
+test "a proof is right only for what this connection exported, and a cut or changed one is none" {
+    let key = SecretKey.from_bytes([42; 32])
+    defer key.wipe()
+    let shared: [u8; 32] = [0u8; 32]
+    for i in 0..32 { shared[i] = i.to_u8() }
+    let text = proof_text(key, shared)
+    let .Some(p) = Proof.read(text) else { fail std.NotFound {} }
+    assert p.id == key.id() && p.is_right(shared)
+    for at in [0u64, 15, 16, 31] {
+        let other = shared
+        other[at] ^= 1
+        assert !p.is_right(other)
+    }
+    assert Proof.read("") is .None && Proof.read(text[1..151]) is .None && Proof.read("${text}A") is .None && Proof.read("!".repeat(151)) is .None
+    // The signature's length is another.
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)?
+    bytes[32] = 63
+    assert Proof.read(std.enc.base64_str(bytes, .UrlNoPad)) is .None
+}
+
 test "the relay believes a login only for its own challenge and URL" {
     let key = SecretKey.from_bytes([42; 32])
     defer key.wipe()
