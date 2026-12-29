@@ -5,11 +5,14 @@
 /// the direct ways go on, and the connection moves to the first of them that gets there too.
 namespace iroh.live
 
-/// A way by relay that has not begun: the link with this number is not up yet.
-struct Dial { raw: u64, peer: iroh.EndpointId, alpn: str, via: u64, until: u64 }
+/// A way by relay that has not begun: the link with this number is not up yet. `beside`: of an early dial, whose one connection sends its
+/// packets there as well.
+struct Dial { raw: u64, peer: iroh.EndpointId, alpn: str, via: u64, until: u64, beside: bool = false }
 
 /// More direct addresses of one peer than this are not tried. A peer takes as many handshakes from one host.
 priv const MAX_WAYS: u64 = 16
+/// Nor more of its relays.
+priv const MAX_RELAYS: u64 = 4
 /// How long the link to a peer's relay stays when no connection needs it, as in iroh.
 priv const KEEP_NS: u64 = 60 * SECOND
 
@@ -21,7 +24,21 @@ priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now:
 
 /// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
 fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
-    if e.early_dial(raw) is .Some(i) { return e.widen_early(i, to, now)? }
+    // The links to its relays, those that this dial has already and those that are new.
+    let (vias, fresh): (Vec<u64>, Vec<u64>) = ([], [])
+    for l in e.lines.view_linear() { if l.raw == raw && l.route == .Relayed && l.via != 0 { vias.push(l.via) } }
+    for d in e.dials { if d.raw == raw { vias.push(d.via) } }
+    for url in to.relays() {
+        if vias.len() == MAX_RELAYS { break }
+        let via = e.link_to(url, now)?
+        if via == 0 || vias.contains(via) { continue }
+        vias.push(via)
+        fresh.push(via)
+    }
+    if e.early_dial(raw) is .Some(i) {
+        for via in fresh { if e.lines[i].via == 0 { e.lines[i].via = via } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS, beside: true }) } }
+        return e.widen_early(i, to, now)?
+    }
     let ways: Vec<Route> = []
     let had: u64 = 0
     for l in e.lines.view_linear() { if l.raw == raw { had += 1 } }
@@ -29,12 +46,30 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
         let way: Route = .Direct(a)
         if had + ways.len() < MAX_WAYS && sock_for(e, a) is .Some(_) && !ways.contains(way) && !e.lines.view_linear().any({ l => l.raw == raw && l.route == way }) { ways.push(way) }
     }
-    let via = if to.relay is .Some(theirs) { e.link_to(theirs, now)? } else { 0 }
-    let known = e.lines.view_linear().any({ l => l.raw == raw && l.route == .Relayed }) || e.dials.any({ d => d.raw == raw })
-    if !known && e.is_linked(via) { ways.push(.Relayed) }
-    if !known && via != 0 && !e.is_linked(via) { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS }) }
-    for i in 0..e.lines.len_linear() { if e.lines[i].raw == raw && e.lines[i].via == 0 { e.lines[i].via = via } }
-    if !ways.is_empty() { e.start(to.id, ways, via, alpn, raw, now)? }
+    // Behind the direct ways is one that is up, if there is any.
+    let behind = if vias.find_index({ v => e.is_linked(v) }) is .Some(k) { vias[k] } else { vias.get_cloned(0) ?? 0 }
+    for i in 0..e.lines.len_linear() { if e.lines[i].raw == raw && e.lines[i].via == 0 { e.lines[i].via = behind } }
+    if !ways.is_empty() { e.start(to.id, ways, behind, alpn, raw, now)? }
+    for via in fresh { if e.is_linked(via) { e.start(to.id, [.Relayed], via, alpn, raw, now)? } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS }) } }
+}
+
+/// The relays it names, its own first.
+priv fn iroh.EndpointAddr.relays(a: iroh.EndpointAddr) -> Vec<str> {
+    let all: Vec<str> = if a.relay is .Some(r) { [r.clone()] } else { [] }
+    for r in a.more_relays { all.push(r.clone()) }
+    all
+}
+
+/// A packet of the early dial `i` goes to the other relays, too, as long as nobody has answered.
+fn End.send_beside(mut e: End, i: u64, packet: [u8]) needs { std.sys.Random } {
+    let (raw, .Some(peer), .Some(_)) = (e.lines[i].raw, e.lines[i].peer, e.lines[i].wide.clone()) else { return }
+    for d in e.dials.clone() {
+        if d.raw != raw || !d.beside { continue }
+        let .Some(k) = e.link(d.via) else { continue }
+        let frame = std.bytes.Bytes.with_capacity(packet.len() + 34)
+        iroh.push_packet(mut frame, peer.to_bytes(), 0, packet)
+        link_send(mut e.links[k], frame.view_of())
+    }
 }
 
 /// More addresses for the dial `raw`, or for the connection it became. False when that is not ours.
@@ -154,7 +189,9 @@ fn End.add_link(mut e: End, move l: Link, now: u64) -> u64 {
 
 /// Link `via` is up: begins the ways that waited for it.
 fn End.start_by(mut e: End, via: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    for d in e.take_dials(via) { e.start(d.peer, [.Relayed], via, d.alpn, d.raw, now) catch { x => e.lose_dial(d.raw, std.text.show(x)) } }
+    for d in e.take_dials(via) {
+        if d.beside { e.dials.push(d.clone()) } else { e.start(d.peer, [.Relayed], via, d.alpn, d.raw, now) catch { x => e.lose_dial(d.raw, std.text.show(x)) } }
+    }
 }
 
 /// The peer's relay does not have us, so the ways that waited for it are over. Connections go on trying.

@@ -378,3 +378,61 @@ test "a dial tries an address that is named only later" {
         iroh.Endpoint.close(b)?
     }
 }
+
+/// `b` is on `two` and nowhere else. `a` is told of it among others, at once or later.
+priv fn on_one_of(one: str, two: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing } {
+    provide { Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: one.clone() }) })?
+        let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: two.clone() }) })?
+        let _ = wait_for(b, { e => e is .Address(x) && x.relay != .None })?
+        // Twice the same is one way.
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some("http://127.0.0.1:1"), more_relays: [one.clone(), two.clone(), "$two/"] }, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e.is_of(conn) })? is .Some(.Connected { .. })
+        // Nobody hears of the other ways.
+        assert both(a, b, 500, { at, e => at == a && e is .Connected { .. } || e is .Closed { .. } })? == .None
+        // Only others, and none of its own.
+        let more = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), more_relays: [two.clone()] }, NET)?
+        assert both(a, b, 5_000, { at, e => at == a && e.is_of(more) })? is .Some(.Connected { .. })
+        // First it is said to be where it is not, and later where it is.
+        let late = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(one.clone()) }, NET)?
+        assert both(a, b, 200, { _, e => e.is_of(late) })? == .None
+        iroh.Endpoint.add_address(late, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(two.clone()) })?
+        assert both(a, b, 5_000, { at, e => at == a && e.is_of(late) })? is .Some(.Connected { .. })
+        assert (try iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), more_relays: ["nonsense"] }, NET)) is .Err(.Invalid { .. })
+    }
+}
+
+test "a peer is found on whichever of several relays it is" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(2)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let one = fork { serve(false, up, stop) }
+            defer one.cancel()
+            let two = fork { serve(false, up, stop) }
+            defer two.cancel()
+            defer stop.store(true, .Release)
+            on_one_of("http://${up.recv()?.relay.text()}", "http://${up.recv()?.relay.text()}")?
+        }
+    }
+}
+
+test "a dial tries four relays of a peer at most, each once" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "http://127.0.0.1:9" }) }, 1)?
+        let to = iroh.EndpointAddr { id: id_of(0x77), relay: .Some("http://127.0.0.1:1"), more_relays: ["http://127.0.0.1:2", "http://127.0.0.1:1/"] }
+        let first = try end_connect(mut e, to, "x", 5, 0)
+        let two = e.dials.len()
+        let again = try e.add_ways(5, to, "x", 0)
+        let same = e.dials.len()
+        to.more_relays = ["http://127.0.0.1:3", "http://127.0.0.1:4", "http://127.0.0.1:5"]
+        let more = try e.add_ways(5, to, "x", 0)
+        // One link for each, and ours.
+        let (four, links) = (e.dials.len(), e.links.len_linear())
+        end_close(move e, std.sys.Clock.now())
+        assert first.is_ok() && again.is_ok() && more.is_ok() && (two, same, four, links) == (2, 2, 4, 5)
+    }
+}

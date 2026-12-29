@@ -22,7 +22,7 @@ fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64,
         settings.qlog = e.transport.qlog.clone()
     } else { iroh.check_alpns(how.alpns)? }
     if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
+    if to.relay == .None && to.more_relays.is_empty() && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
     errdefer e.drop_ways(raw)
     e.counts.dialled += 1
     e.plans.push(Plan { raw, alpns: how.alpns.clone(), transport: settings })
@@ -91,7 +91,7 @@ fn End.widen_early(mut e: End, i: u64, to: iroh.EndpointAddr, now: u64) needs { 
 /// Whether line `i` can send. An early dial keeps its packets until it has a way, or its peer would hear of it a second later.
 fn End.can_leave(e: End, i: u64) -> bool {
     let l = e.lines.view_linear()[i]
-    if l.wide is .Some(w) { !w.is_empty() || e.is_linked(l.via) } else { true }
+    if l.wide is .Some(w) { !w.is_empty() || e.is_linked(l.via) || e.dials.any({ d => d.raw == l.raw && e.is_linked(d.via) }) } else { true }
 }
 
 /// The early dial `i` got its first answer: from this address of ours and that of the peer, or through the relay. It stays there.

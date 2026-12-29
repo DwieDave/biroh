@@ -387,6 +387,7 @@ fn End.is_linked(e: End, raw: u64) -> bool { e.link(raw) is .Some(k) && e.links.
 /// Puts one QUIC packet of line `i` on its way. False: the socket did not take it.
 fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
     if e.lines[i].route == .Relayed { for to in e.lines[i].wide.clone() ?? [] { let _ = send_udp(e, to, packet) } }
+    e.send_beside(i, packet)
     e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet)
 }
 
@@ -435,6 +436,7 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
             e.counts.sent_direct_bytes += bytes
             for k in at..at + n { let _ = send_udp(e, a, b.packet(k)) }
         }
+        if e.lines[i].wide is .Some(_) { for k in at..at + n { e.send_beside(i, b.packet(k)) } }
         let .Some(peer) = e.lines[i].peer else { return }
         let .Some(l) = e.link(e.lines[i].via) else { return }
         e.counts.sent_relay_bytes += bytes

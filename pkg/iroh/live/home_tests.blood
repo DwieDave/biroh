@@ -246,7 +246,7 @@ priv fn iroh_stays() -> bool needs { std.sys.Host, bquic.native.Native, std.test
     provide { Live } {
         let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) })?
         let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
-        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, relay: .Some(url.clone()) }, NET)?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, relay: .Some("http://127.0.0.1:1"), more_relays: [url.clone()] }, NET)?
         assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
         iroh.Endpoint.add_relay(a, iroh.Relay { url: other.clone() })?
         assert echo(a, conn, "two relays")? == "two relays"

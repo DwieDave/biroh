@@ -294,3 +294,18 @@ test "relays come and go, and the first that is left is ours" {
         assert (try Endpoint.add_relay(b, Relay { url: "http://relay.example", token: .Some("t") })) is .Err(.Invalid { .. })
     }
 }
+
+test "a peer on another relay is found if that one is named too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, relayed("https://one.example/"))?
+        let there = Endpoint.address(bound(2, relayed("https://two.example/"))?)?
+        let to = EndpointAddr { id: there.id, relay: .Some("https://one.example/") }
+        assert dial_fails(a, to, ALPN)? == "timed out"
+        to.more_relays = ["https://three.example/", "https://two.example/"]
+        let conn = Endpoint.connect(a, to, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: c, .. }) && c == conn
+        to.relay = .None
+        let _ = Endpoint.connect(a, to, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
+    }
+}

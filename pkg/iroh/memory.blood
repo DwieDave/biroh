@@ -137,7 +137,7 @@ priv fn Network.found(n: Network, from: u64, to: EndpointAddr) -> EndpointAddr {
 }
 
 priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bool {
-    if to.relay is .Some(a) && there.relay is .Some(b) && a == b { return true }
+    if there.relay is .Some(b) && (to.relay == .Some(b.clone()) || to.more_relays.contains(b)) { return true }
     // A relay-only endpoint has no socket to dial from.
     if from.direct.is_empty() { return false }
     for a in to.direct { if there.direct.contains(a) { return true } }
@@ -150,7 +150,7 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     check_alpns(how.alpns)?
     if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() && n.ends[from].lookup is .None { fail .Invalid { why: "no address to connect to" } }
+    if to.relay == .None && to.more_relays.is_empty() && to.direct.is_empty() && n.ends[from].lookup is .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
     let conn = Conn { raw: n.conns.len() * 2 }
     let target: Option<u64> = .None
