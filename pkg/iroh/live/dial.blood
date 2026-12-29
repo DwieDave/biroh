@@ -105,7 +105,7 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
     needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
     let (near, far) = match way {
-        .Direct(to) => (if sock_for(e, to) is .Some(i) { e.socks.view_linear()[i].near } else { to }, to),
+        .Direct(to) => (if e.sock_to(to) is .Some(i) { e.socks.view_linear()[i].near } else { to }, to),
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?

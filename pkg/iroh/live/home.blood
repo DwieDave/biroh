@@ -233,8 +233,8 @@ priv fn End.gauge_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sy
         let homes: Vec<std.sys.SocketAddr> = if (try std.sys.SocketAddr.parse_ip(url.name(), port)) is .Ok(at) { [at] } else if r.proxy is .None && e.link(via) is .Some(k) { e.links[k].homes.clone() } else { [] }
         // The first that one of our sockets can reach.
         for home in homes {
-            let .Some(s) = e.socks.view_linear().find_index({ s => s.near.is_v4() == home.is_v4() }) else { continue }
             let to = home.with_port(port)
+            let .Some(s) = e.sock_to(to) else { continue }
             e.survey.by_quic[i] = std.u64.MAX
             let made: Option<bquic.Connection> = try e.scout_to(s, r, to, now)
             if move made is .Some(quic) { e.gauges.push_linear(Gauge { i, to, s, quic: move quic }) }

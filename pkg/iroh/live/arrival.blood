@@ -85,7 +85,7 @@ fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Op
     if e.door.answers.find_index({ t => t.dcid == head.dcid }) is .Some(k) {
         // Only where it went before: a Retry is good for one address.
         let again = e.door.answers[k].packet.clone()
-        if is_first && !again.is_empty() && e.door.answers[k].peer == from && (from != .None || e.door.answers[k].far == far) { e.tell_caller(from, via, far, again.view_of()) }
+        if is_first && !again.is_empty() && e.door.answers[k].peer == from && (from != .None || e.door.answers[k].far == far) { e.tell_caller(from, via, near, far, again.view_of()) }
         return true
     }
     if !is_first { return false }
@@ -163,8 +163,8 @@ fn End.held_at_door(e: End) -> u64 {
     n
 }
 
-priv fn End.tell_caller(mut e: End, peer: Option<iroh.EndpointId>, via: u64, far: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
-    let _ = e.send_by(if peer == .None { .Direct(far) } else { .Relayed }, via, peer, packet)
+priv fn End.tell_caller(mut e: End, peer: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, packet: [u8]) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let _ = e.send_by(if peer == .None { .Direct(far) } else { .Relayed }, via, peer, packet, .Some(near))
 }
 
 /// As whom `w` counts when it is full: its id on the relay, or its host if that is proved. All others count as one, whose name is empty: anybody
@@ -266,7 +266,7 @@ priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.nat
     let goes: Option<Vec<u64>> = if e.door.shut || (full && same >= KNOCKS_OF_ONE) { .None } else if full && proven { e.who_goes(w.holder(), w.peer.is_some(), 1, w.who.size()) } else { .Some([]) }
     let .Some(gone) = goes else {
         let _ = w.who.refuse(mut out)
-        return e.tell_caller(w.peer, w.via, far, out.view_of())
+        return e.tell_caller(w.peer, w.via, w.who.local_addr(), far, out.view_of())
     }
     if proven {
         // It asks again by itself.
@@ -274,7 +274,7 @@ priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.nat
         e.push_out(gone, now)
     } else if full || alike >= MAX_UNPROVEN || same >= MAX_OF_ONE {
         // So that made-up addresses never fill all places, nor push anybody out. Nothing is kept of it, and the app is not asked.
-        if (try w.who.retry(e.door.rules, YEAR_2020 + now, mut out)) is .Ok(_) { e.tell_caller(.None, 0, far, out.view_of()) }
+        if (try w.who.retry(e.door.rules, YEAR_2020 + now, mut out)) is .Ok(_) { e.tell_caller(.None, 0, w.who.local_addr(), far, out.view_of()) }
         return
     }
     // From here on the number is taken.
@@ -317,10 +317,10 @@ fn End.shut_door(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net,
 }
 
 /// Says `packet` to the `k`th caller, which is all it gets. Its packets that are still under way, or come again, are no new knock.
-priv fn End.turn_away(mut e: End, k: u64, move packet: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn End.turn_away(mut e: End, k: u64, move packet: std.bytes.Bytes, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let .Some(w) = e.leave_door(k) else { return }
     let far = w.who.remote_addr()
-    if !packet.is_empty() { e.tell_caller(w.peer, w.via, far, packet.view_of()) }
+    if !packet.is_empty() { e.tell_caller(w.peer, w.via, w.who.local_addr(), far, packet.view_of()) }
     e.remember(w.who.dcid(), w.peer, far, move packet, now)
 }
 

@@ -131,6 +131,8 @@ linear struct End {
     waker: std.sys.Waker,
     waiting: bool,
     socks: Vec<Sock>,
+    /// With several sockets of a family: what goes to the first address goes from the second, which is one of ours.
+    fits: Vec<(std.sys.SocketAddr, std.sys.SocketAddr)>,
     /// To relays: ours, whose number is `home` (0 without one), and those of peers.
     links: Vec<Link>,
     /// What our relay is, or can be, and which of several it is.
@@ -316,7 +318,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
         raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
-        poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
+        poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
         ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
@@ -415,15 +417,15 @@ fn End.link(e: End, raw: u64) -> Option<u64> { e.links.view_linear().find_index(
 fn End.is_linked(e: End, raw: u64) -> bool { e.link(raw) is .Some(k) && e.links.view_linear()[k].stage == .Ready }
 
 /// Puts one QUIC packet of line `i` on its way. False: the socket did not take it.
-fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if e.lines[i].route == .Relayed { for to in e.lines[i].wide.clone() ?? [] { let _ = send_udp(mut e, to, packet) } }
     e.send_beside(i, packet)
-    e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet)
+    e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet, answers_by(e.lines.view_linear()[i]))
 }
 
-fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8], by: Option<std.sys.SocketAddr>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     match route {
-        .Direct(to) => { return send_udp(mut e, to, packet) },
+        .Direct(to) => { return send_udp(mut e, to, packet, by) },
         .Relayed => if e.link(via) is .Some(k) && peer is .Some(id) {
             let frame = std.bytes.Bytes.with_capacity(packet.len() + 34)
             iroh.push_packet(mut frame, id.to_bytes(), 0, packet)
@@ -487,12 +489,13 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
         // Its packets go again. Those that went twice do no harm.
         e.owns[k].broken = true
     }
-    if sock_for(e, to) is .Some(s) && std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
+    let by = answers_by(e.lines.view_linear()[i])
+    if (if by is .Some(_) { sock_for(e, to, by) } else { e.sock_to(to) }) is .Some(s) && std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
         let lost = b.send_told(e.socks.view_linear()[s].fd, at, n)
         if lost.packets > 0 { e.blame(s, std.sys.io_of(lost.error, "").kind) }
         return
     }
-    for k in at..at + n { let _ = send_udp(mut e, to, b.packet(k)) }
+    for k in at..at + n { let _ = send_udp(mut e, to, b.packet(k), by) }
 }
 
 /// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
@@ -614,7 +617,7 @@ fn End.keep_leaving(mut e: End, most: u64) needs { bquic.native.Native } { while
 priv fn End.send_goodbye(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let out = std.bytes.Bytes.new()
     let n = e.leaving[k].quic.write_packet(mut out, now) ?? 0
-    if n > 0 && !e.send_by(e.leaving[k].route, e.leaving[k].via, e.leaving[k].peer, out.view_of()) { e.leaving[k].quic.bye_unsent(now) }
+    if n > 0 && !e.send_by(e.leaving[k].route, e.leaving[k].via, e.leaving[k].peer, out.view_of(), answers_by(e.leaving.view_linear()[k])) { e.leaving[k].quic.bye_unsent(now) }
 }
 
 /// A packet for one that has left: QUIC knows whether the goodbye is said again.
@@ -664,11 +667,11 @@ priv fn End.line_lost(e: End, packet: [u8], from: Option<iroh.EndpointId>, far: 
 }
 
 /// Tells whoever sent `packet` that we don't have its connection, maybe since a restart: else it would wait until its time is up.
-priv fn End.answer_lost(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64, far: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+priv fn End.answer_lost(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let answer = std.bytes.Bytes.new()
     if e.resets.answer(packet, mut answer, now) == 0 { return }
     let .Some(id) = from else {
-        let _ = send_udp(mut e, far, answer.view_of())
+        let _ = send_udp(mut e, far, answer.view_of(), .Some(near))
         return
     }
     let .Some(l) = e.link(via) else { return }
@@ -692,7 +695,8 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if from == .None && e.lines[i].incoming { e.lines[i].punch.known = .Some(far) }
         let a = if e.lines[i].incoming && !e.lines[i].quic.is_multipath() { e.lines[i].near } else if from == .None && !wide { near } else { made_up(0) }
         let elsewhere = from != .None && via != e.lines[i].via
-        let before = if elsewhere || wide { e.lines[i].quic.stats().pkt_recv } else { 0 }
+        let chosen = from == .None && (wide || e.lines[i].up) && e.has_choice(far)
+        let before = if elsewhere || wide || chosen { e.lines[i].quic.stats().pkt_recv } else { 0 }
         let r = try e.lines[i].quic.read_packet(packet, a, b, now)
         if from == .None { e.counts.received_direct_bytes += packet.len() } else { e.counts.received_relay_bytes += packet.len() }
         if packet.len() > 1_000 { e.lines[i].bulk = true }
@@ -700,8 +704,9 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         let broken = broken_by(r)
         // Where the peer can be reached, which it may have changed. Only a packet of its own says so: QUIC does not count one
         // that it could not decrypt, and any relay can make up such a one.
-        if (elsewhere || wide) && broken == .None && e.lines[i].quic.stats().pkt_recv > before {
+        if (elsewhere || wide || chosen) && broken == .None && e.lines[i].quic.stats().pkt_recv > before {
             if elsewhere { e.lines[i].via = via }
+            if chosen { e.keep_fit(far, near) }
             if wide { e.answered(i, if from == .None { .Some((near, far)) } else { .None }) }
         }
         // But at once while it is no connection yet: one that just became one must not lose its place to the next packet.
@@ -710,7 +715,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
     }
     if e.leaving.view_linear().find_index({ l => l.cids.contains(head.dcid) }) is .Some(k) { return e.say_again(k, packet, from, near, far, now) }
     if e.at_door(packet, head, from, via, near, far, mut count, now) { return }
-    if head.kind is .Short { return e.answer_lost(packet, from, via, far, now) }
+    if head.kind is .Short { return e.answer_lost(packet, from, via, near, far, now) }
     if !(head.kind is .Initial) || head.version != bquic.VERSION_1 || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     count += 1
     // The relay knows who sent it. Everyone else may have made up the address, until a Retry reached them there.
@@ -726,7 +731,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, via, a, far, known, count, now) }
     } else if !known {
         let retry = std.bytes.Bytes.new()
-        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(mut e, far, retry.view_of()) }
+        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(mut e, far, retry.view_of(), .Some(near)) }
     }
 }
 
@@ -836,6 +841,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 }
                 e.lines[i].peer = .Some(peer)
                 e.lines[i].up = true
+                if e.lines[i].incoming && e.lines[i].route is .Direct(far) && e.has_choice(far) { e.keep_fit(far, e.lines[i].near) }
                 if !e.lines[i].incoming { e.lines[i].punch.at = now }
                 if e.lines[i].incoming { e.counts.accepted += 1 }
                 if e.lines[i].incoming { e.give_tokens(i, now) }
@@ -894,7 +900,8 @@ priv fn End.settle_delivery(mut e: End, i: u64, raw: u64, stopped: Option<u64>) 
 
 /// Takes in what socket `s` got.
 fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    if take_probe(mut e, packet, from, now) { return }
+    let near = e.socks.view_linear()[s].near
+    if take_probe(mut e, packet, from, near, now) { return }
     // Its host may also be the one that is asked for our address.
     if !e.gauges.is_empty_linear() && e.hear_gauge(s, packet, from, now) && !e.reflectors.contains(from) { return }
     if e.reflectors.contains(from) {
@@ -910,7 +917,6 @@ fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut 
     }
     // Not for a probe: one comes every other second as long as there is a direct path.
     e.used = now
-    let near = e.socks.view_linear()[s].near
     e.receive(packet, .None, 0, near, from, mut count, now)
 }
 
@@ -1397,6 +1403,7 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
 /// The system chose the way and our address when it made the sockets for one address. `plug` makes others.
 fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     e.counts.network_changes += 1
+    e.fits = []
     e.watch.v6 = our_v6()
     for k in 0..e.mapper.len_linear() { e.mapper[k].start_over() }
     e.ask_anew()
