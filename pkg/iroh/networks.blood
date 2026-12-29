@@ -18,3 +18,44 @@ pub fn plain(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
     let b = ip.octets()
     if b[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]), a.port()) } else { a }
 }
+
+/// The way to `to`, the URL of a relay or a lookup server, through the HTTP proxy at `url`: `http://login:password@host:port`, or https for
+/// one that is spoken to over TLS. The error never quotes `url`, which may hold a login.
+pub fn Proxy.through(url: str, to: str) -> Proxy fails { Error } {
+    let far = RelayUrl.parse(to)?
+    proxy_at(url, far) catch { std.Malformed { .. } => fail .Invalid { why: "that is not the URL of an HTTP proxy" } }
+}
+
+/// The same relay by way of the endpoint's `proxy`, unless it has one of its own.
+pub fn Relay.by(r: Relay, proxy: Option<str>) -> Relay fails { Error } {
+    let way = r.clone()
+    if proxy is .Some(url) && r.proxy is .None { way.proxy = .Some(Proxy.through(url, r.url)?) }
+    way
+}
+
+/// The same for a lookup server.
+pub fn Lookup.by(l: Lookup, proxy: Option<str>) -> Lookup fails { Error } {
+    let way = l.clone()
+    if proxy is .Some(url) && l.proxy is .None { way.proxy = .Some(Proxy.through(url, l.url)?) }
+    way
+}
+
+priv fn proxy_at(url: str, to: RelayUrl) -> Proxy fails { std.Malformed } {
+    let u = std.url.parse(url)?
+    let tls = u.scheme == "https"
+    if !tls && u.scheme != "http" || u.port == .Some(0) { fail std.Malformed { at: 0 } }
+    let target = "${to.host}:${to.port()}"
+    let hello = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
+    if u.userinfo != "" {
+        let colon = u.userinfo.find(":") ?? u.userinfo.len()
+        let login = std.enc.percent_decode_bytes(std.bytes.of_str(u.userinfo[0..colon]))?
+        // Whoever reads it takes the first colon for the end of the name.
+        if login.contains(':') { fail std.Malformed { at: 0 } }
+        login.push(':')
+        if colon < u.userinfo.len() { for b in std.enc.percent_decode_bytes(std.bytes.of_str(u.userinfo[colon + 1..u.userinfo.len()]))? { login.push(b) } }
+        hello.push("Proxy-Authorization: Basic ${std.enc.base64_str(login, .Standard)}\r\n")
+    }
+    hello.push("\r\n")
+    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    Proxy { tls, host, port: u.port ?? (if tls { 443 } else { 80 }), hello }
+}

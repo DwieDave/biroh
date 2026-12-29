@@ -43,3 +43,17 @@ test "an address that may be missing is left out in the test layer, too" {
         assert Endpoint.address(bound(4, Config { alpns: [ALPN], listen_if: [one] })?)?.direct == [one]
     }
 }
+
+test "a proxy for the endpoint has to be of use, and the error does not say what is in it" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        for wrong in ["b:2", "socks5://b:2", "http://user:secret@b:0"] {
+            assert (try bound(1, Config { alpns: [ALPN], proxy: .Some(wrong.clone()) })) == .Err(.Invalid { why: "that is not the URL of an HTTP proxy" })
+        }
+        // It would read the token on the way.
+        let spoken = Relay { url: "http://127.0.0.1:1", token: .Some("t") }
+        let no: Error = .Invalid { why: "a relay token needs https" }
+        assert (try bound(1, Config { alpns: [ALPN], relay: .Some(spoken.clone()), proxy: .Some("http://b:2") })) == .Err(no.clone())
+        let at = bound(1, Config { alpns: [ALPN], proxy: .Some("http://b:2") })?
+        assert (try Endpoint.set_relay(at, .Some(spoken.clone()))) == .Err(no.clone()) && (try Endpoint.add_relay(at, spoken)) == .Err(no)
+    }
+}

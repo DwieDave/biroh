@@ -79,13 +79,17 @@ fn servers_of(config: iroh.Config) -> Vec<Server> fails { iroh.Error } {
     iroh.check_name_servers(config.name_servers)?
     let all = config.all_lookups()
     iroh.check_lookups(all)?
-    all.map({ l => new_server(l) })
+    let servers: Vec<Server> = []
+    for l in all { servers.push(new_server(l.by(config.proxy)?)) }
+    servers
 }
 
 fn End.set_lookups(mut e: End, lookups: Vec<iroh.Lookup>) needs { std.sys.Net } fails { iroh.Error } {
     iroh.check_lookups(lookups)?
+    let ways: Vec<iroh.Lookup> = []
+    for l in lookups { ways.push(l.by(e.proxy)?) }
     let old = std.mem.replace(mut e.servers, [])
-    for l in lookups {
+    for l in ways {
         let server = new_server(l)
         // One that stays knows us already.
         if old.find_index({ o => o.l.url == l.url }) is .Some(k) {
