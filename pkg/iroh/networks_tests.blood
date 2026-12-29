@@ -31,3 +31,15 @@ test "an address named by hand counts as ours until it is taken back, in the tes
         assert (try Endpoint.add_external(b, later)) == .Err(Error.NotOpen) && (try Endpoint.remove_external(b, later)) == .Err(Error.NotOpen)
     }
 }
+
+test "an address that may be missing is left out in the test layer, too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (one, two) = (std.sys.SocketAddr.parse("127.0.0.1:7000")?, std.sys.SocketAddr.parse("127.0.0.1:7001")?)
+        let a = bound(1, Config { alpns: [ALPN], listen: [one] })?
+        let b = bound(2, Config { alpns: [ALPN], listen_if: [one, two] })?
+        assert Endpoint.address(b)?.direct == [two]
+        assert (try bound(3, Config { alpns: [ALPN], listen_if: [one] })) is .Err(.Io { .. })
+        Endpoint.close(a)?
+        assert Endpoint.address(bound(4, Config { alpns: [ALPN], listen_if: [one] })?)?.direct == [one]
+    }
+}
