@@ -53,6 +53,8 @@ priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<b
     e.drop_links(std.sys.Clock.now())
     if e.links.len_linear() > 2 { return "${e.links.len_linear()} links" }
 
+    // The round may have moved us, and then the new link is only being made.
+    if !go_on(mut e, { e => e.relay_up })? { return "not up after the round" }
     // Ours goes away, and a round is due as soon as the last one is long enough ago.
     let (.Some(ours), first) = (e.survey.at, e.home) else { return "none is ours" }
     if ours == 2 { two.store(true, .Release) } else { three.store(true, .Release) }
