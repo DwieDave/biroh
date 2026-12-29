@@ -1,0 +1,64 @@
+/// Where peers were whom we had a connection to. A dial by id alone tries there too, beside whoever is asked, for as long as there is a
+/// connection and a minute after the last one, as in iroh.
+///
+/// Only ways that a connection went are kept, never what a peer or a server merely named. So nobody can have us send to somewhere new.
+namespace iroh.live
+
+/// As long as in iroh.
+priv const RECENT_NS: u64 = 60 * SECOND
+/// So many peers. The oldest goes.
+priv const RECENT_PEERS: u64 = 256
+/// So many ways of each, one of them by relay.
+priv const RECENT_WAYS: u64 = 4
+
+/// `until` is 0 until the next round sets it.
+struct Recent { addr: iroh.EndpointAddr, until: u64 = 0 }
+
+/// The ways that the connection of line `i` has now and that its peer has answered on, the one in use first.
+priv fn End.ways_gone(e: End, i: u64, peer: iroh.EndpointId) -> iroh.EndpointAddr {
+    let l = e.lines.view_linear()[i]
+    let addr = iroh.EndpointAddr { id: peer }
+    if l.route is .Direct(at) { addr.direct.push(at) }
+    let relayed = l.route == .Relayed
+    for p in l.quic.paths() {
+        if !p.proven { continue }
+        if p.remote == made_up(l.raw) { relayed = true } else if !addr.direct.contains(p.remote) { addr.direct.push(p.remote) }
+    }
+    if relayed && e.link(l.via) is .Some(k) { addr.relay = .Some(e.links.view_linear()[k].url.text()) }
+    addr
+}
+
+/// Adds the ways of `more` as far as there is room.
+priv fn add_recent(mut to: iroh.EndpointAddr, more: iroh.EndpointAddr) {
+    if to.relay == .None { to.relay = more.relay.clone() }
+    for a in more.direct { if !to.direct.contains(a) { to.direct.push(a) } }
+    to.direct.truncate(RECENT_WAYS - 1)
+}
+
+/// Keeps the ways of line `i`, whose connection is about to end.
+fn End.keep_ways(mut e: End, i: u64) {
+    if i >= e.lines.len_linear() || !e.lines[i].up { return }
+    let .Some(peer) = e.lines[i].peer else { return }
+    let addr = iroh.EndpointAddr { id: peer }
+    add_recent(mut addr, e.ways_gone(i, peer))
+    if e.recent.find_index({ r => r.addr.id == peer }) is .Some(k) {
+        add_recent(mut addr, e.recent[k].addr)
+        let _ = e.recent.try_remove(k)
+    }
+    if e.recent.len() >= RECENT_PEERS { let _ = e.recent.try_remove(0) }
+    e.recent.push(Recent { addr })
+}
+
+/// Forgets those of whom the last connection is over for long enough.
+fn End.end_recent(mut e: End, now: u64) {
+    for r in mut e.recent { if r.until == 0 { r.until = now + RECENT_NS } }
+    e.recent.retain() { r => now < r.until }
+}
+
+/// Where `peer` is or was, or None.
+fn End.recent_ways(e: End, peer: iroh.EndpointId, now: u64) -> Option<iroh.EndpointAddr> {
+    let addr = iroh.EndpointAddr { id: peer }
+    for i in 0..e.lines.len_linear() { if e.lines.view_linear()[i].up && e.lines.view_linear()[i].peer == .Some(peer) { add_recent(mut addr, e.ways_gone(i, peer)) } }
+    if e.recent.find_index({ r => r.addr.id == peer && (r.until == 0 || now < r.until) }) is .Some(k) { add_recent(mut addr, e.recent[k].addr) }
+    if addr.is_nowhere() { .None } else { .Some(addr) }
+}

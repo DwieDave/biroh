@@ -212,13 +212,14 @@ priv fn End.untold(mut e: End, k: u64, why: str, now: u64) {
 }
 
 /// Whether an id alone may be enough to find `peer`.
-fn End.can_seek(e: End, peer: iroh.EndpointId) -> bool { !e.servers.is_empty() || e.finder.own || e.finder.said.addr(peer) is .Some(_) }
+fn End.can_seek(e: End, peer: iroh.EndpointId, now: u64) -> bool { !e.servers.is_empty() || e.finder.own || e.finder.said.addr(peer) is .Some(_) || e.recent_ways(peer, now) is .Some(_) }
 
 /// Whether link `raw` speaks to a lookup server for us.
 fn End.is_lookup_page(e: End, raw: u64) -> bool { e.servers.any({ s => s.told.via == raw }) || e.seeks.any({ s => s.pages.any({ p => p.0 == raw }) }) || e.finder.asks.any({ a => a.pages.any({ p => p.0 == raw }) }) }
 
 /// Dials where the peer of dial `raw` is known to be, and asks everybody else who may know.
-fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// `alone`: the app gave no address, so where it was a moment ago counts too.
+fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64, alone: bool = false) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let s = Seek { raw, peer, alpn: alpn.clone(), until: now + TRY_NS }
     for k in 0..e.servers.len() {
         let l = e.servers[k].l.clone()
@@ -234,6 +235,8 @@ fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64) ne
         s.own = true
         e.hint(.Seek { peer })
     }
+    // Last, since the others are asked all the same.
+    if alone && e.recent_ways(peer, now) is .Some(was) { e.add_ways(raw, e.fitting(raw, was, s.open()), alpn, now) ?? () }
     if s.open() == 0 { return }
     e.counts.lookups += 1
     e.seeks.push(move s)

@@ -469,7 +469,8 @@ pub shareable service Endpoint {
     /// The answer to `LookUp`, as `std.sys.Dns` gives it. None when there is no such name.
     fn found(at: Binding, host: str, addrs: Vec<str>) fails { Error };
     /// Starts to connect, at every address at once. `Connected` or `Closed` follows. `to.relay` may be another than
-    /// ours, but an endpoint without a relay uses none.
+    /// ours, but an endpoint without a relay uses none. An id alone will do for a peer that is looked up, or that there was a
+    /// connection to in the last minute.
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error };
     /// How a connection that is up is doing.
     fn stats(conn: Conn) -> ConnStats fails { Error };

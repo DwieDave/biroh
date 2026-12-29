@@ -224,11 +224,12 @@ test "an app that looks up peers itself is asked, and its answer connects" {
         let next = both(a, b, 5_000) { at, e => at == a && (e is .Seek { .. } || e.is_of(again)) }?
         assert next is .Some(.Connected { .. })
 
-        // Nobody knows it.
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id }, "mdns")?
-        let lost = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id }, "x")?
-        assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: there.id }
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id }, "mdns")?
+        // Nobody knows another one, not any more.
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43), direct: there.direct }, "mdns")?
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43) }, "mdns")?
+        let lost = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x43) }, "x")?
+        assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: id_of(0x43) }
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x43) }, "mdns")?
         assert wait_for(a, { e => e.is_of(lost) })? == .Closed { conn: lost, why: .Lost { why: "no address for it: nobody knows where it is" } }
         assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
         assert (try iroh.Endpoint.known(a, iroh.EndpointAddr { id: there.id, more_relays: ["nonsense"] }, "x")) is .Err(.Invalid { .. })
@@ -484,8 +485,8 @@ priv fn by_a_slow_one(mut s: Pkarr) -> str needs { std.sys.Host, bquic.native.Na
         // One that went is not asked.
         iroh.Endpoint.set_lookups(a, [])?
         let asked = s.askers.len_linear()
-        iroh.Endpoint.known(a, iroh.EndpointAddr { id }, "file")?
-        if !((try iroh.Endpoint.connect(a, iroh.EndpointAddr { id }, "x")) is .Err(.Invalid { .. })) || s.askers.len_linear() != asked { return "still asked" }
+        // Of somebody else, since the one we are connected to needs nobody's answer.
+        if !((try iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x43) }, "x")) is .Err(.Invalid { .. })) || s.askers.len_linear() != asked { return "still asked" }
         ""
     }
 }
