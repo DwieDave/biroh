@@ -28,7 +28,7 @@ priv const GOOD_NS: u64 = 10 * MILLI
 priv const BETTER_NS: u64 = 5 * MILLI
 priv const V6_NS: u64 = 3 * MILLI
 /// A socket for one address on which nothing came for so long is given up, before QUIC gives up the path.
-priv const SILENT_NS: u64 = 7 * SECOND
+const SILENT_NS: u64 = 7 * SECOND
 /// Their offer's addresses, and those their probes came from.
 priv const ADDRS_MAX: u64 = 16
 

@@ -1029,3 +1029,33 @@ test "of too many that leave the oldest is forgotten first" {
         assert (got?).len() == 2
     }
 }
+
+/// `a` says goodbye and is gone at once, while `b` still sends over the socket that it has for `a` alone: what went wrong.
+priv fn gone_at_once(move a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let ready = try {
+        meet(mut a, mut b)?
+        b.lines[0].punch.trusted = true
+        let count: u64 = 50
+        for _ in 0..200 { if b.owns.is_empty_linear() { alone(mut b, 5, mut count)? } }
+        !b.owns.is_empty_linear() && !b.owns.view_linear()[0].fd.is_empty_linear()
+    }
+    end_close(move a, std.sys.Clock.now())
+    if !ready? { return "no socket of its own" }
+    // A packet to a port that nobody has any more fails, and this is what `send_alike` makes of it. The goodbye lies there already.
+    let count: u64 = 50
+    b.owns[0].broken = true
+    let poller = b.poller.share()
+    std.sync.Shared.with_mutex(poller) { mut p => End.tend(mut b, mut p, mut count, std.sys.Clock.now()) }
+    poller_release(move poller)
+    alone(mut b, 50, mut count)?
+    if b.lines.is_empty_linear() { "" } else { "the goodbye is lost" }
+}
+
+test "a peer that says goodbye and is gone at once is heard, though its port no longer answers" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try gone_at_once(move a, mut b)
+        end_close(move b, std.sys.Clock.now())
+        assert got? == ""
+    }
+}
