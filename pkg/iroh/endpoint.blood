@@ -236,13 +236,15 @@ pub struct Config {
     pub take_early: bool = false
     /// How many tickets for our own early dials are kept.
     pub tickets: u64 = 256
-    /// Everybody who wants to connect comes as `Knocking` first and waits for `answer_knock`.
+    /// Everybody who wants to connect comes as `Knocking` first and waits for `answer_knock`. Answer or ignore each soon: who waits holds a
+    /// place, and on a relay that lets in anybody a stranger with many ids can take all that callers there have.
     pub ask_first: bool = false
     /// Gives a caller that has proved its address a token, with which it need not do so again next time.
     pub give_tokens: bool = false
-    /// With `ask_first`: how many may wait to be let in, handshakes included. Who comes then is refused, with 0 everybody. All that wait
-    /// hold 16 MiB at most, however many this allows. Up to 64 may be at addresses that nobody proved, so with 64 or fewer strangers can
-    /// take every place.
+    /// With `ask_first`: how many may wait to be let in, handshakes included, with 0 nobody. All that wait hold 16 MiB at most, however many
+    /// this allows. When it is full, the oldest knock of whoever holds the most is refused for a newcomer who holds less; is there none, the
+    /// newcomer is. Callers on the relay and those that come directly are sure of half each. Up to 64 may be at addresses that nobody proved,
+    /// so with 64 or fewer strangers can take every place.
     pub max_waiting: u64 = 1_024
     /// More lookup servers, asked and told beside `lookup`.
     pub lookups: Vec<Lookup> = []
