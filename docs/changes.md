@@ -1,5 +1,45 @@
 # Changes
 
+## 0.3.2
+
+bquic is v0.3.0 now.
+
+**What had arrived before a connection ended can still be read,** whether the peer closed it or it was lost. Until now it was gone. After `Closed`, `read` gives what is left of a stream and `read_datagram` what is left of the messages, until you have read it all, call `stop` or `close_conn`, or have read nothing for a minute. What is kept is bounded, and the oldest goes first. The newest connection always keeps what it left. When you close a connection yourself, what you have not read is thrown away.
+
+A stream that the peer had finished ends with `fin`, as always. One that it had not finished gives what arrived and then fails with `NotOpen`: it was cut, so don't take it for whole. One that it had reset fails with `Reset`.
+
+This goes for what has reached your side. What was still on its way is lost as before, so let the side that receives last close the connection.
+
+Also mended:
+
+- **A goodbye that gets lost is said again** when no answer comes, as long as our binding is open. That also goes for one our own socket did not take.
+- **On a Mac, over a direct path, a goodbye could be closed away unread** when the peer's program ended right after it. The connection then seemed open until `idle_ms` was over.
+- **A relay on several threads threw away packets of a fast sender** when the receiving client's thread did not run for some milliseconds, although the client could have taken more. QUIC sends them again, which costs time. Now eight times `queue` may wait for such a client, 2 MiB unless you set it. Once 64 times `queue` waits at one thread, 16 MiB, each of its clients is back at `queue`. So is a client whose own socket is full.
+- **When long packets stop arriving, biroh tries them again after a minute,** as iroh does. Before, it was ten.
+- **On Linux one turn takes in 256 packets at most.** With 0.3.1 it could be up to 4,608, and a message had to wait behind them. We have a test for the limit and have not measured how much sooner a message comes.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.0/docs/changes.md).
+
+New:
+
+- `close_within(at, ms)` closes an endpoint like `close`, but first waits until every peer has answered the goodbye or can't be reached any more, for `ms` at most and never longer than a minute. iroh waits up to 3,000.
+- `accept` in `iroh.wait` also gives you a peer that opened a stream, spoke and went before you looked. One that sent only messages and went is still not accepted.
+- A relay on several threads sends a small packet that is alone from the thread that read it when the other one sleeps. Before, it woke the other one for it.
+
+What a program may have to change:
+
+- The tag of `bquic.native` has to be v0.3.0.
+- **`RelayServerConfig.queue` allows more with `run` than before:** up to eight times that for one client, and about 64 times that for each thread. If you lowered it to save memory, lower it again. With `step` it means what it did.
+- A layer of your own for `iroh.Endpoint` has to have `close_within`.
+- `Endpoint.Test` now keeps what the other side did before it closed the connection. A test that expects `Closed` as the very next event may see `Opened` or `Readable` first.
+- In `iroh.wait` a stream that was cut gives what arrived and then fails with `Closed` and the reason. One that was finished ends like any other, and one that was reset fails with `Reset`.
+- Whoever runs our tests: without iroh's program the tests against iroh now fail. `blood test --skip-tag iroh` leaves them out, see [testing](testing.md).
+
+Known:
+
+- **With `.Bbr` a connection can fall silent for some seconds** after many packets in a row are lost, and then goes on by itself. We have not caught it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
+- A large transfer with short messages beside it may be a little slower through our relay than with 0.3.0. We saw that in an earlier state of 0.3.2 and have not measured the final one.
+
 ## 0.3.1
 
 bquic is v0.2.1 now. What that mends:
