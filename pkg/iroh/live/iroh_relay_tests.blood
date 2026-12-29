@@ -402,3 +402,45 @@ test "a relay that has frozen does not hold up closing" {
         assert std.sys.Clock.now() < began + 2 * SECOND
     }
 }
+
+/// A frame for `seed` of `len` bytes with its type and all: one packet, or several of 1,200 bytes each.
+priv fn frame_of(seed: u8, len: u64, many: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if many { 5 } else { 4 })
+    out.push_bytes(id_of(seed).to_bytes())
+    out.push_byte(0)
+    if many { out.push_u16_be(1_200) }
+    while out.len() < len { out.push_byte(7) }
+    out
+}
+
+test "a frame may be empty or 65,536 bytes long, and a longer one costs nobody but its sender the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for many in [false, true] {
+            let head: u64 = if many { 36 } else { 34 }
+            let relay = RelayServer.bind(plain())?
+            defer relay.close()
+            let all = guests(mut relay, [0x19, 0x33, 0x42], .Some("t"))?
+            defer raw_close_all(move all)
+            for i in 0..3 { let _ = all[i].news() }
+            for len in [head, 65_536] {
+                all[0].put(frame_of(0x33, len, many))?
+                run(mut relay, mut all)?
+                let got = all[1].news()
+                assert got.len() == 1 && is_packet_from(got[0], 0x19)
+                all[1].put(frame_of(0x19, len, many))?
+                run(mut relay, mut all)?
+                let back = all[0].news()
+                assert back.len() == 1 && is_packet_from(back[0], 0x33)
+            }
+            all[0].put(frame_of(0x33, 65_537, many))?
+            assert until(mut relay, mut all) { _, all => all[0].over }?
+            run(mut relay, mut all)?
+            assert !all[1].over && !all[1].news().any({ f => f is .Packets { .. } })
+            all[2].put(packet_to(0x33, "still here"))?
+            run(mut relay, mut all)?
+            let last = all[1].news()
+            assert last.len() == 1 && is_packet_from(last[0], 0x42)
+        }
+    }
+}

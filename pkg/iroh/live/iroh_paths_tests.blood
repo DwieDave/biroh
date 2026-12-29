@@ -71,13 +71,13 @@ priv fn CityMap.house(m: CityMap, v4: bool, port: u16) -> Option<u64> { m.houses
 /// The networks of a socket: 0, the street, for one that nobody moved.
 priv fn CityMap.nets_of(m: CityMap, v4: bool, port: u16) -> Vec<u64> { if m.house(v4, port) is .Some(k) { m.houses[k].at.clone() } else { [0] } }
 
-priv fn here(v4: bool, port: u16) -> std.sys.SocketAddr { if v4 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.localhost_v6(port) } }
+priv fn at_home(v4: bool, port: u16) -> std.sys.SocketAddr { if v4 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.localhost_v6(port) } }
 
-priv fn is_here(at: std.sys.SocketAddr) -> bool { at.with_port(0) == here(at.is_v4(), 0) }
+priv fn is_here(at: std.sys.SocketAddr) -> bool { at.with_port(0) == at_home(at.is_v4(), 0) }
 
 /// What a packet from `port` to `to` is called outside of `net`.
 priv fn CityMap.name(mut m: CityMap, net: u64, v4: bool, port: u16, to: std.sys.SocketAddr) -> std.sys.SocketAddr {
-    if m.nets[net].router == .Street { return here(v4, port) }
+    if m.nets[net].router == .Street { return at_home(v4, port) }
     let only: Option<std.sys.SocketAddr> = if m.nets[net].router == .Strict { .Some(to) } else { .None }
     if m.names.find_index({ n => n.net == net && n.v4 == v4 && n.port == port && n.to == only }) is .Some(k) {
         if !m.names[k].wrote.contains(to) { m.names[k].wrote.push(to) }
@@ -133,7 +133,7 @@ priv fn CityMap.post(mut m: CityMap, v4: bool, from: u16, to: std.sys.SocketAddr
     let mine = m.nets_of(v4, from)
     // Whoever is in the same network is reached without a router, and the road before the house does not count.
     let beside = is_here(to) && mine.any({ n => m.nets[n].router != .Street && m.nets[n].open && (if v4 { m.nets[n].v4 } else { m.nets[n].v6 }) && m.nets_of(v4, to.port()).contains(n) })
-    if beside { return m.hand(m.now + m.nets[mine[mine.len() - 1]].lane * MILLI, here(v4, to.port()), here(v4, from), bytes) }
+    if beside { return m.hand(m.now + m.nets[mine[mine.len() - 1]].lane * MILLI, at_home(v4, to.port()), at_home(v4, from), bytes) }
     let .Some(net) = mine.get_cloned(0) else { return }
     if !m.nets[net].open || (if v4 { !m.nets[net].v4 } else { !m.nets[net].v6 }) { return }
     let called = m.name(net, v4, from, to)
@@ -148,7 +148,7 @@ priv fn CityMap.post(mut m: CityMap, v4: bool, from: u16, to: std.sys.SocketAddr
             at = then
         }
     }
-    m.hand(at, here(v4, port), called, bytes)
+    m.hand(at, at_home(v4, port), called, bytes)
 }
 
 /// The packet, behind the address that it comes from.
@@ -248,7 +248,7 @@ priv layer TownNet: std.sys.Net needs { std.sys.Net, Town } {
         n
     }
     /// Also whoever wants every address of this machine gets none but 127.0.0.1.
-    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, here(addr.is_v4(), addr.port()))? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, at_home(addr.is_v4(), addr.port()))? }
     fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { Town.numbers() }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     ..
@@ -273,7 +273,7 @@ priv fn settle_in(seed: u8, relay: iroh.Relay, nets: Vec<u64>, wide: bool) -> ir
 
 priv fn houses_of(at: iroh.Binding) -> Vec<std.sys.SocketAddr> needs { iroh.Endpoint, Town } fails { iroh.Error } {
     let all: Vec<std.sys.SocketAddr> = []
-    for x in iroh.Endpoint.address(at)?.direct { let door = here(x.is_v4(), x.port())
+    for x in iroh.Endpoint.address(at)?.direct { let door = at_home(x.is_v4(), x.port())
         // Behind a router there is another port as well.
         if (is_here(x) || Town.numbers().any({ n => x.ip() == std.sys.IpAddr.V4(n) })) && !all.contains(door) { all.push(door) } }
     all
