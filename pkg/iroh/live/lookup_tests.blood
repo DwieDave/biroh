@@ -10,14 +10,15 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Nat
     let told = std.bytes.Bytes.new()
     let pkarr = said(mut server, mut told, "pkarr")?
     let names = said(mut server, mut told, "dns")?
-    let there = spawn(path, ["serve", "--relay", "--pkarr", pkarr.clone()])?
+    let there = spawn(path, ["serve", "--relay", "--pkarr", pkarr.clone(), "--about", "iroh, für alle"])?
     defer there.abort()
     let seen = std.bytes.Bytes.new()
     let id = iroh.EndpointId.parse(said(mut there, mut seen, "id")?)?
     let relay = iroh.Relay { url: said(mut there, mut seen, "relay")? }
+    let about = if by_name { std.text.repeat("t", 245) } else { "a=b=c" }
     provide { Live } {
         let ways: iroh.Lookup = iroh.Lookup { url: pkarr.clone() }
-        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()), lookup: .Some(ways.clone()) }
+        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()), lookup: .Some(ways.clone()), about: .Some(about.clone()) }
         let b = bind_as(0x33, config)?
         // The one that only asks: nobody at the other place, so what it knows it has from here.
         ways.publish = false
@@ -40,6 +41,7 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Nat
             let _ = iroh.Endpoint.next(a, 100)?
         }
         assert up
+        assert iroh.Endpoint.peer(a, id)? is .Some(p) && p.about == .Some("iroh, für alle")
 
         // And iroh finds us.
         let ask: Vec<str> = if by_name { ["--dns", names.clone()] } else { ["--pkarr", pkarr.clone()] }
@@ -49,6 +51,9 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Nat
         defer caller.abort()
         let came = wait_for(b, { e => e is .Connected { .. } })?
         assert came is .Connected { incoming, .. } && incoming
+        // It reads our text, up to the first `=` in it. That is how iroh reads its own, too.
+        let printed = std.bytes.Bytes.new()
+        assert said(mut caller, mut printed, "about")? == (if by_name { about } else { "a" })
 
         // Without a relay it takes back where it was, and iroh's server takes a record that names nothing.
         if !by_name {
