@@ -101,3 +101,165 @@ test "a relay and a list of relays do not go together, and a bad one in the list
         assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], relays: [good, iroh.Relay { url: "nonsense" }] })) is .Err(.Invalid { .. })
     }
 }
+
+/// Says `text` on `from`, and what of it arrives on `to`.
+priv fn passes(p: Pair, text: str) -> str needs { iroh.Endpoint } fails { iroh.Error, std.Malformed } {
+    say(p.ours, text)?
+    hear(p.a, p.b, p.theirs, text.len(), 5_000)?
+}
+
+priv fn relay_of(at: iroh.Binding) -> Option<str> needs { iroh.Endpoint } fails { iroh.Error } { iroh.Endpoint.address(at)?.relay }
+
+/// The connection of two endpoints on relay `one` outlives every change of relays at one of them.
+priv fn changes_relays(one: str, two: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    provide { Live } {
+        let first = iroh.RelayUrl.parse(one)?.canonical()
+        let second = iroh.RelayUrl.parse(two)?.canonical()
+        let p = on_relay(one, .None, 1)?
+        // Another one to choose from. Ours stays ours, as the other is not much nearer, or it changes: the connection does not care.
+        iroh.Endpoint.add_relay(p.b, iroh.Relay { url: two.clone() })?
+        assert passes(p, "added")? == "added"
+        assert iroh.Endpoint.relays(p.b)?.len() == 2
+        // The one it runs over goes.
+        iroh.Endpoint.remove_relay(p.b, one)?
+        assert passes(p, "removed")? == "removed"
+        for _ in 0..500 {
+            if relay_of(p.b)? == .Some(second.clone()) { break }
+            let _ = both(p.a, p.b, 0, { _, _ => false })?
+        }
+        assert relay_of(p.b)? == .Some(second.clone()) && relay_of(p.a)? == .Some(first)
+        assert passes(p, "elsewhere")? == "elsewhere"
+        // And whoever comes now finds it at the other.
+        let again = iroh.Endpoint.connect(p.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(two.clone()) }, NET)?
+        assert both(p.a, p.b, 5_000, { at, e => at == p.a && e is .Connected { .. } })? is .Some(e) && e.is_of(again)
+        // The last one. A URL that is not there is nothing to complain about, and one that is none is.
+        iroh.Endpoint.remove_relay(p.b, "http://127.0.0.1:1")?
+        assert (try iroh.Endpoint.remove_relay(p.b, "nonsense")) is .Err(.Invalid { .. })
+        iroh.Endpoint.remove_relay(p.b, two)?
+        assert relay_of(p.b)? == .None
+        assert passes(p, "no relay of its own")? == "no relay of its own"
+        // From none to one.
+        iroh.Endpoint.add_relay(p.b, iroh.Relay { url: two.clone() })?
+        let _ = wait_for(p.b, { e => e is .Address(x) && x.relay == .Some(second.clone()) })?
+        assert passes(p, "back")? == "back"
+    }
+}
+
+test "relays come and go while a stream runs, down to the last one and back" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(2)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let one = fork { serve(false, up, stop) }
+            defer one.cancel()
+            let two = fork { serve(false, up, stop) }
+            defer two.cancel()
+            defer stop.store(true, .Release)
+            changes_relays("http://${up.recv()?.relay.text()}", "http://${up.recv()?.relay.text()}")?
+        }
+    }
+}
+
+/// An endpoint with relays that nobody dials, at these ports.
+priv fn with_relays(ports: Vec<u64>) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let relays: Vec<iroh.Relay> = []
+    for p in ports { relays.push(at_port(p)) }
+    end_bind(key, iroh.Config { alpns: ["x"], relays }, 1)?
+}
+
+priv fn at_port(port: u64) -> iroh.Relay { iroh.Relay { url: "http://127.0.0.1:$port" } }
+
+/// What went wrong with the places in the survey, or "fine".
+priv fn places(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    // In the middle of a round, and the third is ours.
+    e.survey_tick(100 * SECOND)
+    let (.Some(second), .Some(third)) = (e.survey.asking.get_cloned(1), e.survey.asking.get_cloned(2)) else { return "it asked ${e.survey.asking}" }
+    e.survey.before = [30, 20, 10]
+    let _ = e.take_survey(third.0, .Ok(10), 100 * SECOND)
+    if e.survey.at != .Some(2) { return "ours is ${e.survey.at}" }
+    let home = e.home
+    e.remove_relay("http://127.0.0.1:1/", 100 * SECOND)?
+    if e.survey.at != .Some(1) || e.home != home || e.survey.took != [0, 10] || e.survey.before != [20, 10] || e.survey.asking != [(second.0, 0)] { return "the first one gone: ${e.survey.took} ${e.survey.before} ${e.survey.asking}" }
+    // A new one is asked in the same round.
+    e.add_relay(at_port(4), 101 * SECOND)?
+    if e.survey.asking.len() != 2 || e.survey.asking[1].1 != 2 || e.survey.due != 101 * SECOND + ANSWER_NS { return "a new one: ${e.survey.asking}" }
+    let _ = e.take_survey(second.0, .Ok(40), 101 * SECOND)
+    // Ours goes, and of the others only one has answered.
+    e.remove_relay("http://127.0.0.1:3", 101 * SECOND)?
+    if e.survey.at != .Some(0) || e.home == home || e.survey.asking.len() != 1 || e.survey.asking[0].1 != 1 { return "ours gone: ${e.survey.at} ${e.survey.asking}" }
+    e.remove_relay("http://127.0.0.1:2", 101 * SECOND)?
+    if e.survey.at != .Some(0) || e.ours.len() != 1 { return "one left: ${e.survey.at}" }
+    e.remove_relay("http://127.0.0.1:4", 101 * SECOND)?
+    if e.home != 0 || e.survey.at != .None || !e.survey.asking.is_empty() || !e.ours.is_empty() { return "none left: ${e.home}" }
+    e.drop_links(102 * SECOND)
+    if e.links.len_linear() != 0 { return "${e.links.len_linear()} links left" }
+    "fine"
+}
+
+/// The same about the pause of a relay that hangs up again and again.
+priv fn pauses(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    e.links[0].fails = 5
+    e.links[0].due = 30 * SECOND
+    e.remove_relay("http://127.0.0.1:1", SECOND)?
+    e.drop_links(2 * SECOND)
+    e.add_relay(at_port(1), 3 * SECOND)?
+    let .Some(k) = e.link(e.home) else { return "no link" }
+    if e.links.len_linear() != 1 || e.links[k].due != 30 * SECOND || e.links[k].fails != 5 { return "it dials at ${e.links[k].due} after ${e.links[k].fails}" }
+    // New settings for the same one count at the next dial, which comes no sooner.
+    let other = at_port(1)
+    other.token = .Some("new")
+    e.add_relay(other, 3 * SECOND)?
+    if e.ours.len() != 1 || e.links[k].token != .Some("new") || e.links[k].due != 30 * SECOND { return "new settings" }
+    e.remove_relay("http://127.0.0.1:1", 4 * SECOND)?
+    e.drop_links(30 * SECOND)
+    if e.links.len_linear() != 0 { return "it stays" }
+    "fine"
+}
+
+test "a relay that comes or goes leaves what is known of the others, and gets around no pause" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_relays([1, 2, 3])?
+        let said = try places(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert said? == "fine"
+        let one = with_relays([1])?
+        let told = try pauses(mut one)
+        end_close(move one, std.sys.Clock.now())
+        assert told? == "fine"
+    }
+}
+
+/// True when a connection to iroh's endpoint lives on while its relay is taken from ours, and another of iroh's becomes ours.
+priv fn iroh_stays() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+    let path = peer_path()?
+    let near = spawn(path, ["serve", "--relay"])?
+    defer near.abort()
+    let far = spawn(path, ["serve", "--relay"])?
+    defer far.abort()
+    let (ours, theirs) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let id = iroh.EndpointId.parse(said(mut far, mut theirs, "id")?)?
+    let url = said(mut far, mut theirs, "relay")?
+    let other = said(mut near, mut ours, "relay")?
+    provide { Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) })?
+        let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, relay: .Some(url.clone()) }, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? is .Connected { .. }
+        iroh.Endpoint.add_relay(a, iroh.Relay { url: other.clone() })?
+        assert echo(a, conn, "two relays")? == "two relays"
+        iroh.Endpoint.remove_relay(a, url)?
+        assert echo(a, conn, "the other one")? == "the other one"
+        iroh.Endpoint.remove_relay(a, other)?
+        assert iroh.Endpoint.address(a)?.relay == .None && echo(a, conn, "none")? == "none"
+        iroh.Endpoint.close_conn(conn, 7, "bye")?
+    }
+    said(mut far, mut theirs, "closed")?.contains("bye")
+}
+
+@tag("iroh")
+test "a connection to iroh stays while our relays change" {
+    provide { std.sys.Host, bquic.native.Native } { assert iroh_stays()? }
+}

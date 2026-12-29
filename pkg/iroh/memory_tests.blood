@@ -271,3 +271,26 @@ test "an app hears once that a stream has something, until it has heard it" {
         assert Endpoint.next(b, 0)? == .Some(.Readable { stream })
     }
 }
+
+test "relays come and go, and the first that is left is ours" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let a = bound(1, relayed("https://one.example/"))?
+        let b = bound(2, relayed("https://one.example/"))?
+        let conn = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        Endpoint.add_relay(b, Relay { url: "https://two.example/" })?
+        assert Endpoint.address(b)?.relay == .Some("https://one.example/") && Endpoint.next(b, 0)? == .None
+        assert Endpoint.relays(b)?.len() == 2
+        Endpoint.remove_relay(b, "https://one.example/")?
+        assert Endpoint.next(b, 0)? is .Some(.Address(x)) && x.relay == .Some("https://two.example/")
+        Endpoint.remove_relay(b, "https://one.example/")?
+        Endpoint.remove_relay(b, "https://two.example/")?
+        assert Endpoint.address(b)?.relay == .None && Endpoint.relays(b)?.is_empty()
+        // The connection stays.
+        assert Endpoint.write(Endpoint.open(conn)?, "still here")? == 10
+        Endpoint.add_relay(b, Relay { url: "https://one.example/" })?
+        assert Endpoint.address(b)?.relay == .Some("https://one.example/")
+        assert (try Endpoint.remove_relay(b, "nonsense")) is .Err(.Invalid { .. })
+        assert (try Endpoint.add_relay(b, Relay { url: "http://relay.example", token: .Some("t") })) is .Err(.Invalid { .. })
+    }
+}

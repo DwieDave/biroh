@@ -66,6 +66,8 @@ priv linear struct Link {
     /// Which address this try is for, and all there are.
     turn: u64,
     homes: Vec<std.sys.SocketAddr>,
+    /// Nobody wants it any more, but it is not forgotten before `due`, so that naming it again does not get around the pause.
+    pausing: bool,
     /// The name is being looked up. / `homes` is the answer, and no try has used it yet.
     asked: bool,
     named: bool,
@@ -90,9 +92,24 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], asked: false, named: false, ready: false, wants_room: false, masks: [],
+        stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
+}
+
+/// From its next dial on it goes by these settings, which are for the same URL.
+fn link_set(mut l: Link, relay: iroh.Relay) {
+    let far = link_far(l)
+    l.token = relay.token.clone()
+    l.ca_sha256 = relay.ca_sha256
+    l.proxy = relay.proxy.clone()
+    if link_far(l) == far { return }
+    // The address known is another host's.
+    l.asked = false
+    l.named = false
+    l.homes = []
+    l.turn = 0
+    if l.stage == .Naming { l.stage = .Waiting }
 }
 
 /// More than any answer that is meant for us.

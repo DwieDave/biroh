@@ -51,12 +51,15 @@ fn End.survey_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
     e.survey.before = std.mem.replace(mut e.survey.took, [])
     e.survey.due = now + ANSWER_NS
     e.survey.began = now
-    for i in 0..e.ours.len() {
-        e.survey.took.push(0)
-        // Those that would fail here were refused by `bind`.
-        let made = try page_new(e.ours[i], "GET", "/ping", b"")
-        if move made is .Ok(l) { e.survey.asking.push((e.add_link(move l, now), i)) }
-    }
+    for i in 0..e.ours.len() { e.ask_near(i, now) }
+}
+
+/// Asks relay `i`, the next that has no place in `took` yet, in this round.
+priv fn End.ask_near(mut e: End, i: u64, now: u64) {
+    e.survey.took.push(0)
+    // Those that would fail here were refused by `bind` or `add_relay`.
+    let made = try page_new(e.ours[i], "GET", "/ping", b"")
+    if move made is .Ok(l) { e.survey.asking.push((e.add_link(move l, now), i)) }
 }
 
 /// The relay behind link `via` answered, or did not. False when nobody asked it for the survey.
@@ -104,4 +107,63 @@ priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { bquic.native.Native,
         e.relay_up = true
         e.tell_address()
     }
+}
+
+/// Where in `ours` the relay with this URL is, written as `RelayUrl.canonical` does.
+priv fn End.place_of(e: End, text: str) -> Option<u64> { e.ours.find_index({ r => (try iroh.RelayUrl.parse(r.url)) is .Ok(u) && u.canonical() == text }) }
+
+/// One more relay to choose from. With the URL of one that is there already it takes that one's place: a connection to it goes on,
+/// and the next one to it is made with the new settings.
+fn End.add_relay(mut e: End, relay: iroh.Relay, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let text = relay.check()?.canonical()
+    e.wake()
+    if e.place_of(text) is .Some(i) {
+        e.ours[i] = relay.clone()
+        for k in 0..e.links.len_linear() { if e.links[k].text == text && !e.links[k].is_page { link_set(mut e.links[k], relay) } }
+        if e.link(e.home) is .Some(k) && e.links[k].text == text { e.reflect_at(.Some(relay.clone())) }
+        return
+    }
+    let i = e.ours.len()
+    e.ours.push(relay.clone())
+    if i == 0 { return e.settle_at(0, now) }
+    // Whoever had one relay never measured it.
+    if i == 1 && e.survey.at == .None { e.survey.at = .Some(0) }
+    if e.survey.asking.is_empty() {
+        if !e.survey.took.is_empty() { e.survey.took.push(0) }
+        return e.look_around()
+    }
+    e.ask_near(i, now)
+    e.survey.due = now + ANSWER_NS
+}
+
+/// One relay less. Connections that go through it stay there. If it was ours the nearest of the others takes its place.
+fn End.remove_relay(mut e: End, url: str, now: u64) needs { bquic.native.Native, std.sys.Net } fails { iroh.Error } {
+    let text = iroh.RelayUrl.parse(url)?.canonical()
+    e.wake()
+    let (was, gone) = (e.relay_up, false)
+    while e.place_of(text) is .Some(i) {
+        let _ = e.ours.try_remove(i)
+        let _ = e.survey.took.try_remove(i)
+        let _ = e.survey.before.try_remove(i)
+        let asking = std.mem.replace(mut e.survey.asking, [])
+        for (via, k) in asking { if k != i { e.survey.asking.push((via, if k > i { k - 1 } else { k })) } }
+        if e.survey.at is .Some(k) {
+            if k == i { gone = true }
+            e.survey.at = if k == i { .None } else { .Some(if k > i { k - 1 } else { k }) }
+        }
+        if e.link(e.home) is .Some(k) && e.links[k].text == text { gone = true }
+    }
+    if !gone { return }
+    // Coming back does not make it dial sooner.
+    if e.link(e.home) is .Some(k) && e.links[k].fails > 0 { e.links[k].pausing = true }
+    e.home = 0
+    e.relay_up = false
+    if e.ours.is_empty() {
+        e.survey = Survey {}
+        e.reflect_at(.None)
+    } else if e.ours.len() == 1 { e.settle_at(0, now) }
+    else if nearest(e.survey.took, e.survey.before, .None) is .Some(i) { e.settle_at(i, now) }
+    // Nobody knows which: whoever answers first.
+    else if e.survey.asking.is_empty() { e.survey.due = now }
+    if was && !e.relay_up { e.tell_address() }
 }
