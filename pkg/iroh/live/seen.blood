@@ -71,6 +71,7 @@ fn End.report(e: End) -> iroh.NetReport {
     }
     // Whoever has a direct path has UDP, whether anybody told us our address or not.
     for l in e.lines.view_linear() { if l.up && l.route is .Direct(at) { if at.is_v4() { r.udp_v4 = true } else { r.udp_v6 = true } } }
+    e.report_networks(mut r)
     r
 }
 

@@ -1,0 +1,154 @@
+namespace iroh.portmap
+
+priv const NONCE: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+priv const ROUTER: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 168, 1, 1])
+priv const PUBLIC: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([203, 0, 113, 7])
+
+priv const DESCRIPTION: str = """
+    <?xml version="1.0"?>
+    <!-- as routers write it -->
+    <root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major></specVersion><device><friendlyName>A &amp; B</friendlyName><serviceList>
+    <service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/wrong</controlURL></service></serviceList>
+    <deviceList><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><SCPDURL/><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></deviceList></device></root>
+    """
+
+/// An answer by PCP that grants `port` of ours the router's port 7000.
+priv fn pcp_yes(port: u16) -> Vec<u8> {
+    let b = pcp_ask(NONCE, PUBLIC, port, 7000, 3_600)
+    let all = std.bytes.Bytes.into_vec(move b)
+    all[1] = 0x81
+    // Where the answer has the time since the router started, the question has our address.
+    for k in 8..24u64 { all[k] = 0 }
+    for (k, x) in [(58u64, 113u8), (57, 0), (56, 203), (59, 7)] { all[k] = x }
+    all
+}
+
+test "what PCP and NAT-PMP are asked is as the RFCs have it" {
+    let ours = std.sys.Ipv4Addr.from_octets([192, 168, 1, 9])
+    assert std.enc.hex_str(pcp_ask(NONCE, ours, 0x1234, 0x5678, 3_600).view_of()) == "0201000000000e1000000000000000000000ffffc0a801090102030405060708090a0b0c110000001234567800000000000000000000ffff00000000"
+    assert std.enc.hex_str(pmp_ask(0x1234, 0x5678, 7_200).view_of()) == "000100001234567800001c20"
+    assert std.enc.hex_str(pmp_ask_ip().view_of()) == "0000"
+}
+
+test "an answer by PCP counts only with our nonce, protocol and port" {
+    let yes = pcp_yes(5000)
+    assert pcp_answer(yes, NONCE, 5000)? == .Some(Grant { port: 7000, ip: .Some(PUBLIC), lease: 3_600 })
+    assert pcp_answer(yes, NONCE, 5001)? == .None
+    assert pcp_answer(yes, [0u8; 12], 5000)? == .None
+    for at in [0u64, 1, 36] {
+        let other = yes.clone()
+        other[at] ^= 0x40
+        assert pcp_answer(other, NONCE, 5000)? == .None
+    }
+    // Options at the end, and one byte too few.
+    let longer = yes.clone()
+    for _ in 0..8 { longer.push(9) }
+    assert pcp_answer(longer, NONCE, 5000)?.is_some()
+    assert pcp_answer(yes[0..59], NONCE, 5000)? == .None
+    yes[3] = 2
+    assert (try pcp_answer(yes, NONCE, 5000)) == .Err(Refused { code: 2 })
+    assert (try pcp_answer([0u8, 129, 0, 1, 0, 0, 0, 9], NONCE, 5000)) == .Err(Refused { code: 1 })
+}
+
+test "an answer by NAT-PMP counts only for our port" {
+    let yes: Vec<u8> = [0, 129, 0, 0, 0, 0, 0, 9, 0x13, 0x88, 0x1b, 0x58, 0, 0, 0x1c, 0x20]
+    assert pmp_answer(yes, 5000)? == .Some(Grant { port: 7000, ip: .None, lease: 7_200 })
+    assert pmp_answer(yes, 5001)? == .None && pmp_answer(yes[0..15], 5000)? == .None
+    assert (try pmp_answer([0u8, 129, 0, 2, 0, 0, 0, 9], 5000)) == .Err(Refused { code: 2 })
+    assert pmp_ip([0u8, 128, 0, 0, 0, 0, 0, 9, 203, 0, 113, 7])? == .Some(PUBLIC)
+    assert pmp_ip(yes)? == .None
+    assert (try pmp_ip([0u8, 128, 0, 3, 0, 0, 0, 9, 0, 0, 0, 0])) == .Err(Refused { code: 3 })
+}
+
+priv fn found_with(location: str) -> Option<Page> {
+    (try found(std.bytes.of_str("HTTP/1.1 200 OK\r\nSt: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLocation:$location\r\n\r\n"), ROUTER)).ok()
+}
+
+test "a router may name only itself" {
+    let page = Page { host: std.sys.SocketAddr.v4(ROUTER, 5000), target: "/root.xml?a=1" }
+    assert found_with(" http://192.168.1.1:5000/root.xml?a=1") == .Some(page.clone())
+    for wrong in ["http://192.168.1.2:5000/", "https://192.168.1.1/", "http://router.example/", "http://u:p@192.168.1.1/", "http://192.168.1.1:0/", "/root.xml", ""] { assert found_with(wrong) == .None }
+    assert (try found(std.bytes.of_str("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: http://192.168.1.1/\r\n\r\n"), ROUTER)).is_err()
+    let s = service(DESCRIPTION, page)?
+    assert s == Service { kind: "urn:schemas-upnp-org:service:WANIPConnection:1", page: Page { host: page.host, target: "/ctl/IPConn" } }
+    for (link, target) in [("http://192.168.1.1:5000/x", "/x"), ("y", "/y"), ("/z z", "/z%20z")] { assert service(DESCRIPTION.replace("/ctl/IPConn", link), page)?.page.target == target }
+    for wrong in ["http://192.0.2.1/x", "https://192.168.1.1/x", "ftp://192.168.1.1/x"] { assert (try service(DESCRIPTION.replace("/ctl/IPConn", wrong), page)).is_err() }
+    // The base may be another port of the router, and no other host.
+    let based = DESCRIPTION.replace("<device><friendlyName>", "<URLBase>http://192.168.1.1:49000/</URLBase><device><friendlyName>")
+    assert service(based, page)?.page.host.port() == 49_000
+    assert (try service(based.replace("//192.168.1.1", "//192.0.2.1"), page)).is_err()
+}
+
+test "XML is read as far as routers need it, and no further" {
+    assert value(leaves(DESCRIPTION)?, "friendlyName") == "A & B"
+    assert leaves("<a:x b='1'><c>1</c><c> 2 </c></a:x>")? == [Leaf { of: 1, name: "c", text: "1" }, Leaf { of: 1, name: "c", text: "2" }]
+    for wrong in ["", "<a>", "<a></b>", "</a>", "<a><b></a></b>", "<!DOCTYPE a [<!ENTITY b 'c'>]><a>&b;</a>", "<a>&b;</a>", "<a>&#65;</a>", "<a><![CDATA[x]]></a>", "<a", "<>", "<a>1<!-- --></a>", "<!--"] {
+        assert (try leaves(wrong)).is_err()
+    }
+    let (deep, close) = ("", "")
+    for _ in 0..64 {
+        deep.push("<a>")
+        close.push("</a>")
+    }
+    assert leaves("$deep$close")?.len() == 1
+    assert (try leaves("$deep<a></a>$close")).is_err()
+}
+
+/// What `body` makes of an answer, in a word.
+priv fn read(b: [u8], ended: bool) -> str {
+    let whole = body(b, ended) catch { Refused { code } => { return "no $code" }, std.Malformed { .. } => { return "damaged" } }
+    if whole is .Some(text) { "yes $text" } else { "more" }
+}
+
+test "an answer over HTTP is taken when it is whole, and a refusal has its number" {
+    let text = std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-LENGTH: 4\r\n\r\nabcd")
+    for n in 0..text.len() { assert read(text[0..n], false) == "more" }
+    assert read(text, false) == "yes abcd"
+    assert read(b"HTTP/1.0 200 OK\r\n\r\nab", false) == "more" && read(b"HTTP/1.0 200 OK\r\n\r\nab", true) == "yes ab"
+    assert read(b"HTTP/1.0 20", true) == "damaged" && read(b"SSH-2.0-abcdef\r\n\r\n", true) == "damaged"
+    let no = "HTTP/1.1 500 Internal Server Error\r\n\r\n<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+    assert read(std.bytes.of_str(no), true) == "no 718"
+}
+
+test "an order says how long it is" {
+    let text = order(Service { kind: "urn:k:1", page: Page { host: std.sys.SocketAddr.v4(ROUTER, 80), target: "/c" } }, "Do", [("NewA", "1"), ("NewB", "")])
+    let at = text.find("\r\n\r\n")?
+    assert text.starts_with("POST /c HTTP/1.0\r\nHost: 192.168.1.1:80\r\n") && text.contains("SOAPAction: \"urn:k:1#Do\"\r\n")
+    assert text.contains("Content-Length: ${text.len() - at - 4}\r\n")
+    assert leaves(text[at + 4..text.len()].clone())? == [Leaf { of: 3, name: "NewA", text: "1" }, Leaf { of: 3, name: "NewB", text: "" }]
+}
+
+test "only an address where others reach us counts, and only a router of a local network" {
+    for (text, good, number) in [
+        ("203.0.113.7", true, 0u8), ("10.0.0.1", true, 1), ("172.16.0.1", true, 2), ("172.31.255.1", true, 2), ("172.32.0.1", true, 0), ("192.168.9.1", true, 3), ("192.169.0.1", true, 0), ("169.254.1.1", true, 4),
+        ("0.0.0.0", false, 0), ("127.0.0.1", false, 0), ("224.0.0.1", false, 0), ("255.255.255.255", false, 0)
+    ] {
+        let ip = std.sys.Ipv4Addr.parse(text)?
+        assert is_reachable(ip) == good && block(ip) == number
+    }
+}
+
+test "damaged answers never trap" {
+    let rng = std.rand.seeded(7)
+    let texts: Vec<Vec<u8>> = [
+        pcp_yes(5000), [0, 129, 0, 0, 0, 0, 0, 9, 0x13, 0x88, 0x1b, 0x58, 0, 0, 0x1c, 0x20], std.bytes.of_str(DESCRIPTION),
+        std.bytes.of_str("HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://192.168.1.1:5000/a\r\nContent-Length: 9\r\n\r\n<a>1</a>\n"),
+    ]
+    let page = Page { host: std.sys.SocketAddr.v4(ROUTER, 80), target: "/a" }
+    let (good, bad): (u64, u64) = (0, 0)
+    for text in texts {
+        for _ in 0..2_000 {
+            let b = text.clone()
+            for _ in 0..1 + rng.below(4) { b[rng.below(b.len())] = if rng.below(2) == 0 { rng.below(256).to_u8() } else { std.bytes.of_str("<>/&;:!-?")[rng.below(9)] } }
+            let some = b[0..if rng.below(2) == 0 { b.len() } else { rng.below(b.len()) }]
+            let _ = try pcp_answer(some, NONCE, 5000)
+            let _ = try pmp_answer(some, 5000)
+            let _ = try pmp_ip(some)
+            let _ = try found(some, ROUTER)
+            let _ = read(some, true)
+            if (try service(ascii(some), page)).is_ok() { good += 1 } else { bad += 1 }
+        }
+    }
+    // Some damage does no harm, most does.
+    assert good > 0 && bad > good
+}

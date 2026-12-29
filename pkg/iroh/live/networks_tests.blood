@@ -1,0 +1,728 @@
+/// What an endpoint finds out and does about the network it is in, on 127.0.0.1 only.
+namespace iroh.live
+
+test "an address named by hand counts as ours until it is taken back" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (by_hand, later) = (std.sys.SocketAddr.parse("192.0.2.1:7000")?, std.sys.SocketAddr.parse("[2001:db8::1]:7001")?)
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], external: [by_hand, std.sys.SocketAddr.parse("[::ffff:192.0.2.1]:7000")?] })?
+        let own = iroh.Endpoint.address(at)?.direct[1]
+        assert iroh.Endpoint.address(at)?.direct == [by_hand, own]
+        for _ in 0..2 { iroh.Endpoint.add_external(at, later)? }
+        assert wait_for(at, { e => e is .Address(_) })? is .Address(x) && x.direct == [by_hand, later, own]
+        for _ in 0..2 { iroh.Endpoint.remove_external(at, by_hand)? }
+        assert wait_for(at, { e => e is .Address(_) })? is .Address(x) && x.direct == [later, own]
+        assert iroh.Endpoint.next(at, 50)? == .None
+        iroh.Endpoint.add_external(at, own)?
+        iroh.Endpoint.remove_external(at, own)?
+        assert iroh.Endpoint.address(at)?.direct == [later, own]
+        for wrong in ["192.0.2.1:0", "0.0.0.0:1", "[::]:1", "[::ffff:0.0.0.0]:1"] { assert (try iroh.Endpoint.add_external(at, std.sys.SocketAddr.parse(wrong)?)) is .Err(.Invalid { .. }) }
+        let far = bind_as(0x77, iroh.Config { alpns: [NET.clone()], external: [by_hand] })?
+        assert iroh.Endpoint.address(far)?.direct == []
+        iroh.Endpoint.close(far)?
+        iroh.Endpoint.close(at)?
+        assert (try iroh.Endpoint.add_external(at, later)) == .Err(.NotOpen) && (try iroh.Endpoint.remove_external(at, later)) == .Err(.NotOpen)
+    }
+}
+
+/// Whether somebody sends to `fd` while `at` works, within ten seconds.
+priv fn hears_something(at: iroh.Binding, fd: std.os.Fd) -> bool needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error } {
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        if (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { return true }
+        let _ = iroh.Endpoint.next(at, 50)?
+    }
+    false
+}
+
+/// Has iroh's peer, which knows only the relay, hear of a port that we name by hand: with `later` once it is connected.
+priv fn iroh_tries(later: bool) -> bool needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let port = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move port)
+    std.sys.Net.set_nonblocking(port, true)?
+    let by_hand = std.sys.SocketAddr.localhost(std.sys.Net.local_port(port)?)
+    let peer = spawn(peer_path()?, ["serve", "--relay", "--udp"])?
+    defer peer.abort()
+    let seen = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut peer, mut seen, "id")?) catch { _ => fail Missing { what: "an id", instead: seen.to_str()? } }
+    let url = said(mut peer, mut seen, "relay")?
+    provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)], external: if later { [] } else { [by_hand] } })?
+        let conn = iroh.Endpoint.connect(at, iroh.EndpointAddr { id, relay: .Some(url) }, NET)?
+        let _ = wait_for(at, { e => e is .Connected { conn: up, .. } && up == conn })?
+        if later { iroh.Endpoint.add_external(at, by_hand)? }
+        let heard = hears_something(at, port)?
+        iroh.Endpoint.close(at)?
+        heard
+    }
+}
+
+@tag("iroh")
+test "iroh is told of an address named by hand, and tries it" {
+    provide { std.sys.Host, bquic.native.Native } { for later in [false, true] { assert iroh_tries(later)? } }
+}
+
+/// What becomes of shared sockets, told by their port.
+priv shareable service Fate {
+    /// From now on every call on the socket at `port` fails with the system's number `code`.
+    fn kill(port: u16, code: i32);
+    fn code_of(fd: std.os.Fd) -> i32;
+    fn is_at(fd: std.os.Fd, port: u16);
+    /// Somebody else has `port` now, or there are no sockets at all.
+    fn take(port: u16);
+    fn is_taken(port: u16) -> bool;
+    fn starve(on: bool);
+    /// Counts the attempts to open one.
+    fn may_open() -> bool;
+    fn opened() -> u64;
+    fn wait();
+    fn waits() -> u64;
+}
+
+priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64 }
+
+priv fn drop_fates(move all: std.sync.Shared<std.sync.Mutex<Fates>>) { std.sync.Shared.release_mutex<Fates>(move all) }
+
+priv layer Fate.Told: Fate {
+    let all: std.sync.Shared<std.sync.Mutex<Fates>> = std.sync.Shared.new_mutex<Fates>(Fates { ports: [], dead: [], taken: 0, starved: false, opened: 0, waits: 0 })
+    defer drop_fates(move all)
+    fn kill(port: u16, code: i32) { std.sync.Shared.with_mutex(all) { mut s => for p in s.ports.clone() { if p.1 == port { s.dead.push((p.0, code)) } } } }
+    fn code_of(fd: std.os.Fd) -> i32 {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(all) { mut s => if s.dead.find_index({ d => d.0 == raw }) is .Some(k) { s.dead[k].1 } else { 0 } }
+    }
+    fn is_at(fd: std.os.Fd, port: u16) {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(all) { mut s =>
+            s.ports.retain() { p => p.0 != raw }
+            s.dead.retain() { d => d.0 != raw }
+            s.ports.push((raw, port))
+        }
+    }
+    fn take(port: u16) { std.sync.Shared.with_mutex(all) { mut s => s.taken = port } }
+    fn is_taken(port: u16) -> bool { std.sync.Shared.with_mutex(all) { mut s => s.taken == port && port != 0 } }
+    fn starve(on: bool) { std.sync.Shared.with_mutex(all) { mut s => s.starved = on } }
+    fn may_open() -> bool { std.sync.Shared.with_mutex(all) { mut s =>
+        s.opened += 1
+        !s.starved
+    } }
+    fn opened() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.opened } }
+    fn wait() { std.sync.Shared.with_mutex(all) { mut s => s.waits += 1 } }
+    fn waits() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.waits } }
+}
+
+priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if !Fate.may_open() || Fate.is_taken(addr.port()) { fail std.sys.io(.Denied, "") }
+        std.sys.Net.bind(fd, addr)?
+        Fate.is_at(fd, std.sys.Net.local_port(fd)?)
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Fate.code_of(fd) != 0 { fail std.sys.io_of(Fate.code_of(fd), "") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if Fate.code_of(fd) != 0 { fail std.sys.io_of(Fate.code_of(fd), "") }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv layer FatePoll: std.sys.Poll needs { std.sys.Poll, Fate } {
+    fn wait(mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Fate.wait()
+        std.sys.Poll.wait(mut poller, mut ready, timeout_ns)?
+    }
+    ..
+}
+
+/// Two endpoints that know each other's address and have no relay, and a stream both have used.
+priv fn straight() -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let ours = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+    let stream = iroh.Endpoint.open(ours)?
+    say(stream, "one")?
+    let opened = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })?
+    let .Some(.Opened { stream: theirs }) = opened else { fail std.NotFound {} }
+    iroh.Endpoint.trust(theirs.conn)
+    assert hear(a, b, theirs, 3, 5_000)? == "one"
+    Pair { a, b, ours: stream, theirs }
+}
+
+priv fn port_of(at: iroh.Binding) -> u16 needs { iroh.Endpoint } fails { iroh.Error } { iroh.Endpoint.address(at)?.direct[0].port() }
+
+/// Whether both ends hear each other within two seconds, by the clock.
+priv fn talk_on(p: Pair) -> bool needs { iroh.Endpoint } fails { iroh.Error, std.Malformed } {
+    let start = std.perf.now_ns()
+    say(p.ours, "there")?
+    say(p.theirs, "back")?
+    let (there, back) = (hear(p.a, p.b, p.theirs, 5, 2_000)?, hear(p.a, p.b, p.ours, 4, 2_000)?)
+    there == "there" && back == "back" && std.perf.now_ns() - start < 2 * SECOND
+}
+
+/// The numbers for a socket that was closed, that is not connected, that was shut down, and that takes nothing more.
+priv fn deaths() -> [i32; 4] { if std.os.linux() { [9, 107, 108, 32] } else { [9, 57, 58, 32] } }
+
+test "a connection lives on when the socket below it dies, on whichever side, and the port stays" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        for code in deaths() {
+            // One that is closed (9) only says so here and keeps its port, and without a relay b cannot tell a of another.
+            for at in [p.a, p.b] {
+                if code == 9 && at == p.b { continue }
+                let (port, waits) = (port_of(at)?, Fate.waits())
+                Fate.kill(port, code)
+                assert talk_on(p)?
+                assert port_of(at)? == port || code == 9
+                // It waits, and does not go round and round.
+                let _ = both(p.a, p.b, 200, { _, _ => false })?
+                assert Fate.waits() - waits < 400
+            }
+        }
+        // On another network the system has to choose the way again, also for one that works.
+        let (port, opened) = (port_of(p.a)?, Fate.opened())
+        iroh.Endpoint.network_changed(p.a)
+        assert talk_on(p)?
+        assert Fate.opened() == opened + 1 && port_of(p.a)? == port
+        iroh.Endpoint.close(p.a)?
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
+test "a socket that died comes back at another port when somebody has taken its own, and the app hears of it" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        let port = port_of(p.a)?
+        Fate.take(port)
+        Fate.kill(port, deaths()[1])
+        let told = both(p.a, p.b, 2_000, { at, e => at == p.a && e is .Address(_) })?
+        assert told is .Some(.Address(x)) && x.direct.len() == 1 && x.direct[0].port() != port
+        assert talk_on(p)?
+        iroh.Endpoint.close(p.a)?
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
+/// The dialler's socket dies and there is no other for three seconds: the relay carries on, and then the way is direct again.
+priv fn starved(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = on_relay(url, .None, 8)?
+        iroh.Endpoint.trust(p.theirs.conn)
+        let _ = both_move(p, 5_000)?
+        assert iroh.Endpoint.report(p.a)?.udp_v4
+        let (port, opened) = (port_of(p.a)?, Fate.opened())
+        Fate.starve(true)
+        Fate.kill(port, deaths()[1])
+        let start = std.perf.now_ns()
+        assert both(p.a, p.b, 2_000, { at, e => at == p.a && e is .Address(x) && x.direct.is_empty() && x.relay != .None })? is .Some(_)
+        assert !iroh.Endpoint.report(p.a)?.udp_v4
+        say(p.ours, "there")?
+        say(p.theirs, "back")?
+        assert hear(p.a, p.b, p.theirs, 5, 2_000)? == "there" && hear(p.a, p.b, p.ours, 4, 2_000)? == "back"
+        while std.perf.now_ns() < start + 3 * SECOND { let _ = both(p.a, p.b, 10, { _, _ => false })? }
+        // Two attempts each time, for the old port and for any: after 0, 50, 150, 350, 750, 1,550 and 3,150 ms.
+        let tries = Fate.opened() - opened
+        assert tries >= 10 && tries <= 14
+        Fate.starve(false)
+        assert both(p.a, p.b, 5_000, { at, e => at == p.a && e is .Address(x) && x.direct.len() == 1 })? is .Some(_)
+        assert port_of(p.a)? == port
+        for _ in 0..500 { if ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) { break } else { let _ = both(p.a, p.b, 10, { _, _ => false })? } }
+        assert ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) && iroh.Endpoint.report(p.a)?.udp_v4
+        talk_on(p)?
+    } } }
+}
+
+test "without any socket the relay carries on, and we ask for one ever more rarely until there is" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            assert starved("http://${up.recv()?.relay.text()}")?
+        }
+    }
+}
+
+test "what a packet meets on its way is no reason to give up the socket" {
+    for code in [1i32, 13, 35, 40, 50, 51, 55, 61, 64, 65] { if !std.os.linux() { assert verdict(std.sys.io_of(code, "").kind) == .Fine } }
+    for code in deaths() { assert verdict(std.sys.io_of(code, "").kind) != .Fine }
+    assert verdict(.WouldBlock) == .Fine && verdict(.Denied) == .Fine && verdict(std.sys.io_of(9, "").kind) == .Closed
+}
+
+/// Shuts `fd` down for sending, as the system does it.
+priv fn cut(fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } fails { iroh.Error } {
+    // Only one that has a peer can be shut down here.
+    std.sys.Net.connect_fd(fd, to) ?? ()
+    std.sys.Net.shutdown_write(fd) catch { x => fail io(x) }
+}
+
+/// All sockets of `a` are shut down below its connection to `b`, really. What went wrong.
+priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let near = a.socks[0].near
+    meet(mut a, mut b)?
+    if !gets_through(mut a, mut b)? { return "no connection" }
+    // The one to b alone is there already.
+    let own: u64 = 0
+    for k in 0..a.owns.len_linear() {
+        for i in 0..a.owns[k].fd.len_linear() {
+            std.sys.Net.shutdown_write(a.owns[k].fd[i]) catch { x => fail io(x) }
+            own += 1
+        }
+    }
+    if own == 0 { return "no socket of its own" }
+    cut(a.socks[0].fd, std.sys.SocketAddr.localhost(9))?
+    let count: u64 = 50
+    let start = std.sys.Clock.now()
+    b.lines[0].mail.clear()
+    // The first message goes down with the socket.
+    while b.lines[0].mail.is_empty() {
+        if std.sys.Clock.now() > start + 2 * SECOND { return "nothing arrives" }
+        a.lines[0].quic.send_datagram("anything") ?? ()
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+    }
+    if a.socks.len_linear() != 1 || a.socks[0].near != near { return "another port" }
+    if !gets_through(mut b, mut a)? { return "nothing comes back" }
+    ""
+}
+
+priv fn spend(move t: Turn) needs { std.sys.Poll } { if move t is .Wait { poller, .. } { poller_release(move poller) } }
+
+/// Whether a socket that calls so often and has nothing is made anew then, and not before.
+priv fn calls_for_nothing(mut e: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let count: u64 = 0
+    let call: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
+    // Another one does not have this.
+    e.socks[0].scouted = 7
+    for _ in 1..CALLS_MOST { spend(move end_turn(mut e, 0, call, mut count)) }
+    let before = e.socks[0].scouted
+    spend(move end_turn(mut e, 0, call, mut count))
+    before == 7 && e.socks.len_linear() == 1 && e.socks[0].scouted == 0 && e.calls == 0
+}
+
+test "a socket that calls again and again and has nothing is made anew" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let anew = calls_for_nothing(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert anew
+    }
+}
+
+/// How a stranger may try to make us give up a good socket.
+@derive(Copy, Eq, Show)
+priv enum Trick { Empty, Rubbish, Refused, Slow }
+
+priv fn calls_soon(fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = move opened else { return false }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(20 * MILLI)) ?? 0
+    !ready.is_empty()
+}
+
+/// Whether the socket of `e` is still the same after sixteen of them.
+priv fn keeps_socket(mut e: End, trick: Trick) -> bool needs { std.sys.Host, bquic.native.Native, Fate } fails { iroh.Error, std.sys.IoError } {
+    let count: u64 = 0
+    let call: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move sock)
+    e.socks[0].scouted = 7
+    let real = std.sys.Net.native_fd(e.socks[0].fd) is .Some(_)
+    // Nobody is at port 9. Without a peer a socket is not told.
+    if trick == .Refused { if real { std.sys.Net.connect_fd(e.socks[0].fd, std.sys.SocketAddr.localhost(9))? } else { Fate.kill(e.socks[0].near.port(), if std.os.linux() { 111 } else { 61 }) } }
+    let called: u64 = 0
+    for k in 0..400u64 {
+        if called == 2 * CALLS_MOST { break }
+        if trick == .Slow {
+            called += 1
+            let poller = e.poller.share()
+            e.calls += 1
+            std.sync.Shared.with_mutex(poller) { mut p => e.lose(mut p, (k + 1) * 200 * MILLI) }
+            poller_release(move poller)
+            continue
+        }
+        if trick == .Refused {
+            if real {
+                let _ = try std.sys.Net.send(e.socks[0].fd, b"x")
+                // macOS does not say so every time.
+                if !calls_soon(e.socks[0].fd) { continue }
+            }
+        } else {
+            let _ = std.sys.Net.send_to(sock, e.socks[0].near, std.bytes.of_str(if trick == .Empty { "" } else { "rubbish" }))?
+            until_there(e.socks[0].fd)?
+        }
+        spend(move end_turn(mut e, 0, call, mut count))
+        called += 1
+    }
+    called == 2 * CALLS_MOST && e.socks.len_linear() == 1 && e.socks[0].scouted == 7
+}
+
+priv fn keeps_all() -> str needs { std.sys.Host, bquic.native.Native, Fate } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    for trick in [Trick.Empty, .Rubbish, .Refused, .Slow] {
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let kept: Option<bool> = try keeps_socket(mut e, trick)
+        end_close(move e, std.sys.Clock.now())
+        if kept != .Some(true) { return "$trick: $kept" }
+    }
+    ""
+}
+
+test "empty packets, rubbish, bad news and a few calls for nothing in a quiet night do not cost us a good socket" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } {
+        assert keeps_all()? == ""
+        provide { FateNet } { assert keeps_all()? == "" }
+    }
+}
+
+test "sockets that are shut down below a connection are made anew" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+        let a = end_bind(k1, config, 1)?
+        let b = end_bind(k2, config, 2) catch { x => {
+            end_close(move a, std.sys.Clock.now())
+            fail x
+        } }
+        let wrong = try cut_below(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert wrong? == ""
+    }
+}
+
+/// Where a test says that the machine is, and by how much its wall clock is ahead.
+priv shareable service Place {
+    fn move_to(addrs: Vec<str>);
+    fn addrs() -> Vec<str>;
+    fn sleep(ns: i64);
+    fn slept() -> i64;
+}
+
+priv struct Placed { addrs: Vec<str>, slept: i64 }
+
+priv fn drop_place(move all: std.sync.Shared<std.sync.Mutex<Placed>>) { std.sync.Shared.release_mutex<Placed>(move all) }
+
+priv layer Place.Told: Place {
+    let all: std.sync.Shared<std.sync.Mutex<Placed>> = std.sync.Shared.new_mutex<Placed>(Placed { addrs: ["127.0.0.1", "10.0.0.5"], slept: 0 })
+    defer drop_place(move all)
+    fn move_to(addrs: Vec<str>) { std.sync.Shared.with_mutex(all) { mut s => s.addrs = addrs.clone() } }
+    fn addrs() -> Vec<str> { std.sync.Shared.with_mutex(all) { mut s => s.addrs.clone() } }
+    fn sleep(ns: i64) { std.sync.Shared.with_mutex(all) { mut s => s.slept += ns } }
+    fn slept() -> i64 { std.sync.Shared.with_mutex(all) { mut s => s.slept } }
+}
+
+/// The machine's real way out is not asked for.
+priv layer PlaceNet: std.sys.Net needs { std.sys.Net, Place } {
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        let all: Vec<std.sys.Ipv4Addr> = []
+        for a in Place.addrs() { all.push(std.sys.Ipv4Addr.parse(a) catch { _ => fail std.sys.io(.Invalid, "") }) }
+        all
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv layer PlaceClock: std.sys.Clock needs { std.sys.Clock, Place } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + Place.slept() } }
+    ..
+}
+
+/// What became of one step: how often the network counted as changed, and what the app heard last.
+priv fn looked(mut e: End, at_ms: u64) -> (u64, Vec<str>) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+    let before = e.counts.network_changes
+    e.watch_tick(at_ms * MILLI)
+    let told: Vec<str> = []
+    for x in e.events { if x is .Address(a) { for d in a.direct { told.push(d.ip().text()) } } }
+    e.events.clear()
+    (e.counts.network_changes - before, told)
+}
+
+/// The steps of a machine that changes networks and sleeps. What went wrong.
+priv fn travels(mut e: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Place } {
+    let none: (u64, Vec<str>) = (0, [])
+    if looked(mut e, 0) != none || looked(mut e, 5_000) != none { return "a change where there is none" }
+    // The same in another order, and an address that a machine gives itself.
+    Place.move_to(["169.254.7.7", "10.0.0.5", "127.0.0.1"])
+    if looked(mut e, 10_000) != none || looked(mut e, 10_250) != none { return "another order counts" }
+    // There and back between two looks.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    if looked(mut e, 15_000) != none || e.watch.at != 15_250 * MILLI { return "it does not wait for the change to settle" }
+    Place.move_to(["127.0.0.1", "10.0.0.5"])
+    if looked(mut e, 15_250) != none || looked(mut e, 20_250) != none { return "there and back counts" }
+    // Another network. Once.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    if looked(mut e, 25_250) != none { return "too soon" }
+    let (times, told) = looked(mut e, 25_500)
+    if times != 1 || !told.contains("192.168.1.9") || told.contains("10.0.0.5") { return "another network: $times times, $told" }
+    if looked(mut e, 30_500) != none { return "twice" }
+    // None at all: the next look comes soon.
+    Place.move_to(["127.0.0.1"])
+    if looked(mut e, 35_500) != none || looked(mut e, 35_750).0 != 1 || e.watch.at != 36_750 * MILLI { return "no network" }
+    // A short nap, a clock set back, and a sleep of a minute.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    let _ = looked(mut e, 36_750)
+    if looked(mut e, 37_000).0 != 1 { return "not back" }
+    Place.sleep(5_000_000_000)
+    if looked(mut e, 42_000) != none { return "a nap counts" }
+    Place.sleep(-3_600_000_000_000)
+    if looked(mut e, 47_000) != none { return "a clock set back counts" }
+    Place.sleep(60_000_000_000)
+    if looked(mut e, 52_000) != (1, []) || looked(mut e, 57_000) != none { return "sleep" }
+    ""
+}
+
+test "another network and a long sleep are noticed once each, and nothing else is" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        let wrong = travels(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == ""
+    } }
+}
+
+test "an endpoint notices by itself that the machine is elsewhere, unless it is told not to" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } { provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)] }
+        let a = bind_as(0x33, config)?
+        config.watch_network = false
+        let b = bind_as(0x77, config)?
+        for at in [a, b] { assert iroh.Endpoint.next(at, 50)? == .None }
+        Place.move_to(["127.0.0.1", "192.168.1.9"])
+        // It waits in one piece until there is something to tell.
+        assert iroh.Endpoint.next(a, 8_000)? is .Some(.Address(x)) && x.direct.any({ d => d.ip().text() == "192.168.1.9" })
+        assert iroh.Endpoint.next(b, 50)? == .None
+        assert iroh.Endpoint.counters(a)?.network_changes == 1 && iroh.Endpoint.counters(b)?.network_changes == 0
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "the system says from which address it would send, and sends nothing" {
+    provide { std.sys.Host, bquic.native.Native } {
+        assert way_out(std.sys.SocketAddr.localhost(9)) == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+        assert way_out(std.sys.SocketAddr.localhost_v6(9)) == .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
+    }
+}
+
+test "only an IPv6 address at which others reach us is offered" {
+    for (text, good) in [
+        ("2001:db8::5", true), ("fd12:3456::7", true), ("fe80::1", false), ("febf::1", false), ("fec0::1", true), ("::1", false), ("::", false), ("ff02::1", false), ("::ffff:192.0.2.1", false)
+    ] { assert is_for_others(std.sys.Ipv6Addr.parse(text)?) == good }
+}
+
+/// The addresses that `e` tells of itself, with the socket's port as "p", and another as it is.
+priv fn told_by(e: End) -> str needs { std.sys.Net } { std.text.join(e.address().direct.map({ a => if e.socks.view_linear().any({ s => s.near.port() == a.port() }) { "${a.ip().text()} p" } else { a.text() } }), ", ") }
+
+/// What an endpoint that listens at `at` tells of itself on this and that machine.
+priv fn tells(at: std.sys.SocketAddr, v6: Option<str>, by_hand: Vec<std.sys.SocketAddr>) -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let ours: Option<std.sys.Ipv6Addr> = if v6 is .Some(t) { .Some(std.sys.Ipv6Addr.parse(t)?) } else { .None }
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [at], external: by_hand.clone() }, 1)?
+    e.watch.v6 = ours
+    let told = told_by(e)
+    end_close(move e, std.sys.Clock.now())
+    told
+}
+
+test "our IPv6 address is offered like the IPv4 ones, and loopback only when there is nothing else" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let (v4, v6) = (std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0))
+        assert tells(v6, .Some("2001:db8::5"), [])? == "2001:db8::5 p"
+        assert tells(v6, .None, [])? == ""
+        // It is the address of the machine, not of a socket for IPv4 or for loopback.
+        assert tells(v4, .Some("2001:db8::5"), [])? == "10.0.0.5 p"
+        assert tells(std.sys.SocketAddr.localhost_v6(0), .Some("2001:db8::5"), [])? == "::1 p"
+        Place.move_to(["127.0.0.1"])
+        assert tells(v4, .None, [])? == "127.0.0.1 p"
+        assert tells(v4, .None, [std.sys.SocketAddr.parse("192.0.2.1:7000")?])? == "192.0.2.1:7000"
+        assert tells(std.sys.SocketAddr.localhost(0), .None, [std.sys.SocketAddr.parse("192.0.2.1:7000")?])? == "192.0.2.1:7000, 127.0.0.1 p"
+    } }
+}
+
+/// The environment is what `Place` was told, each as NAME=value.
+priv layer PlaceEnv: std.sys.Env needs { std.sys.Env, Place } {
+    fn var(name: str) -> Option<str> {
+        for line in Place.addrs() { if line.starts_with("$name=") { return .Some(line[name.len() + 1..line.len()].clone()) } }
+        .None
+    }
+    ..
+}
+
+/// The proxy that these variables name, as one line, or why there is none.
+priv fn named_by(vars: Vec<str>, relay: str) -> str needs { std.sys.Env, Place } {
+    Place.move_to(vars)
+    let found = try proxy_from_env(relay)
+    match found {
+        .Ok(.Some(p)) => "${if p.tls { "tls " } else { "" }}${p.host} ${p.port} ${p.hello}"
+        .Ok(.None) => "none"
+        .Err(.Invalid { why }) => why.clone()
+        .Err(e) => "$e"
+    }
+}
+
+test "the environment names a proxy in iroh's order, and one that is of no use is not passed over" {
+    provide { std.sys.Host, Place.Told } { provide { PlaceEnv } {
+        let relay = "https://relay.example"
+        let hello = "CONNECT relay.example:443 HTTP/1.1\r\nHost: relay.example:443\r\n\r\n"
+        let all: Vec<str> = ["https_proxy=http://d:4", "HTTPS_PROXY=http://c:3", "http_proxy=http://b:2", "HTTP_PROXY=http://a:1"]
+        for (host, port) in [("a", 1u64), ("b", 2), ("c", 3), ("d", 4)] {
+            assert named_by(all, relay) == "$host $port $hello"
+            let _ = all.pop()?
+        }
+        assert named_by([], relay) == "none"
+        assert named_by(["HTTP_PROXY=", "NO_PROXY=relay.example", "https_proxy=http://d:4"], relay) == "d 4 $hello"
+        assert named_by(["REQUEST_METHOD=GET", "HTTP_PROXY=http://a:1"], relay) == "none"
+        assert named_by(["REQUEST_METHOD=GET", "HTTP_PROXY=http://a:1", "http_proxy=http://b:2"], relay) == "b 2 $hello"
+        // The scheme's own port, IPv6 on both sides, and TLS with the proxy.
+        assert named_by(["http_proxy=http://b"], relay) == "b 80 $hello"
+        assert named_by(["http_proxy=https://b/"], relay) == "tls b 443 $hello"
+        assert named_by(["http_proxy=http://[2001:db8::1]:8080"], "http://[2001:db8::2]:3340") == "2001:db8::1 8080 CONNECT [2001:db8::2]:3340 HTTP/1.1\r\nHost: [2001:db8::2]:3340\r\n\r\n"
+        for wrong in ["b:2", "127.0.0.1:2", "socks5://b:2", "http://", "http://b:0", "http://b c:2", "http://secret%zz@b:2", "http://sec%3Aret:x@b:2", "http://b:99999"] {
+            assert named_by(["http_proxy=$wrong", "https_proxy=http://d:4"], relay) == "http_proxy is not the URL of an HTTP proxy"
+        }
+        assert named_by(["http_proxy=http://b:2"], "relay.example").starts_with("not a relay URL")
+    } }
+}
+
+test "a proxy's login goes along, and nothing in it becomes a line of its own" {
+    // As RFC 7617 has it.
+    for (login, sent) in [
+        ("Aladdin:open%20sesame", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), ("user", "dXNlcjo="), ("u:p%3Aq%40r", "dTpwOnFAcg=="), ("u:%0d%0aX:%20y", "dToNClg6IHk=")
+    ] {
+        let p = proxy_at("http://$login@b:2", iroh.RelayUrl.parse("http://127.0.0.1:1")?)?
+        assert p.hello == "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nProxy-Authorization: Basic $sent\r\n\r\n"
+    }
+}
+
+test "a relay is reached through the proxy that the environment names" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceEnv } {
+        for (scheme, tls) in [("http", false), ("https", true)] {
+            Place.move_to(["https_proxy=$scheme://user:word@127.0.0.1:2"])
+            let by = proxy_from_env(TESTDATA_URL)?
+            assert by is .Some(p) && p.tls == tls
+            let _ = iroh.Relay.check(iroh.Relay { url: TESTDATA_URL.clone(), proxy: by.clone() })?
+            assert talk_through(TESTDATA_URL, by, tls, "HTTP/1.1 200 OK\r\n\r\n", 7)? == "welcome"
+        }
+    } }
+}
+
+/// A router on this machine with PCP alone. It leads to the port it is asked for, at 127.0.0.1.
+priv linear struct Gate { search: std.os.Fd, service: std.os.Fd, heard: Vec<str> }
+
+priv fn gate() -> Gate needs { std.sys.Net } fails { std.sys.IoError } {
+    let search = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move search)
+    std.sys.Net.set_nonblocking(search, true)?
+    let service = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move service)
+    std.sys.Net.set_nonblocking(service, true)?
+    Gate { search: move search, service: move service, heard: [] }
+}
+
+/// Answers what is there.
+priv fn Gate.work(mut g: Gate) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    if (try std.sys.Net.recv_from(g.search, mut b, 4_096)) is .Ok(from) {
+        g.heard.push("search")
+        let text = "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://127.0.0.1:9/\r\n\r\n"
+        let _ = std.sys.Net.send_to(g.search, from.addr, std.bytes.of_str(text)) ?? 0
+    }
+    b.clear()
+    if (try std.sys.Net.recv_from(g.service, mut b, 4_096)) is .Ok(from) {
+        let all: Vec<u8> = b.view_of().to_vec()
+        g.heard.push("${std.bytes.load_u16_be(all, 40)} for ${std.bytes.load_u32_be(all, 4)}")
+        all[1] = 0x81
+        for k in 8..24u64 { all[k] = 0 }
+        for (k, x) in [(42u64, all[40]), (43, all[41]), (56, 127u8), (59, 1)] { all[k] = x }
+        let _ = std.sys.Net.send_to(g.service, from.addr, all) ?? 0
+    }
+}
+
+priv fn Gate.shut(move g: Gate) needs { std.sys.Net } {
+    let Gate { search, service, .. } = move g
+    std.sys.Net.close_quiet(move search)
+    std.sys.Net.close_quiet(move service)
+}
+
+/// Lets `e` find the gate and use it. What went wrong.
+priv fn uses_gate(mut e: End, mut g: Gate) -> str needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError } {
+    let mine = e.socks[0].near.port()
+    let at = std.sys.SocketAddr.localhost(mine)
+    let count: u64 = 0
+    e.port_rules = .Some(iroh.portmap.Rules { search: std.sys.SocketAddr.localhost(std.sys.Net.local_port(g.search)?), service: std.sys.Net.local_port(g.service)?, loopback: true })
+    if e.address().direct.contains(at) { return "there before" }
+    let told = false
+    for _ in 0..2_000 {
+        match move end_turn(mut e, 0, [], mut count) {
+            .Done(x) => told = told || x is .Some(.Address(a)) && a.direct.contains(at),
+            .Wait { poller, .. } => poller_release(move poller),
+            .LookUp { .. } => {},
+            .Pause => {},
+        }
+        g.work()
+        if e.mapped() is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if e.mapped() != .Some(at) || !e.address().direct.contains(at) { return "no port" }
+    if e.report().mapped != .Some(at) { return "not reported" }
+    if !told { return "nobody was told" }
+    if g.heard.len() != 2 || g.heard[0] != "search" || g.heard[1] != "$mine for 3600" { return "${g.heard}" }
+    // On another network nothing of it counts, and the search begins anew.
+    e.network_changed()
+    if e.mapped() is .Some(_) || e.address().direct.contains(at) { return "still there" }
+    ""
+}
+
+test "the router's port counts as an address of ours while we have it, and is given back at the end" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let g = gate()?
+        errdefer g.shut()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false }, 1)?
+        // Nobody asks a router unless the app wants it.
+        let unasked = e.port_rules.is_none()
+        let wrong = try uses_gate(mut e, mut g)
+        end_close(move e, std.sys.Clock.now())
+        for _ in 0..2_000 {
+            g.work()
+            if g.heard[g.heard.len() - 1].ends_with(" for 0") { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let last = g.heard[g.heard.len() - 1].clone()
+        g.shut()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(x) => "${x.kind}" }
+        assert unasked && said == "" && last.ends_with(" for 0")
+    } }
+}
+
+test "an app that wants a port of the router's gets the search of the local network" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        // It is closed before its first round, so nothing is sent.
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], port_mapping: true }, 1)?
+        let there: Option<std.sys.SocketAddr> = if e.port_rules is .Some(r) && !r.loopback && r.service == 5351 { .Some(r.search) } else { .None }
+        end_close(move e, std.sys.Clock.now())
+        assert there == .Some(std.sys.SocketAddr.parse("239.255.255.250:1900")?)
+    }
+}

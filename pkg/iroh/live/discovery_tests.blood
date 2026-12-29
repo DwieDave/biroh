@@ -206,7 +206,7 @@ priv fn told_by_peer() -> bool needs { std.sys.Host, bquic.native.Native } fails
             packet.clear()
         }
     }
-    c.seen_at() is .Some(at) && unmapped(at) == near
+    c.seen_at() is .Some(at) && iroh.plain(at) == near
 }
 
 @tag("iroh")

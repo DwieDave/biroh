@@ -27,7 +27,7 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
 priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2], ask: Option<Ask> = .None, given_up: bool = false }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool, listen: Vec<std.sys.SocketAddr>, external: Vec<std.sys.SocketAddr> }
 
 /// How an endpoint is found and finds others, and its dials that wait for `known`.
 priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
@@ -82,7 +82,8 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
+    let external = externals(config.external)?
+    n.ends.push(MemEnd { listen: direct.clone(), external: external.clone(), addr: EndpointAddr { id, relay, direct: with_external(external, direct) }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
     Binding { raw: n.ends.len() - 1 }
 }
 
@@ -92,6 +93,27 @@ priv fn Network.set_relay(mut n: Network, at: Binding, relay: Option<Relay>) fai
     n.ends[i].addr.relay = url_of(relay)
     let addr = n.ends[i].addr.clone()
     n.ends[i].events.push(.Address(move addr))
+}
+
+/// Without a socket nothing leads to an address named by hand.
+priv fn with_external(external: Vec<std.sys.SocketAddr>, listen: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    if listen.is_empty() { return [] }
+    let all = external.clone()
+    for a in listen { if !all.contains(a) { all.push(a) } }
+    all
+}
+
+priv fn Network.set_external(mut n: Network, at: Binding, addr: std.sys.SocketAddr, on: bool) fails { Error } {
+    let i = n.end(at)?
+    let a = plain(addr)
+    if on { check_external(a)? }
+    n.ends[i].external.retain() { x => on || x != a }
+    if on && !n.ends[i].external.contains(a) { n.ends[i].external.push(a) }
+    let direct = with_external(n.ends[i].external, n.ends[i].listen)
+    if direct == n.ends[i].addr.direct { return }
+    n.ends[i].addr.direct = direct
+    let told = n.ends[i].addr.clone()
+    n.ends[i].events.push(.Address(move told))
 }
 
 priv fn Network.next(mut n: Network, at: Binding) -> Option<Event> fails { Error } {
@@ -444,6 +466,8 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         std.sync.Shared.with_mutex(net) { mut n => n.ends[n.end(at)?].addr.clone() }
     }
     fn set_relay(at: Binding, relay: Option<Relay>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_relay(at, relay)? } }
+    fn add_external(at: Binding, addr: std.sys.SocketAddr) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_external(at, addr, true)? } }
+    fn remove_external(at: Binding, addr: std.sys.SocketAddr) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_external(at, addr, false)? } }
     /// Nothing is measured here.
     fn stats(conn: Conn) -> ConnStats fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
