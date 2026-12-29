@@ -248,7 +248,7 @@ pub struct Config {
     pub max_waiting: u64 = 1_024
     /// More lookup servers, asked and told beside `lookup`.
     pub lookups: Vec<Lookup> = []
-    /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`.
+    /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`, and waits for the answer as long as it takes.
     pub own_lookup: bool = false
     /// Up to 245 bytes that are published beside our address, for whoever looks us up.
     pub about: Option<str> = .None
@@ -387,7 +387,8 @@ pub enum Event {
     Early { conn: Conn, peer: Option<EndpointId>, alpn: str },
     /// Whether the peer took what we sent early. If not, it is sent again by itself. Comes just before `Connected`.
     EarlyOver { conn: Conn, taken: bool },
-    /// With `own_lookup`: where is `peer`? `known` is the answer. There may be several, or none.
+    /// With `own_lookup`: where is `peer`? `known` is the answer, also that nobody knows. There may be several. Until one comes the dial
+    /// waits, however long, and `close_conn` ends it.
     Seek { peer: EndpointId },
 }
 

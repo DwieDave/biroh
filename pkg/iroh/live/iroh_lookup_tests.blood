@@ -104,3 +104,66 @@ test "a lookup server is asked through the proxy that is named for it" {
         assert asked == [hello]
     }
 }
+
+test "a dial waits for the app's own lookup as long as the app wants, and servers get ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let servers = servers_after([600 * SECOND])?
+        defer Vec.drain_with(move servers) { move s => pkarr_close(move s) }
+        let config = seeking()
+        config.lookup = .Some(iroh.Lookup { url: servers[0].url.clone(), publish: false })
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, seeking())?)
+        let there = iroh.Endpoint.address(b)?
+        let over: Vec<(iroh.Conn, iroh.Close)> = []
+        let known = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id }, "x")?
+        let unknown = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x42) }, "x")?
+        let closed = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x43) }, "x")?
+        for _ in 0..7 {
+            let _ = come_up(mut servers, a, b, [], 30, mut over)?
+            Warp.skip(11)
+        }
+        assert over.is_empty() && iroh.Endpoint.counters(a)?.lookups_failed == 0
+        // To close it is one way to end it.
+        iroh.Endpoint.close_conn(closed, 0, "")?
+        iroh.Endpoint.known(a, there, "mdns")?
+        assert come_up(mut servers, a, b, [known], 3_000, mut over)? == 1
+        iroh.Endpoint.known(a, iroh.EndpointAddr { id: id_of(0x42) }, "mdns")?
+        let _ = come_up(mut servers, a, b, [], 50, mut over)?
+        assert over == [(unknown, iroh.Close.Lost { why: "no address for it: ${servers[0].url}: no answer; mdns: nobody knows where it is" })]
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+/// How long the second question to a name server that says nothing has to wait, for each of eight dials.
+priv fn second_rounds() -> Vec<u64> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
+    let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move mute)
+    let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: "http://127.0.0.1:1", publish: false, dns: .Some("example"), name_servers: [std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?)] }) }
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, config, 1)?
+    let poller = std.sys.Poll.open() catch { x => {
+        end_close(move e, 0)
+        fail x
+    } }
+    let now = std.sys.Clock.now()
+    for raw in 5..13u64 { let _ = try end_connect(mut e, iroh.EndpointAddr { id: id_of(raw.to_u8()) }, "x", raw, now) }
+    e.seek_tick(mut poller, now)
+    let all = e.finder.asks.map({ a => a.due - a.began })
+    end_close(move e, now)
+    std.sys.Poll.close(mut poller) ?? ()
+    all
+}
+
+test "the pauses between questions to name servers vary by a fifth" {
+    for ns in [0u64, 200 * MILLI, 3 * SECOND] {
+        assert vary(ns, 0) == ns - ns / 5 && vary(ns, 255) == ns + ns / 5
+        for luck in 1..=255u64 { assert vary(ns, luck.to_u8()) >= vary(ns, (luck - 1).to_u8()) }
+    }
+    provide { std.sys.Host, bquic.native.Native } {
+        let all = second_rounds()?
+        assert all.len() == 8 && all.all({ ns => ns >= 160 * MILLI && ns <= 240 * MILLI })
+        // One in 256 is the same by chance.
+        assert all.any({ ns => ns != all[0] })
+    }
+}

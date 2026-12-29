@@ -332,7 +332,17 @@ priv fn End.end_seek(mut e: End, raw: u64) {
 fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
     let old = std.mem.take(mut e.seeks)
     for s in old {
-        if now < s.until { e.seeks.push(s.clone()) } else {
+        if now < s.until { e.seeks.push(s.clone()) } else if s.own && e.find(s.raw) == .None {
+            // The servers had their time. The app has as long as it wants, as in iroh, and until then the dial is nothing but this.
+            let on = s.clone()
+            for p in s.pages { on.why.push((p.1.clone(), "no answer")) }
+            for l in s.asks { on.why.push((l.url.clone(), "no answer")) }
+            on.pages = []
+            on.asks = []
+            // Then it looks again whether the dial became a connection by another way.
+            on.until = now + TRY_NS
+            e.seeks.push(move on)
+        } else {
             if !s.found { e.counts.lookups_failed += 1 }
             e.lose_dial(s.raw, "looking up where it is takes too long")
         }

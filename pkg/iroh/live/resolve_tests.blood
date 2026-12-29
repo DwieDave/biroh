@@ -283,8 +283,9 @@ test "an answer that does not fit into UDP is fetched by TCP, and so is one that
     provide { std.sys.Host, bquic.native.Native } {
         let cut = asked_by(.Udp, .Cut)?
         assert cut.up && cut.by_udp == 1 && cut.by_tcp == 1 && cut.ms < 1_000
+        // In the fourth round, after 1.1 seconds or up to a fifth less.
         let quiet = asked_by(.Udp, .Quiet)?
-        assert quiet.up && quiet.by_tcp == 1 && quiet.ms >= 1_000
+        assert quiet.up && quiet.by_tcp == 1 && quiet.ms >= 880
     }
 }
 
