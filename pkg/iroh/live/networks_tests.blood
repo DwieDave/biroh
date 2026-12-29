@@ -515,3 +515,39 @@ test "the system says from which address it would send, and sends nothing" {
         assert way_out(std.sys.SocketAddr.localhost_v6(9)) == .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
     }
 }
+
+test "only an IPv6 address at which others reach us is offered" {
+    for (text, good) in [
+        ("2001:db8::5", true), ("fd12:3456::7", true), ("fe80::1", false), ("febf::1", false), ("fec0::1", true), ("::1", false), ("::", false), ("ff02::1", false), ("::ffff:192.0.2.1", false)
+    ] { assert is_for_others(std.sys.Ipv6Addr.parse(text)?) == good }
+}
+
+/// The addresses that `e` tells of itself, with the socket's port as "p", and another as it is.
+priv fn told_by(e: End) -> str needs { std.sys.Net } { std.text.join(e.address().direct.map({ a => if e.socks.view_linear().any({ s => s.near.port() == a.port() }) { "${a.ip().text()} p" } else { a.text() } }), ", ") }
+
+/// What an endpoint that listens at `at` tells of itself on this and that machine.
+priv fn tells(at: std.sys.SocketAddr, v6: Option<str>, by_hand: Vec<std.sys.SocketAddr>) -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let ours: Option<std.sys.Ipv6Addr> = if v6 is .Some(t) { .Some(std.sys.Ipv6Addr.parse(t)?) } else { .None }
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [at], external: by_hand.clone() }, 1)?
+    e.watch.v6 = ours
+    let told = told_by(e)
+    end_close(move e, std.sys.Clock.now())
+    told
+}
+
+test "our IPv6 address is offered like the IPv4 ones, and loopback only when there is nothing else" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let (v4, v6) = (std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.unspecified_v6(0))
+        assert tells(v6, .Some("2001:db8::5"), [])? == "2001:db8::5 p"
+        assert tells(v6, .None, [])? == ""
+        // It is the address of the machine, not of a socket for IPv4 or for loopback.
+        assert tells(v4, .Some("2001:db8::5"), [])? == "10.0.0.5 p"
+        assert tells(std.sys.SocketAddr.localhost_v6(0), .Some("2001:db8::5"), [])? == "::1 p"
+        Place.move_to(["127.0.0.1"])
+        assert tells(v4, .None, [])? == "127.0.0.1 p"
+        assert tells(v4, .None, [std.sys.SocketAddr.parse("192.0.2.1:7000")?])? == "192.0.2.1:7000"
+        assert tells(std.sys.SocketAddr.localhost(0), .None, [std.sys.SocketAddr.parse("192.0.2.1:7000")?])? == "192.0.2.1:7000, 127.0.0.1 p"
+    } }
+}

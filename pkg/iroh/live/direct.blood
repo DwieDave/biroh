@@ -140,7 +140,9 @@ priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     for s in e.socks.view_linear() {
         if s.near.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) {
             for ip in std.sys.Net.local_addrs() ?? [] { all.push(std.sys.SocketAddr.v4(ip, s.near.port())) }
-        } else if s.near.ip() != std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0u8; 16])) { all.push(s.near) }
+        } else if s.near.ip() == std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+            if e.watch.v6 is .Some(ip) { all.push(std.sys.SocketAddr.v6(ip, s.near.port())) }
+        } else { all.push(s.near) }
     }
     all
 }
@@ -151,7 +153,10 @@ fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     if e.socks.is_empty_linear() { return [] }
     let addrs = e.external.clone()
     for s in e.socks.view_linear() { if s.seen is .Some(a) && !addrs.contains(a) { addrs.push(a) } }
-    for a in local_addrs(e) { if !addrs.contains(a) { addrs.push(a) } }
+    let local = local_addrs(e)
+    for a in local { if !addrs.contains(a) && !is_loopback(a) { addrs.push(a) } }
+    // To a socket that is only there it always leads. Else it is worth telling only where nothing else is, as in iroh.
+    for a in local { if is_loopback(a) && !addrs.contains(a) && (addrs.is_empty() || e.socks.view_linear().any({ s => s.near == a })) { addrs.push(a) } }
     addrs
 }
 
