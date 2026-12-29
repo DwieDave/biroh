@@ -163,8 +163,8 @@ pub fn LineSettings.config(s: LineSettings, alpns: Vec<str>, max_packet: u64) ->
 pub struct Knock { pub raw: u64 }
 
 pub enum Answer {
-    /// Without settings those of the endpoint.
-    Accept { settings: Option<LineSettings> },
+    /// Without settings those of the endpoint, and without `alpns` its protocols.
+    Accept { settings: Option<LineSettings>, alpns: Option<Vec<str>> },
     /// Has it prove first that it is where it says. It knocks again, with `proved`.
     Retry,
     /// Tells it no.
@@ -232,6 +232,8 @@ pub struct Config {
     pub tickets: u64 = 256
     /// Everybody who wants to connect comes as `Knocking` first and waits for `answer_knock`.
     pub ask_first: bool = false
+    /// Gives a caller that has proved its address a token, with which it need not do so again next time.
+    pub give_tokens: bool = false
     /// How many may wait to be let in, handshakes included. Who comes then is refused.
     pub max_waiting: u64 = 1_024
     /// More lookup servers, asked and told beside `lookup`.
@@ -297,6 +299,12 @@ pub fn Config.check(c: Config) fails { Error } {
         let _ = r.check()?
     }
     for r in c.relays { let _ = r.check()? }
+    for a in c.external { check_external(a)? }
+}
+
+/// What `bind` and `add_external` refuse, on every layer. iroh takes these, and tells its peers of an address where nobody is.
+pub fn check_external(a: std.sys.SocketAddr) fails { Error } {
+    if a.port() == 0 || a == std.sys.SocketAddr.unspecified(a.port()) || a == std.sys.SocketAddr.unspecified_v6(a.port()) { fail .Invalid { why: "an external address needs an IP and a port" } }
 }
 
 /// An endpoint that is bound. The numbers in these handles are the layer's own.
@@ -359,6 +367,9 @@ pub enum Event {
     LookUp { host: str },
     /// With `ask_first`: somebody wants to connect. `from` is none through the relay, and `peer` is set there: the relay vouches for it,
     /// it has not proved it to us yet. `proved`: it is at `from`, by an answer to `Retry` or a token from before.
+    /// One dial of a biroh peer may knock several times, once for each address and once through its relay. To accept one is enough, and
+    /// `Refuse` ends only that way. A dial that sends early has one connection, so there it ends the dial. Once accepted, the connection is
+    /// `Conn { raw: knock.raw }`, and nothing may come of it.
     Knocking { knock: Knock, from: Option<std.sys.SocketAddr>, peer: Option<EndpointId>, alpns: Vec<str>, proved: bool },
     /// With `take_early`: a caller we met before has sent something with its first packets. Its streams can be read and answered from now on, but it
     /// may all be a copy that somebody sends again, until `Connected` says who it is. `peer` is who the relay says it is, or none.
@@ -510,7 +521,8 @@ pub shareable service Endpoint {
     fn remove_relay(_at: Binding, _url: str) fails { Error } { fail not_yet() }
     /// Other lookup servers from now on.
     fn set_lookups(_at: Binding, _lookups: Vec<Lookup>) fails { Error } { fail not_yet() }
-    /// Where a peer is: the answer to `Seek`, or told ahead. `source` is a word of the app's own that `peer` gives back.
+    /// Where a peer is: the answer to `Seek`, or told ahead. `source` is a word of the app's own that `peer` gives back. Without any address it
+    /// says that nobody there knows the peer, and what that source said before is forgotten. An app that asks several says so once all have.
     fn known(_at: Binding, _addr: EndpointAddr, _source: str) fails { Error } { fail not_yet() }
     fn set_about(_at: Binding, _about: Option<str>) fails { Error } { fail not_yet() }
     fn add_external(_at: Binding, _addr: std.sys.SocketAddr) fails { Error } { fail not_yet() }

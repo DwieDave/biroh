@@ -113,6 +113,8 @@ pub struct PeerAddress {
 pub struct PeerStatus {
     pub id: EndpointId
     pub addresses: Vec<PeerAddress>
+    /// What it publishes beside its address, `Config.about`.
+    pub about: Option<str> = .None
 }
 
 /// How many QUIC frames of one kind went and came. `name` is the RFC's word in small letters, such as `path_acks` or `max_data`.
