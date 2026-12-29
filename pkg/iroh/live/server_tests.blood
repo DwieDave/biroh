@@ -205,6 +205,24 @@ priv fn ask(mut relay: RelayServer, request: str, rest: str, at: Option<std.sys.
     std.text.from_utf8_slice(got.view_of()[0..end])?
 }
 
+test "a token that is empty lets nobody in" {
+    provide { Admission.Listed([id_of(1)], .Some("")) } {
+        for given in [Option<str>.None, .Some("")] { assert (try Admission.admit(id_of(2), given, 1)) is .Err(_) }
+        assert (try Admission.admit(id_of(1), .Some(""), 1)) is .Ok(_)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        for (header, path) in [(Option<str>.None, "/relay?token="), (.Some(""), "/relay"), (.Some(""), "/relay?token="), (.None, "/relay")] { all.push_linear(raw_at(relay.addr, url_of(relay), header, path)?) }
+        run(mut relay, mut all)?
+        for i in 0..4 { all[i].log_in(0x33 + i.to_u8(), url_of(relay))? }
+        run(mut relay, mut all)?
+        for i in 0..4 { assert all[i].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }] }
+    }
+}
+
 test "nobody gets in unless they are listed or bring the token" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x19)], .Some("secret")) } {
         let relay = RelayServer.bind(plain())?

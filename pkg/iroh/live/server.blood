@@ -103,11 +103,11 @@ priv fn query_of(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> Opti
 
 pub struct Refused { pub why: str }
 
-/// Admits these ids, and whoever brings the token. Without either that is nobody.
+/// Admits these ids, and whoever brings the token. Without either that is nobody. An empty token is none.
 pub layer Admission.Listed(ids: Vec<iroh.EndpointId>, token: Option<str>): Admission {
     fn admit(id: iroh.EndpointId, given: Option<str>, n: u64) fails { Refused } {
         if ids.contains(id) { return }
-        if token is .Some(t) && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
+        if token is .Some(t) && t != "" && given is .Some(g) && std.crypto.ct_eq(std.bytes.of_str(t), std.bytes.of_str(g)) { return }
         fail Refused { why: "not admitted to this relay" }
     }
 }
