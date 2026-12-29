@@ -42,7 +42,6 @@ Mended:
 - **A machine with 32 addresses or more** now names its public address to peers. Before, such connections could stay on the relay. We found this in 0.3.6 and haven't looked at older versions.
 - **biroh finds a direct path sooner if it opens only after some seconds.** A round that finds none is followed by one more after 5 seconds instead of 60. For a peer that can never be reached directly this costs a few more packets after each change.
 - **Only a change of your own network gives a peer its early rounds again.** Before, whoever runs your relay could bring that about too.
-- **An empty token in `Admission.Listed` lets nobody in.**
 
 Known: if the network changes and neither your app nor the machine notices, it can take 5 seconds until the connection is direct again. Meanwhile it goes over the relay, if there is one.
 

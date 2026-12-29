@@ -96,7 +96,7 @@ iroh's documentation has examples that run as tests, too. Those marked `no_run` 
 
 ## Relay server and client
 
-Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and no other. Our client speaks the second and the first, too, with a relay that the app names as old.
+Our relay speaks the third version of the relay protocol, `iroh-relay-v3`, and the older two only if `min_version` says so. Our client speaks the second and the first, too, with a relay that the app names as old.
 
 ### `iroh-relay/src/server.rs`
 
