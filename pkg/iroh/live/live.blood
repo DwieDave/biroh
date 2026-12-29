@@ -1493,9 +1493,13 @@ priv fn close_politely(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.B
         let i = s.end(at.raw)?
         s.ends[i].shut_door(std.sys.Clock.now())
         while s.ends[i].lines.len_linear() > 0 { s.ends[i].close_line(0, 0, "", std.sys.Clock.now()) }
+        s.ends[i].unmap(std.sys.Clock.now())
     }
     loop {
-        let left = std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].leaving.len_linear() }
+        let left = std.sync.Shared.with_mutex(state) { mut s =>
+            let i = s.end(at.raw)?
+            s.ends[i].leaving.len_linear() + s.ends[i].mapper.len_linear()
+        }
         if left == 0 || std.sys.Clock.now() >= end { break }
         // note: looks every 5 ms, so it waits that much too long at most.
         let _ = next_event(state, at, 5)?
