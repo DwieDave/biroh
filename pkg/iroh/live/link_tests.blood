@@ -88,7 +88,8 @@ test "a relay that lets us in and hangs up is dialled ever less often, until it 
             Link.take(mut l, [2u8], key, mut notes)?
             assert l.stage == .Ready
             now += held * SECOND
-            l.heard = now - QUIET_NS
+            // It was asked and did not answer.
+            l.doubt = .Asked { until: now }
             stepped(mut l, mut poller, key, now, mut notes)
             assert downs(notes) == ["the relay went silent"]
             pauses.push((l.due - now) / SECOND)

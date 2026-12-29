@@ -7,8 +7,11 @@ priv const SECOND: u64 = 1_000_000_000
 priv const LOGIN_NS: u64 = 10 * SECOND
 /// An address that is silent for this long makes way for the next one of that name.
 priv const NEXT_NS: u64 = 2 * SECOND
-/// The relay pings every 15 seconds; this long without a word means it is gone.
-priv const QUIET_NS: u64 = 45 * SECOND
+/// A relay that says nothing for so long is asked whether it is there, as in iroh.
+priv const PING_NS: u64 = 15 * SECOND
+/// And then has this long to answer. Iroh waits three times the last round trip and half a second at least, but a radio that stalls for
+/// that long must not cost us the connection.
+priv const PATIENCE_NS: u64 = 5 * SECOND
 /// Another endpoint with our key wants the relay as well. Each time it takes our place we wait twice as long, up
 /// to 64 seconds, and start over once we were there undisturbed for longer than that.
 priv const CALM_NS: u64 = 120 * SECOND
@@ -22,12 +25,10 @@ priv const BACKLOG: u64 = 1_048_576
 @derive(Copy, Eq)
 priv enum Stage { Waiting, Naming, Dialling, Upgrading, Ready }
 
-/// Since a change of network: `Asked` has pinged the relay, and waits until then for its answer.
+/// Whether the relay is still there. `New`: the network changed. `Asked` has pinged it, and waits until then for its answer.
 @derive(Copy, Eq)
 enum Doubt { None, New, Asked { until: u64 } }
 
-/// How long a relay may take for that, as in iroh.
-priv const PATIENCE_NS: u64 = 5 * SECOND
 /// The way to the relay began at an address that this machine no longer has.
 priv const MOVED: str = "our address on the way to the relay is gone"
 
@@ -330,8 +331,7 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
     if l.stage != .Ready && now >= l.due {
         fail l.blame(if l.stage == .Dialling { .Unreachable { detail: "timed out" } } else { .Silent }, Broken { why: "the relay does not answer" })
     }
-    if l.stage == .Ready && now >= l.heard + QUIET_NS { fail Broken { why: "the relay went silent" } }
-    if l.stage == .Ready && l.doubt != .None { l.make_sure(now)? }
+    if l.stage == .Ready && (l.doubt != .None || now >= l.heard + PING_NS) { l.make_sure(now)? }
     if l.stage == .Dialling {
         let .Some(fd) = l.fd else { return }
         if !l.ready { return }
@@ -415,13 +415,13 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.Clien
     }
 }
 
-/// The network is another. Whether the way to the relay still leads there shows only when somebody asks.
+/// The relay is silent, or the network is another. Whether the way still leads there shows only when somebody asks.
 priv fn Link.make_sure(mut l: Link, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { Broken } {
     if l.doubt is .Asked { until } {
-        if now >= until { fail Broken { why: "the relay no longer answers since the network changed" } }
+        if now >= until { fail Broken { why: "the relay went silent" } }
         return
     }
-    if l.fd is .Some(fd) && std.sys.Net.native_fd(fd) is .Some(_) && bquic.own_addr(fd) is .Some(at) {
+    if l.doubt == .New && l.fd is .Some(fd) && std.sys.Net.native_fd(fd) is .Some(_) && bquic.own_addr(fd) is .Some(at) {
         if is_gone(at) { fail Broken { why: MOVED.clone() } }
     }
     l.doubt = .Asked { until: now + PATIENCE_NS }
