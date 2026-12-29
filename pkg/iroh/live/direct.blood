@@ -303,7 +303,8 @@ fn End.heard_of(mut e: End, i: u64, now: u64) {
     e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, if e.may_be_early(i) { now } else { std.num.max(now, e.next_look(i)) })
 }
 
-priv fn End.may_be_early(e: End, i: u64) -> bool { e.lines[i].punch.early < EARLY_MOST && e.lines[i].punch.named <= NAMED_MOST }
+/// Only for an address that is new, so that the few there are do not go to a path that has just opened.
+priv fn End.may_be_early(e: End, i: u64) -> bool { e.lines[i].punch.early < EARLY_MOST && e.lines[i].punch.named > 0 && e.lines[i].punch.named <= NAMED_MOST }
 
 /// The same as `punch_tick` with a peer that can have several paths at once: QUIC itself looks for direct ones, with the
 /// frames that iroh has for it, and the relay stays as a backup.

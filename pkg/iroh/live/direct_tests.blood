@@ -803,6 +803,11 @@ priv fn asked_at_once(mut a: End, mut b: End) -> bool
 {
     let count: u64 = 50
     far_apart(mut a, mut b, mut count)?
+    // What else makes us look, as a path that has just opened, leaves the early rounds to addresses.
+    for _ in 0..EARLY_MOST + 1 {
+        a.lines[0].punch.at = 0
+        alone(mut a, 1, mut count)?
+    }
     let under_way = a.lines[0].punch.begun is .Some(_) && Strangers.count() == 0
     b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(20_000))?
     alone(mut b, 1, mut count)?
