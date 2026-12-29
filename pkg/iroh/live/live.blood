@@ -134,10 +134,10 @@ linear struct End {
     survey: Survey,
     /// From `trust_only`, for https and for discovery, or none: then the system's roots count.
     trusted: Vec<bquic.ClientTlsCtx>,
-    lookup: Option<iroh.Lookup>,
-    told: Told,
+    servers: Vec<Server>,
+    finder: Finder,
     seeks: Vec<Seek>,
-    questions: Vec<Question>,
+    talks: Vec<Talk>,
     home: u64,
     /// The last link's number.
     linked: u64,
@@ -176,6 +176,7 @@ linear struct End {
     port_rules: Option<iroh.portmap.Rules>,
     mapper: Vec<iroh.portmap.Mapper>,
     resets: bquic.Resets,
+    door: Door,
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
     burst: Vec<bquic.Burst>,
@@ -265,13 +266,13 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let external = iroh.externals(config.external)?
     let trusted: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     errdefer distrust(move trusted)
-    if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY] { trusted.push_linear(trust_only(pem, alpn)?) } }
+    if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY, DOT] { trusted.push_linear(trust_only(pem, alpn)?) } }
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
     let ours = config.relays.clone()
     if config.relay is .Some(r) { ours = [r.clone()] }
-    if config.lookup is .Some(l) { check_lookup(l)? }
+    let servers = servers_of(config)?
     let only: Option<iroh.Relay> = if ours.len() == 1 { .Some(ours[0].clone()) } else { .None }
     let links = links_to(only)?
     errdefer drop_unopened(move links)
@@ -299,9 +300,9 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0),
+        raw, external, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -326,6 +327,7 @@ fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { bquic.native.Na
     e.mirror = .Some((url.name(), port))
     // note: behind a proxy the link never asks for this name, so it is asked for once, here.
     if r.proxy is .Some(p) && p.host != url.name() { e.events.push(.LookUp { host: url.name() }) }
+    e.claim_names()
     // A link that is there already, because a peer is on this relay, does not ask again.
     let known: Vec<str> = []
     for l in e.links.view_linear() { if l.proxy is .None && !l.is_page && l.url.name() == url.name() { for at in l.homes { known.push(at.ip().text()) } } }
@@ -402,7 +404,7 @@ fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.s
     e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet)
 }
 
-priv fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
     match route {
         .Direct(to) => { return send_udp(mut e, to, packet) },
         .Relayed => if e.link(via) is .Some(k) && peer is .Some(id) {
@@ -689,6 +691,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         return
     }
     if e.leaving.view_linear().find_index({ l => l.cids.contains(head.dcid) }) is .Some(k) { return e.say_again(k, packet, from, near, far, now) }
+    if e.at_door(packet, head, from, via, near, far, mut count, now) { return }
     if head.kind is .Short { return e.answer_lost(packet, from, via, far, now) }
     if !(head.kind is .Initial) || head.version != bquic.VERSION_1 || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     count += 1
@@ -750,7 +753,7 @@ priv fn is_one_host(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
     a.ip() == b.ip()
 }
 
-fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, proven: bool, raw: u64, now: u64)
+fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, proven: bool, raw: u64, now: u64, mail_most: Option<u64> = .None)
     needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
     let made = try punch_new(true)
@@ -758,7 +761,7 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
     e.make_room(from.is_some())
     e.lines.push_linear(Line {
         raw, quic: move c, peer: from, route: if from == .None { .Direct(far) } else { .Relayed }, via, near, incoming: true, proven, up: false, alpn: "",
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch, mail_most: e.transport.datagram_receive_buffer,
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch, mail_most: mail_most ?? e.transport.datagram_receive_buffer,
     })
     e.after(e.lines.len_linear() - 1, .None, now)
 }
@@ -816,6 +819,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 e.lines[i].up = true
                 if !e.lines[i].incoming { e.lines[i].punch.at = now }
                 if e.lines[i].incoming { e.counts.accepted += 1 }
+                if e.lines[i].incoming { e.give_tokens(i, now) }
                 e.count_direct(i)
                 let alpn = e.lines[i].quic.negotiated_alpn() ?? ""
                 let post_quantum = e.lines[i].quic.negotiated_group() == .Some("X25519MLKEM768")
@@ -985,6 +989,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
     e.end_plans()
     e.end_leaving(now)
     e.end_ended(now)
+    e.end_knocks(now)
     let i: u64 = 0
     while i < e.lines.len_linear() {
         let raw = e.lines[i].raw
@@ -1056,6 +1061,7 @@ priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, n
         let via = e.links[k].raw
         for note in notes { e.take_note(note, via, mut count, now) }
     }
+    e.claim_names()
 }
 
 /// What link `via` has to tell.
@@ -1117,6 +1123,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for l in e.lost { next = std.num.min(next, l.at) }
     next = std.num.min(next, e.watch.at)
     for m in e.mapper.view_linear() { next = std.num.min(next, m.due(now)) }
+    next = std.num.min(next, e.door.due())
     next = std.num.min(next, e.lookup_due())
     if e.ours.len() > 1 { next = std.num.min(next, e.survey.due) }
     if next > now { next - now } else { 0 }
@@ -1137,7 +1144,7 @@ priv enum Turn {
 /// The wait found something at these sockets. Tells the links among them.
 priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
     if ready.any({ r => r.token.raw == 1 }) { e.calls += 1 }
-    for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } }
+    for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } else if r.token.raw >= iroh.OURS { e.wake_talk(r.token.raw - iroh.OURS) } }
 }
 
 /// The oldest event, if there is one.
@@ -1288,19 +1295,17 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { b
 }
 
 priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+    e.shut_door(now)
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, questions, trusted, mapper, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, .. } = move e
     key.wipe()
     tls.close()
     distrust(move trusted)
     // The ports first: whoever closes to bind anew wants the same ones, and need not wait for a relay.
     drop_socks(move socks)
     std.Vec.drain_with(move mapper) { move m => m.close() }
-    std.Vec.drain_with(move questions) { move q =>
-        let Question { fd, .. } = move q
-        std.sys.Net.close_quiet(move fd)
-    }
+    drop_talks(move talks)
     std.Vec.drain_with(move owns) { move o =>
         let Own { fd, .. } = move o
         std.Vec.drain_with(move fd) { move x => std.sys.Net.close_quiet(move x) }
@@ -1487,6 +1492,7 @@ priv fn close_politely(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.B
     let end = std.sys.Clock.now() + std.num.min(ms, 60_000) * MILLI
     std.sync.Shared.with_mutex(state) { mut s =>
         let i = s.end(at.raw)?
+        s.ends[i].shut_door(std.sys.Clock.now())
         while s.ends[i].lines.len_linear() > 0 { s.ends[i].close_line(0, 0, "", std.sys.Clock.now()) }
     }
     loop {
@@ -1548,6 +1554,11 @@ priv fn State.add_address(mut s: State, conn: iroh.Conn, addr: iroh.EndpointAddr
         }
     }
     fail iroh.Error.NotOpen
+}
+
+priv fn State.answer_knock(mut s: State, at: iroh.Binding, knock: iroh.Knock, answer: iroh.Answer) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
+    let i = s.end(at.raw)?
+    s.ends[i].answer_knock(knock, answer, std.sys.Clock.now())?
 }
 
 priv fn State.read_qlog(mut s: State, conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } {
@@ -1704,6 +1715,10 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn work(at: iroh.Binding, mut poller: std.sys.Poller, mut events: Vec<iroh.Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { iroh.Error } {
         work_for(state, at, mut poller, mut events, mut ready, timeout_ns)?
     }
+    fn set_lookups(at: iroh.Binding, lookups: Vec<iroh.Lookup>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_lookups(lookups)? } }
+    fn known(at: iroh.Binding, addr: iroh.EndpointAddr, source: str) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].known(addr, source)? } }
+    fn set_published(at: iroh.Binding, url: str, addr: Option<iroh.EndpointAddr>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_published(url, addr)? } }
+    fn set_about(at: iroh.Binding, about: Option<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_about(about)? } }
     fn found(at: iroh.Binding, host: str, addrs: Vec<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.found(at, host, addrs)? } }
     fn connect(at: iroh.Binding, to: iroh.EndpointAddr, alpn: str) -> iroh.Conn fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.connect(at, to, alpn)? } }
     fn frames(conn: iroh.Conn) -> Vec<iroh.FrameCount> fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s =>
@@ -1717,6 +1732,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn connect_with(at: iroh.Binding, to: iroh.EndpointAddr, how: iroh.Dial) -> iroh.Conn fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.connect_with(at, to, how)? } }
     fn add_external(at: iroh.Binding, addr: std.sys.SocketAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_external(addr, true)? } }
     fn remove_external(at: iroh.Binding, addr: std.sys.SocketAddr) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_external(addr, false)? } }
+    fn answer_knock(at: iroh.Binding, knock: iroh.Knock, answer: iroh.Answer) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.answer_knock(at, knock, answer)? } }
     fn trust(conn: iroh.Conn) { std.sync.Shared.with_mutex(state) { mut s => s.trust(conn) ?? () } }
     fn network_changed(at: iroh.Binding) { std.sync.Shared.with_mutex(state) { mut s => s.network_changed(at) } }
     fn close_conn(conn: iroh.Conn, code: u64, reason: str) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.close_conn(conn, code, reason)? } }

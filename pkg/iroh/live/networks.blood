@@ -144,10 +144,10 @@ priv const SLEPT_NS: i64 = 7_500_000_000
 
 /// Where the machine is: its IPv4 addresses, and from which address it would send to somebody far away.
 @derive(Eq)
-priv struct Here { v4: Vec<u32>, out_v4: Option<std.sys.IpAddr>, out_v6: Option<std.sys.IpAddr> }
+priv struct Whereabouts { v4: Vec<u32>, out_v4: Option<std.sys.IpAddr>, out_v6: Option<std.sys.IpAddr> }
 
 /// `v6` is our IPv6 address, asked for at `bind` and whenever the network changes. `had` is where it was at the last look, `next` where it seems to be now, and `ahead` how far the wall clock is before the other.
-struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Here> = .None, next: Option<Here> = .None, ahead: i64 = 0 }
+struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, ahead: i64 = 0 }
 
 /// From which address of ours the system would send to `far`. Nothing is sent.
 priv fn way_out(far: std.sys.SocketAddr) -> Option<std.sys.IpAddr> needs { bquic.native.Native, std.sys.Net } {
@@ -180,7 +180,7 @@ fn is_loopback(a: std.sys.SocketAddr) -> bool {
 priv const FAR_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
 priv const FAR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 
-priv fn here() -> Here needs { bquic.native.Native, std.sys.Net } {
+priv fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
     let v4: Vec<u32> = []
     for ip in std.sys.Net.local_addrs() ?? [] {
         let b = ip.octets()
@@ -188,7 +188,7 @@ priv fn here() -> Here needs { bquic.native.Native, std.sys.Net } {
         if b[0] != 127 && !(b[0] == 169 && b[1] == 254) { v4.push(ip.bits()) }
     }
     v4.sort()
-    Here { v4, out_v4: way_out(std.sys.SocketAddr.v4(FAR_V4, 9)), out_v6: way_out(std.sys.SocketAddr.v6(FAR_V6, 9)) }
+    Whereabouts { v4, out_v4: way_out(std.sys.SocketAddr.v4(FAR_V4, 9)), out_v6: way_out(std.sys.SocketAddr.v6(FAR_V6, 9)) }
 }
 
 /// Looks whether the machine is on another network or has slept, and does what the app would with `network_changed`.

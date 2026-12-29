@@ -271,3 +271,115 @@ test "an app hears once that a stream has something, until it has heard it" {
         assert Endpoint.next(b, 0)? == .Some(.Readable { stream })
     }
 }
+
+/// Finds others by what the app says.
+priv fn seeking() -> Config {
+    let c = listening()
+    c.own_lookup = true
+    c
+}
+
+test "an app that looks up peers itself is asked, and its answer connects" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, seeking())?, bound(2, listening())?)
+        let there = Endpoint.address(b)?
+        let conn = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
+        assert Endpoint.next(a, 0)? == .Some(.Seek { peer: there.id }) && Endpoint.next(a, 0)? == .None
+        assert (try Endpoint.open(conn)) == .Err(.NotOpen) && Endpoint.counters(a)?.failed == 0
+        Endpoint.known(a, there, "mdns")?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: c, .. }) && c == conn
+        assert Endpoint.peer(a, there.id)? is .Some(p) && p.addresses.any({ x => x.direct == .Some(there.direct[0]) && x.source == "mdns" })
+        // What is known now needs no question.
+        let _ = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
+
+        // Nobody knows it, and a dial that is given up hears nothing more.
+        Endpoint.known(a, EndpointAddr { id: there.id }, "mdns")?
+        let lost = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Seek { .. })
+        Endpoint.known(a, EndpointAddr { id: there.id }, "mdns")?
+        assert Endpoint.next(a, 0)? == .Some(.Closed { conn: lost, why: .Lost { why: "no address for it: nobody knows where it is" } })
+        let gone = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Seek { .. })
+        Endpoint.close_conn(gone, 0, "")?
+        Endpoint.known(a, there, "mdns")?
+        assert Endpoint.next(a, 0)? == .None
+        assert (try Endpoint.known(a, EndpointAddr { id: there.id, relay: .Some("nonsense") }, "x")) is .Err(.Invalid { .. })
+    }
+}
+
+test "lookup servers can be changed, and give away a text" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (one, two): (Lookup, Lookup) = (Lookup { url: "https://one.example/", direct: true }, Lookup { url: "https://two.example/", direct: true })
+        let here = listening()
+        here.lookups = [one.clone(), two.clone()]
+        let (a, b) = (bound(1, here)?, bound(2, listening())?)
+        let id = Endpoint.address(b)?.id
+        Endpoint.set_lookups(b, [two.clone()])?
+        Endpoint.set_about(b, .Some("a=b"))?
+        let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
+        assert Endpoint.peer(a, id)? is .Some(p) && p.about == .Some("a=b") && p.addresses[0].source == "https://two.example/"
+        // Without one in common nobody is found.
+        Endpoint.set_lookups(b, [])?
+        let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Closed { .. })
+        assert (try Endpoint.set_about(b, .Some(std.text.repeat("x", 246)))) is .Err(.Invalid { .. })
+        assert (try Endpoint.set_lookups(b, [one.clone(), one.clone()])) is .Err(.Invalid { .. }) && (try Endpoint.set_lookups(b, [Lookup { url: "x" }])) is .Err(.Invalid { .. })
+        here.about = .Some(std.text.repeat("x", 246))
+        assert (try bound(3, here)) is .Err(.Invalid { .. })
+    }
+}
+
+/// Whether `a`, who knows no more than its id, gets to `peer` now.
+priv fn finds(a: Binding, peer: EndpointId) -> bool needs { Endpoint } fails { Error } {
+    let _ = Endpoint.connect(a, EndpointAddr { id: peer }, ALPN)?
+    Endpoint.next(a, 0)? is .Some(.Connected { .. })
+}
+
+test "an app chooses what a lookup server says of it" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let one: Lookup = Lookup { url: "https://one.example/", direct: true }
+        let here = listening()
+        here.lookups = [one.clone()]
+        let a = bound(1, here)?
+        here.lookups = [Lookup { url: one.url.clone(), publish: false }]
+        let b = bound(2, here)?
+        let there = Endpoint.address(b)?
+        assert !finds(a, there.id)?
+        Endpoint.set_published(b, one.url, .Some(there.clone()))?
+        assert finds(a, there.id)?
+        // It is kept as long as the server is, and no address takes it back.
+        Endpoint.set_lookups(b, [one.clone()])?
+        Endpoint.set_published(b, one.url, .Some(EndpointAddr { id: there.id }))?
+        assert !finds(a, there.id)?
+        Endpoint.set_lookups(b, [Lookup { url: one.url.clone(), publish: false }])?
+        assert !finds(a, there.id)?
+        Endpoint.set_lookups(b, [])?
+        Endpoint.set_lookups(b, [one.clone()])?
+        assert finds(a, there.id)?
+        Endpoint.set_published(b, one.url, .Some(EndpointAddr { id: there.id }))?
+        Endpoint.set_published(b, one.url, .None)?
+        assert finds(a, there.id)?
+        for bad in [EndpointAddr { id: Endpoint.address(a)?.id }, EndpointAddr { id: there.id, relay: .Some("nonsense") }, EndpointAddr { id: there.id, more_relays: ["nonsense"] }] {
+            assert (try Endpoint.set_published(b, one.url, .Some(bad.clone()))) is .Err(.Invalid { .. })
+        }
+        assert (try Endpoint.set_published(b, "https://two.example/", .Some(there.clone()))) is .Err(.Invalid { .. })
+    }
+}
+
+test "only IP addresses, or only the relay, may be said, but nothing at all is no choice" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let config = relayed("https://relay.example/")
+        config.lookup = .Some(Lookup { url: "https://one.example/", relay: false })
+        assert (try bound(2, config)) is .Err(.Invalid { .. })
+        config.lookup = .Some(Lookup { url: "https://one.example/", relay: false, publish: false })
+        let a = bound(1, config)?
+        config.lookup = .Some(Lookup { url: "https://one.example/", relay: false, direct: true })
+        config.listen = [std.sys.SocketAddr.localhost(0)]
+        let b = bound(2, config)?
+        let id = Endpoint.address(b)?.id
+        let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
+        assert Endpoint.peer(a, id)? is .Some(p) && !p.addresses.is_empty() && !p.addresses.any({ x => x.relay is .Some(_) && x.source != "" })
+    }
+}

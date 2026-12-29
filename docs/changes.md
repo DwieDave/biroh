@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.5
+
+bquic is v0.3.4 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
+
+- **On a Mac or an iPhone, your whole app could end when biroh sent on a socket that had been shut down.** It concerned the sockets that bquic opens for direct connections over IPv4, in every version since biroh has had them. Now only that send fails. We made it happen on a Mac by shutting the socket down ourselves, and don't know whether a system ever does so to a running app. Take this version for an app on a phone, where the system takes sockets away from apps that sleep.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.4/docs/changes.md).
+
 ## 0.3.4
 
 bquic is v0.3.3 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.

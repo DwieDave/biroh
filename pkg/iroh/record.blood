@@ -1,5 +1,6 @@
 /// How endpoints are found by their id: a record that says where one is, signed by its key, in the form that pkarr
-/// servers and iroh have. The record is a DNS packet, and name servers give out the same entries unsigned.
+/// servers and iroh have. The record is a DNS packet, and name servers give out the same entries unsigned. And a book of what
+/// is known of peers so far.
 /// Pure: whoever owns the socket sends and asks.
 namespace iroh
 
@@ -8,13 +9,73 @@ pub const RECORD_MAX: u64 = 1_000
 /// How long others may remember it, in seconds.
 priv const TTL: u32 = 30
 priv const TXT: u16 = 16
+priv const CNAME: u16 = 5
+/// So many names that only stand for another are followed.
+priv const MAX_ALIASES: u64 = 8
+/// The longest text of an endpoint's own in a record, as in iroh. With its key it fills one piece of 255 bytes.
+pub const ABOUT_MAX: u64 = 245
+priv const ABOUT: str = "user-data="
 /// The question may be answered with this much over UDP.
 priv const ANSWER_MAX: u16 = 1_232
 
 /// The name of an endpoint's entries, before the server's own domain.
 pub fn EndpointId.dns_name(id: EndpointId) -> str { "_iroh.${id.to_z32()}" }
 
+/// What `bind` and `set_about` refuse, on every layer.
+pub fn check_about(about: Option<str>) fails { Error } { if about is .Some(text) && text.len() > ABOUT_MAX { fail .Invalid { why: "about has at most $ABOUT_MAX bytes" } } }
+
+/// What `bind` and `set_lookups` refuse, on every layer.
+pub fn check_lookups(all: Vec<Lookup>) fails { Error } {
+    for i in 0..all.len() {
+        let l = all[i].clone()
+        let _ = (Relay { url: l.url.clone(), ca_sha256: l.ca_sha256, proxy: l.proxy.clone() }).check()?
+        if l.dns is .Some(domain) && (try push_name(mut std.bytes.Bytes.new(), bare("_iroh.${std.text.repeat("x", 52)}.$domain"))).is_err() { fail .Invalid { why: "no name server can have the domain $domain" } }
+        if l.publish && !l.relay && !l.direct { fail .Invalid { why: "the lookup server ${l.url} is told neither a relay nor IP addresses" } }
+        // What each says is told apart by its URL.
+        for k in 0..i { if all[k].url == l.url { fail .Invalid { why: "the lookup server ${l.url} is there twice" } } }
+    }
+}
+
+/// What `set_published` refuses, on every layer. `id`: ours.
+pub fn check_published(id: EndpointId, addr: Option<EndpointAddr>) fails { Error } {
+    let .Some(a) = addr else { return }
+    if a.id != id { fail .Invalid { why: "that is the address of another endpoint" } }
+    if a.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
+    for url in a.more_relays { let _ = RelayUrl.parse(url)? }
+}
+
+/// What a lookup server says of an endpoint whose address is `addr`.
+pub fn Lookup.pick(l: Lookup, addr: EndpointAddr) -> EndpointAddr {
+    EndpointAddr { id: addr.id, relay: if l.relay { addr.relay.clone() } else { .None }, direct: if l.direct { addr.direct.clone() } else { [] } }
+}
+
+/// What `bind` refuses, on every layer.
+pub fn check_name_servers(all: Vec<NameServer>) fails { Error } {
+    for s in all {
+        if s is .Tls { name, .. } && (name == "" || (try push_name(mut std.bytes.Bytes.new(), name)).is_err()) { fail .Invalid { why: "no name server is called '$name'" } }
+        if s is .Https { url } && !RelayUrl.parse(url)?.tls { fail .Invalid { why: "a name server's URL has to begin with https: $url" } }
+    }
+}
+
+/// The servers a config names.
+pub fn Config.all_lookups(c: Config) -> Vec<Lookup> {
+    let all: Vec<Lookup> = []
+    if c.lookup is .Some(l) { all.push(l.clone()) }
+    for l in c.lookups { all.push(l.clone()) }
+    all
+}
+
+/// What a name server is asked for.
+@derive(Copy, Eq, Show)
+pub enum DnsKind { Text, V4, V6 }
+
+fn DnsKind.code(k: DnsKind) -> u16 { match k { .Text => TXT, .V4 => 1, .V6 => 28 } }
+
+/// Without the dot that a name may end with.
+priv fn bare(name: str) -> str { if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name.clone() } }
+
 priv fn push_name(mut out: std.bytes.Bytes, name: str) fails { std.Malformed } {
+    if name.len() > 253 { fail std.Malformed { at: 253 } }
     for label in name.split(".") {
         if label.is_empty() || label.len() > 63 { fail std.Malformed { at: 0 } }
         out.push_byte(label.len().to_u8())
@@ -23,8 +84,11 @@ priv fn push_name(mut out: std.bytes.Bytes, name: str) fails { std.Malformed } {
     out.push_byte(0)
 }
 
+/// Where the first name in a packet without a question is. The others point there, as in iroh's records, or a third as many entries would fit.
+priv const FIRST_NAME: u64 = 12
+
 priv fn push_txt(mut out: std.bytes.Bytes, name: str, text: str) fails { std.Malformed } {
-    push_name(mut out, name)?
+    if out.len() == FIRST_NAME { push_name(mut out, name)? } else { out.push_u16_be(0xc000 | FIRST_NAME.to_u16()) }
     out.push_u16_be(TXT)
     out.push_u16_be(1)
     out.push_u32_be(TTL)
@@ -48,11 +112,13 @@ priv fn signed_text(micros: u64, packet: [u8]) -> std.bytes.Bytes {
 }
 
 /// What a pkarr server takes and gives for `addr`, whose id is that of `key`. `micros`: microseconds since 1970, more than
-/// in the last record. Fails when it does not all fit.
-pub fn push_record(mut out: std.bytes.Bytes, key: SecretKey, addr: EndpointAddr, micros: u64) fails { std.Malformed } {
+/// in the last record. Anyone who knows the id can read `about`. Fails when it does not all fit.
+pub fn push_record(mut out: std.bytes.Bytes, key: SecretKey, addr: EndpointAddr, micros: u64, about: Option<str> = .None) fails { std.Malformed } {
     let entries: Vec<str> = []
     if addr.relay is .Some(url) { entries.push("relay=$url") }
+    for url in addr.more_relays { entries.push("relay=$url") }
     for a in addr.direct { entries.push("addr=${a.text()}") }
+    if about is .Some(text) { entries.push("$ABOUT$text") }
     let packet = std.bytes.Bytes.new()
     // An answer nobody asked for: no id, no question.
     packet.push_u16_be(0)
@@ -68,39 +134,61 @@ pub fn push_record(mut out: std.bytes.Bytes, key: SecretKey, addr: EndpointAddr,
     out.push_bytes(packet.view_of())
 }
 
+/// What a signed record says.
+@derive(Eq, Show)
+pub struct Record {
+    pub addr: EndpointAddr
+    pub about: Option<str> = .None
+    /// When it was made, in microseconds since 1970 by its maker's clock.
+    pub micros: u64 = 0
+}
+
 /// Where `id` is, by its own word: fails unless its key signed this.
-pub fn read_record(id: EndpointId, record: [u8]) -> EndpointAddr fails { std.Malformed } {
+pub fn read_record(id: EndpointId, record: [u8]) -> EndpointAddr fails { std.Malformed } { read_signed(id, record)?.addr }
+
+/// All that `id` says of itself: fails unless its key signed this.
+pub fn read_signed(id: EndpointId, record: [u8]) -> Record fails { std.Malformed } {
     if record.len() < 72 || record.len() > 72 + RECORD_MAX { fail std.Malformed { at: 0 } }
     let packet = record[72..record.len()]
-    if !id.verify(signed_text(std.bytes.load_u64_be(record, 64), packet).view_of(), record[0..64]) { fail std.Malformed { at: 0 } }
-    addr_of(id, read_entries(packet, id.dns_name())?)
+    let micros = std.bytes.load_u64_be(record, 64)
+    if !id.verify(signed_text(micros, packet).view_of(), record[0..64]) { fail std.Malformed { at: 0 } }
+    let entries = read_entries(packet, id.dns_name(), .Text)?
+    Record { addr: addr_of(id, entries), about: about_of(entries), micros }
+}
+
+/// The endpoint's own text among the entries. One that is too long is none, as for iroh.
+pub fn about_of(entries: Vec<str>) -> Option<str> {
+    for e in entries { if e.starts_with(ABOUT) { return if e.len() > ABOUT.len() + ABOUT_MAX { .None } else { .Some(e[ABOUT.len()..e.len()].clone()) } } }
+    .None
 }
 
 /// What the entries say. What this version does not know is left out.
 pub fn addr_of(id: EndpointId, entries: Vec<str>) -> EndpointAddr {
     let addr = EndpointAddr { id }
     for e in entries {
-        if e.starts_with("relay=") && addr.relay == .None {
+        if e.starts_with("relay=") {
             let url = e[6..e.len()].clone()
-            if (try RelayUrl.parse(url)).is_ok() { addr.relay = .Some(url) }
+            if (try RelayUrl.parse(url)).is_ok() { if addr.relay == .None { addr.relay = .Some(url) } else { addr.more_relays.push(url) } }
         }
         if e.starts_with("addr=") && (try std.sys.SocketAddr.parse(e[5..e.len()])) is .Ok(a) { addr.direct.push(a) }
     }
     addr
 }
 
-/// Asks a name server for the text entries of `name`. `number` is random, and comes back with the answer.
-pub fn push_question(mut out: std.bytes.Bytes, number: u16, name: str) fails { std.Malformed } {
+/// Asks a name server for `name`. `number` is random, and comes back with the answer. `roomy`: says how long an answer
+/// we take, which some old servers do not understand.
+pub fn push_question(mut out: std.bytes.Bytes, number: u16, name: str, kind: DnsKind, roomy: bool = true) fails { std.Malformed } {
     out.push_u16_be(number)
     // It shall ask others if it does not know.
     out.push_u16_be(0x0100)
     out.push_u16_be(1)
     out.push_u32_be(0)
+    out.push_u16_be(if roomy { 1 } else { 0 })
+    push_name(mut out, bare(name))?
+    out.push_u16_be(kind.code())
     out.push_u16_be(1)
-    push_name(mut out, name)?
-    out.push_u16_be(TXT)
-    out.push_u16_be(1)
-    // The room we have for the answer (RFC 6891).
+    if !roomy { return }
+    // RFC 6891.
     out.push_byte(0)
     out.push_u16_be(41)
     out.push_u16_be(ANSWER_MAX)
@@ -108,20 +196,44 @@ pub fn push_question(mut out: std.bytes.Bytes, number: u16, name: str) fails { s
     out.push_u16_be(0)
 }
 
-/// The entries in the answer to `push_question`. None when the packet is not that, was cut, or the server could not
-/// tell; empty when there are none.
-pub fn read_answer(packet: [u8], number: u16, name: str) -> Option<Vec<str>> {
-    if packet.len() < 12 || std.bytes.load_u16_be(packet, 0) != number { return .None }
-    let flags = std.bytes.load_u16_be(packet, 2)
-    if flags & 0x8000 == 0 || flags & 0x0200 != 0 { return .None }
-    // No such name.
-    if flags & 15 == 3 { return .Some([]) }
-    if flags & 15 != 0 { return .None }
-    (try read_entries(packet, name)).ok()
+/// What a packet from a name server is to somebody who asked.
+@derive(Eq, Show)
+pub enum DnsAnswer {
+    /// Not the answer to this question, or nonsense.
+    Other,
+    /// It did not fit. Over TCP it does.
+    Cut,
+    /// The server could not tell. 1: it did not understand the question.
+    Failed { code: u8 },
+    /// The texts, or the addresses as text. None when there is no such name, or nothing of that kind under it.
+    Found(Vec<str>),
 }
 
-/// The text entries of `name` in a DNS packet.
-priv fn read_entries(packet: [u8], name: str) -> Vec<str> fails { std.Malformed } {
+/// What `packet` says to `push_question`.
+pub fn read_answer(packet: [u8], number: u16, asked: str, kind: DnsKind) -> DnsAnswer {
+    let name = bare(asked)
+    if packet.len() < 12 || std.bytes.load_u16_be(packet, 0) != number { return .Other }
+    let flags = std.bytes.load_u16_be(packet, 2)
+    if flags & 0x8000 == 0 { return .Other }
+    let code = (flags & 15).to_u8()
+    // Whoever did not understand the question may leave it out.
+    if std.bytes.load_u16_be(packet, 4) == 0 && code != 0 && code != 3 { return .Failed { code } }
+    if !(try is_about(packet, name, kind)).unwrap_or(false) { return .Other }
+    if flags & 0x0200 != 0 { return .Cut }
+    if code == 3 { return .Found([]) }
+    if code != 0 { return .Failed { code } }
+    match try read_entries(packet, name, kind) { .Ok(found) => .Found(found), .Err(_) => .Other }
+}
+
+/// Whether the packet's question is the one for `name`.
+priv fn is_about(packet: [u8], name: str, kind: DnsKind) -> bool fails { std.Malformed } {
+    let at: u64 = 12
+    if std.bytes.load_u16_be(packet, 4) != 1 || !std.text.eq_ignore_ascii_case(read_name(packet, mut at)?, name) || at + 4 > packet.len() { return false }
+    std.bytes.load_u16_be(packet, at) == kind.code() && std.bytes.load_u16_be(packet, at + 2) == 1
+}
+
+/// The entries of `name` in a DNS packet, or of the name that it stands for.
+priv fn read_entries(packet: [u8], name: str, kind: DnsKind) -> Vec<str> fails { std.Malformed } {
     let cut = std.Malformed { at: packet.len() }
     if packet.len() < 12 { fail cut }
     let at: u64 = 12
@@ -129,28 +241,56 @@ priv fn read_entries(packet: [u8], name: str) -> Vec<str> fails { std.Malformed 
         let _ = read_name(packet, mut at)?
         at += 4
     }
-    let found: Vec<str> = []
+    let found: Vec<(str, str)> = []
+    let aliases: Vec<(str, str)> = []
     for _ in 0..std.bytes.load_u16_be(packet, 6) {
         let owner = read_name(packet, mut at)?
         if at + 10 > packet.len() { fail cut }
-        let (kind, len) = (std.bytes.load_u16_be(packet, at), std.bytes.load_u16_be(packet, at + 8).to_u64())
+        let (what, class, len) = (std.bytes.load_u16_be(packet, at), std.bytes.load_u16_be(packet, at + 2), std.bytes.load_u16_be(packet, at + 8).to_u64())
         at += 10
         if at + len > packet.len() { fail cut }
-        if kind == TXT && std.text.eq_ignore_ascii_case(owner, name) {
-            let text = std.bytes.Bytes.new()
-            let end = at + len
+        if class == 1 && what == kind.code() { found.push((owner, read_data(packet[at..at + len], kind)?)) } else if class == 1 && what == CNAME {
             let k = at
-            while k < end {
-                let next = k + 1 + packet[k].to_u64()
-                if next > end { fail cut }
-                text.push_bytes(packet[k + 1..next])
-                k = next
-            }
-            found.push(text.to_str()?)
+            aliases.push((owner, read_name(packet, mut k)?))
         }
         at += len
     }
-    found
+    let real = name.clone()
+    for _ in 0..MAX_ALIASES {
+        let mine = found.filter({ f => std.text.eq_ignore_ascii_case(f.0, real) })
+        if !mine.is_empty() { return mine.map({ f => f.1.clone() }) }
+        let .Some(k) = aliases.find_index({ a => std.text.eq_ignore_ascii_case(a.0, real) }) else { break }
+        real = aliases[k].1.clone()
+    }
+    []
+}
+
+/// What one entry says.
+priv fn read_data(data: [u8], kind: DnsKind) -> str fails { std.Malformed } {
+    let cut = std.Malformed { at: data.len() }
+    match kind {
+        .V4 => {
+            if data.len() != 4 { fail cut }
+            std.sys.Ipv4Addr.from_octets([data[0], data[1], data[2], data[3]]).text()
+        },
+        .V6 => {
+            if data.len() != 16 { fail cut }
+            let ip: [u8; 16] = [0u8; 16]
+            for i in 0..16 { ip[i] = data[i] }
+            std.sys.Ipv6Addr.from_octets(ip).text()
+        },
+        .Text => {
+            let text = std.bytes.Bytes.new()
+            let k: u64 = 0
+            while k < data.len() {
+                let next = k + 1 + data[k].to_u64()
+                if next > data.len() { fail cut }
+                text.push_bytes(data[k + 1..next])
+                k = next
+            }
+            text.to_str()?
+        },
+    }
 }
 
 /// The name at `at`, without a dot at its end. `at` goes behind it.
@@ -175,6 +315,8 @@ priv fn read_name(packet: [u8], mut at: u64) -> str fails { std.Malformed } {
             return name.to_str()?
         }
         if !name.is_empty() { name.push_byte('.') }
+        // No name is longer. Many entries that point to one long name would fill the memory with copies of it.
+        if name.len() + len > 253 { fail cut }
         name.push_bytes(packet[k + 1..k + 1 + len])
         k += 1 + len
     }
@@ -191,3 +333,117 @@ pub fn name_servers(text: str) -> Vec<std.sys.SocketAddr> {
     }
     found
 }
+
+/// So many peers are in a book.
+priv const MOST_PEERS: u64 = 1_024
+/// And so many addresses of each.
+priv const MOST_PLACES: u64 = 16
+
+/// What is known of one peer, what was said last at the end.
+priv struct Page { id: EndpointId, places: Vec<PeerAddress> = [], about: Option<str> = .None, micros: u64 = 0 }
+
+/// Where peers are, and who said so. Full, it forgets whom nobody has named for longest.
+// note: looks through all of them, 1,024 at most. A map when a book gets larger.
+pub struct Book { priv pages: Vec<Page> = [] }
+
+pub fn Book.new() -> Book { Book {} }
+
+pub fn Book.len(b: Book) -> u64 { b.pages.len() }
+
+priv fn Book.find(b: Book, id: EndpointId) -> Option<u64> { b.pages.find_index({ p => p.id == id }) }
+
+/// The peer's page, which is the last one now.
+priv fn Book.open(mut b: Book, id: EndpointId) -> u64 {
+    let page = Page { id }
+    if b.find(id) is .Some(k) { page = b.pages.try_remove(k) ?? page } else if b.pages.len() == MOST_PEERS { let _ = b.pages.try_remove(0) }
+    b.pages.push(move page)
+    b.pages.len() - 1
+}
+
+/// Puts these addresses beside those that are known.
+pub fn Book.add(mut b: Book, addr: EndpointAddr, source: str) {
+    let k = b.open(addr.id)
+    // From the back, so that the first of them comes first again.
+    let all: Vec<PeerAddress> = []
+    if addr.relay is .Some(url) { all.push(PeerAddress { direct: .None, relay: .Some(spelled(url)), in_use: false, source: source.clone() }) }
+    let i = addr.direct.len()
+    while i > 0 {
+        i -= 1
+        all.push(PeerAddress { direct: .Some(addr.direct[i]), relay: .None, in_use: false, source: source.clone() })
+    }
+    for a in all { b.pages[k].put(a) }
+}
+
+/// The address that was named last.
+priv fn Page.put(mut p: Page, a: PeerAddress) {
+    p.places.retain() { x => x != a }
+    p.places.push(a.clone())
+    if p.places.len() > MOST_PLACES { let _ = p.places.try_remove(0) }
+}
+
+/// What a lookup server said. The newest record so far takes the place of what that server said before, and its text counts.
+pub fn Book.hear(mut b: Book, r: Record, source: str) {
+    let k = b.open(r.addr.id)
+    if r.micros < b.pages[k].micros {
+        // What is newer stays before it, and stays when there is no room for both.
+        let newer = b.pages[k].places.clone()
+        b.add(r.addr, source)
+        for p in newer { b.pages[k].put(p) }
+        return
+    }
+    b.pages[k].places.retain() { p => p.source != source }
+    b.pages[k].about = r.about.clone()
+    b.pages[k].micros = r.micros
+    b.add(r.addr, source)
+}
+
+/// `source` does not know this peer any more.
+pub fn Book.forget(mut b: Book, id: EndpointId, source: str) {
+    let .Some(k) = b.find(id) else { return }
+    b.pages[k].places.retain() { p => p.source != source }
+    if b.pages[k].places.is_empty() { let _ = b.pages.try_remove(k) }
+}
+
+/// Every address of a peer with who said it, the newest first.
+pub fn Book.places(b: Book, id: EndpointId) -> Vec<PeerAddress> {
+    let .Some(k) = b.find(id) else { return [] }
+    let all = b.pages[k].places.clone()
+    all.reverse()
+    all
+}
+
+/// Where to dial a peer: every direct address and the newest relay. None when there is neither.
+pub fn Book.addr(b: Book, id: EndpointId) -> Option<EndpointAddr> {
+    let addr = EndpointAddr { id }
+    for p in b.places(id) {
+        if p.direct is .Some(a) && !addr.direct.contains(a) { addr.direct.push(a) }
+        if addr.relay == .None { addr.relay = p.relay.clone() }
+    }
+    if addr.relay == .None && addr.direct.is_empty() { .None } else { .Some(addr) }
+}
+
+/// Who said this address last, or nothing.
+pub fn Book.source_of(b: Book, id: EndpointId, direct: Option<std.sys.SocketAddr>, relay: Option<str>) -> str {
+    for p in b.places(id) { if p.direct == direct && p.relay == relay { return p.source.clone() } }
+    ""
+}
+
+/// The peer's own text.
+pub fn Book.about(b: Book, id: EndpointId) -> Option<str> { if b.find(id) is .Some(k) { b.pages[k].about.clone() } else { .None } }
+
+/// What `Endpoint.peer` answers. `all`: the addresses that a connection or a dial has to do with, if there is one (`seen`). To
+/// these come those that the app and the lookup servers named.
+pub fn status_of(id: EndpointId, move all: Vec<PeerAddress>, seen: bool, said: Book, heard: Book) -> Option<PeerStatus> {
+    for book in [said.places(id), heard.places(id)] {
+        for p in book {
+            if all.find_index({ a => a.direct == p.direct && a.relay == p.relay }) is .Some(k) {
+                if all[k].source == "" { all[k].source = p.source.clone() }
+            } else { all.push(p.clone()) }
+        }
+    }
+    let about = heard.about(id)
+    if seen || !all.is_empty() || about is .Some(_) { .Some(PeerStatus { id, addresses: move all, about }) } else { .None }
+}
+
+/// The spelling by which relays are compared.
+priv fn spelled(url: str) -> str { match try RelayUrl.parse(url) { .Ok(u) => u.canonical(), .Err(_) => url.clone() } }
