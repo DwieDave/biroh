@@ -129,6 +129,8 @@ linear struct End {
     transport: bquic.TransportConfig,
     exchange: iroh.KeyExchange,
     tls: bquic.ServerTlsCtx,
+    /// Our key for every call we make.
+    caller: bquic.RawKeyCtx,
     /// What our Retry packets are made with.
     retry: [u8; 32],
     /// Whoever waits holds this and not the state. Others wake them first, so nobody holds it for long.
@@ -300,6 +302,8 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     defer std.crypto.Wipe.wipe_in_place(mut seed)
     let tls = bquic.ServerTlsCtx.with_raw_key(raw_config(seed, config.alpns, config.key_exchange)) catch { e => fail of_quic(e) }
     errdefer tls.close()
+    let caller = bquic.RawKeyCtx.new(seed, raw_config(seed, [], config.key_exchange).groups) catch { e => fail of_quic(e) }
+    errdefer caller.close()
     let poller = std.sys.Poll.open() catch { e => fail io(e) }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
     let socks: Vec<Sock> = Vec.new_linear()
@@ -328,7 +332,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
+        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, caller: move caller, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
         ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
@@ -1359,11 +1363,12 @@ priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
     e.shut_door(now)
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, news, .. } = move e
+    let End { key, tls, caller, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, news, .. } = move e
     std.Vec.drain_with(move news) { move x => std.sys.Net.close_quiet(move x) }
     drop_gauges(move gauges)
     key.wipe()
     tls.close()
+    caller.close()
     distrust(move trusted)
     // The ports first: whoever closes to bind anew wants the same ones, and need not wait for a relay.
     drop_socks(move socks)
