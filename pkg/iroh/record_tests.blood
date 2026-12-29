@@ -39,7 +39,13 @@ test "a record says where its signer is, and nobody can change it or pass it off
 test "entries that are not known are left out" {
     let id = someone(0x42)
     let addr = addr_of(id, ["user-data=x", "relay=nonsense", "relay=https://one.example/", "relay=https://two.example/", "addr=x", "addr=127.0.0.1:5", "", "="])
-    assert addr == EndpointAddr { id, relay: .Some("https://one.example/"), direct: [std.sys.SocketAddr.localhost(5)] }
+    assert addr == EndpointAddr { id, relay: .Some("https://one.example/"), more_relays: ["https://two.example/"], direct: [std.sys.SocketAddr.localhost(5)] }
+}
+
+test "a record says its addresses in the order that was given, the relays first" {
+    let id = someone(0x42)
+    let addr = EndpointAddr { id, relay: .Some("https://two.example/"), more_relays: ["https://one.example/"], direct: [std.sys.SocketAddr.localhost(9), std.sys.SocketAddr.localhost(5)] }
+    assert read_record(id, recorded(addr, 0x42)?)? == addr
 }
 
 /// The start of an answer to question 7 for `name`, with `n` entries to follow.

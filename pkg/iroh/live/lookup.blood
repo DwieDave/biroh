@@ -20,7 +20,15 @@ struct Told {
 }
 
 /// A lookup server.
-struct Server { l: iroh.Lookup, told: Told }
+struct Server {
+    l: iroh.Lookup
+    told: Told
+    /// What the app wants said there, instead of what `l` chooses.
+    chosen: Option<iroh.EndpointAddr> = .None
+}
+
+/// Whether it hears of us.
+priv fn Server.hears(s: Server) -> bool { s.l.publish || s.chosen is .Some(_) }
 
 /// How we are found and find others, beside the servers.
 struct Finder {
@@ -80,9 +88,29 @@ fn End.set_lookups(mut e: End, lookups: Vec<iroh.Lookup>) needs { std.sys.Net } 
     for l in lookups {
         let server = new_server(l)
         // One that stays knows us already.
-        if old.find_index({ o => o.l.url == l.url && o.l.publish && l.publish }) is .Some(k) { server.told = old[k].told.clone() }
+        if old.find_index({ o => o.l.url == l.url }) is .Some(k) {
+            server.told = old[k].told.clone()
+            server.chosen = old[k].chosen.clone()
+            server.start_or_stop()
+        }
         e.servers.push(move server)
     }
+    e.retell()
+    e.wake()
+}
+
+/// Begins to tell it of us, or stops, when that changed. A try under way does not count then, so that it is not made again.
+priv fn Server.start_or_stop(mut s: Server) {
+    if s.hears() == (s.told.due != NEVER) { return }
+    // Whoever heard of us once may still have to hear that we are gone.
+    s.told = Told { due: if s.hears() { 0 } else { NEVER }, micros: s.told.micros }
+}
+
+fn End.set_published(mut e: End, url: str, addr: Option<iroh.EndpointAddr>) needs { std.sys.Net } fails { iroh.Error } {
+    let .Some(k) = e.servers.find_index({ s => s.l.url == url }) else { fail iroh.Error.Invalid { why: "no lookup server of ours is at $url" } }
+    iroh.check_published(e.key.id(), addr)?
+    e.servers[k].chosen = addr.clone()
+    e.servers[k].start_or_stop()
     e.retell()
     e.wake()
 }
@@ -127,9 +155,8 @@ priv fn End.dialling(e: End, peer: iroh.EndpointId) -> Vec<u64> {
 
 /// What others hear of us at this server.
 priv fn End.says(e: End, k: u64) -> iroh.EndpointAddr needs { std.sys.Net } {
-    let addr = e.address()
-    if !e.servers[k].l.direct { addr.direct = [] }
-    addr
+    if e.servers[k].chosen is .Some(addr) { return addr.clone() }
+    e.servers[k].l.pick(e.address())
 }
 
 /// Our address is another now: the app hears of it, and the servers if it makes a difference there.
@@ -160,14 +187,16 @@ priv fn End.tell(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.
     e.servers[k].told.due = now + AGAIN_TOLD_NS
     e.servers[k].told.said = .Some(addr.clone())
     e.servers[k].told.about = e.finder.about.clone()
-    // Nothing to say. But whoever gave up its relay takes back what it said, and one that is only away for now does not.
-    if is_nowhere(addr) && (e.servers[k].told.micros == 0 || !e.ours.is_empty()) { return }
+    // Nothing to say. But whoever gave up its relay, or wants it so, takes back what it said, and one that is only away for now does not.
+    if is_nowhere(addr) && (e.servers[k].told.micros == 0 || !(e.ours.is_empty() || e.servers[k].chosen is .Some(_))) { return }
     // Never the same twice, also if the clock was set back.
     e.finder.micros = std.num.max(std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000, e.finder.micros + 1)
     e.servers[k].told.micros = e.finder.micros
     let record = std.bytes.Bytes.new()
     // As many addresses as there is room for.
-    while (try iroh.push_record(mut record, e.key, addr, e.finder.micros, e.finder.about)).is_err() && !addr.direct.is_empty() { addr.direct.truncate(addr.direct.len() - 1) }
+    while (try iroh.push_record(mut record, e.key, addr, e.finder.micros, e.finder.about)).is_err() && !(addr.direct.is_empty() && addr.more_relays.is_empty()) {
+        if addr.direct.is_empty() { addr.more_relays.truncate(addr.more_relays.len() - 1) } else { addr.direct.truncate(addr.direct.len() - 1) }
+    }
     if record.is_empty() { return e.untold(k, "our relay and about do not fit in one record", now) }
     let made = try page_new(server_of(e.servers[k].l), "PUT", "/${addr.id.to_z32()}", record.view_of())
     if move made is .Ok(x) { e.servers[k].told.via = e.add_link(move x, now) }

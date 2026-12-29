@@ -1670,6 +1670,7 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     }
     fn set_lookups(at: iroh.Binding, lookups: Vec<iroh.Lookup>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_lookups(lookups)? } }
     fn known(at: iroh.Binding, addr: iroh.EndpointAddr, source: str) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].known(addr, source)? } }
+    fn set_published(at: iroh.Binding, url: str, addr: Option<iroh.EndpointAddr>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_published(url, addr)? } }
     fn set_about(at: iroh.Binding, about: Option<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].set_about(about)? } }
     fn found(at: iroh.Binding, host: str, addrs: Vec<str>) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.found(at, host, addrs)? } }
     fn connect(at: iroh.Binding, to: iroh.EndpointAddr, alpn: str) -> iroh.Conn fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.connect(at, to, alpn)? } }

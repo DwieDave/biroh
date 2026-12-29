@@ -30,7 +30,7 @@ priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStre
 priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64 }
 
 /// How an endpoint is found and finds others, and its dials that wait for `known`.
-priv struct Finds { servers: Vec<Lookup>, own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
+priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
 priv struct Sought { conn: Conn, to: EndpointAddr, how: Dial }
 
 priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
@@ -107,9 +107,9 @@ priv fn Network.found(mut n: Network, from: u64, to: EndpointAddr) -> EndpointAd
         for e in n.ends.clone() {
             if !e.open || e.addr.id != to.id { continue }
             for l in e.finds.servers {
-                if !l.publish || l.url != asked.url { continue }
-                let addr = e.addr.clone()
-                if !l.direct { addr.direct = [] }
+                let chosen = e.finds.chosen.find_index({ c => c.0 == l.url })
+                if (!l.publish && chosen == .None) || l.url != asked.url { continue }
+                let addr = if chosen is .Some(k) { e.finds.chosen[k].1.clone() } else { l.pick(e.addr) }
                 all.gain(addr)
                 n.ends[from].finds.heard.hear(Record { addr, about: e.finds.about.clone() }, l.url)
             }
@@ -127,6 +127,15 @@ priv fn Network.set_lookups(mut n: Network, at: Binding, lookups: Vec<Lookup>) f
     let i = n.end(at)?
     check_lookups(lookups)?
     n.ends[i].finds.servers = lookups.clone()
+    n.ends[i].finds.chosen.retain() { c => lookups.any({ l => l.url == c.0 }) }
+}
+
+priv fn Network.set_published(mut n: Network, at: Binding, url: str, addr: Option<EndpointAddr>) fails { Error } {
+    let i = n.end(at)?
+    if !n.ends[i].finds.servers.any({ l => l.url == url }) { fail .Invalid { why: "no lookup server of ours is at $url" } }
+    check_published(n.ends[i].addr.id, addr)?
+    n.ends[i].finds.chosen.retain() { c => c.0 != url }
+    if addr is .Some(a) { n.ends[i].finds.chosen.push((url.clone(), a.clone())) }
 }
 
 priv fn Network.set_about(mut n: Network, at: Binding, about: Option<str>) fails { Error } {
@@ -451,6 +460,7 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn found(_at: Binding, _host: str, _addrs: Vec<str>) fails { Error } {}
     fn set_lookups(at: Binding, lookups: Vec<Lookup>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_lookups(at, lookups)? } }
     fn known(at: Binding, addr: EndpointAddr, source: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.known(at, addr, source)? } }
+    fn set_published(at: Binding, url: str, addr: Option<EndpointAddr>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_published(at, url, addr)? } }
     fn set_about(at: Binding, about: Option<str>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_about(at, about)? } }
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, Dial { alpns: [alpn.clone()] })? } }
     fn connect_with(at: Binding, to: EndpointAddr, how: Dial) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, how)? } }

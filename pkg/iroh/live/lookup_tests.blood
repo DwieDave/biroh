@@ -453,3 +453,136 @@ test "a slow lookup server is waited for beside one that is not there, and told 
         assert wrong? == ""
     }
 }
+
+/// What the server has of the endpoint with seed 0x77 after `puts` records, or none after a second.
+priv fn kept(mut s: Pkarr, b: iroh.Binding, puts: u64) -> Option<iroh.Record> needs { iroh.Endpoint, std.sys.Net, std.sys.Clock } fails { iroh.Error } {
+    let end = std.sys.Clock.now() + SECOND
+    while s.puts < puts && std.sys.Clock.now() < end { let _ = beside(mut s, b, b, 5) { _, _ => false }? }
+    // One more than there should be would come now.
+    let _ = beside(mut s, b, b, 150) { _, _ => false }?
+    if s.puts != puts { return .None }
+    (try iroh.read_signed(id_of(0x77), s.kept)).ok()
+}
+
+/// What went otherwise than it should when an app chooses what a server says of it.
+priv fn chosen(mut s: Pkarr) -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    provide { Live } {
+        let quiet: iroh.Lookup = iroh.Lookup { url: s.url.clone(), publish: false, direct: true }
+        let b = bind_as(0x77, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(quiet.clone()) })?
+        let id = id_of(0x77)
+        // No address says nothing where nothing was said.
+        iroh.Endpoint.set_published(b, s.url, .Some(iroh.EndpointAddr { id }))?
+        if kept(mut s, b, 0)? != .None || s.puts != 0 { return "said nothing aloud" }
+        let choice = iroh.EndpointAddr { id, relay: .Some("https://one.example/"), more_relays: ["https://two.example/"], direct: [std.sys.SocketAddr.localhost(9), std.sys.SocketAddr.localhost(7), std.sys.SocketAddr.localhost(8)] }
+        iroh.Endpoint.set_published(b, s.url, .Some(choice.clone()))?
+        if !(kept(mut s, b, 1)? is .Some(r) && r.addr == choice) { return "not as chosen" }
+        // Again the same is no news.
+        iroh.Endpoint.set_published(b, s.url, .Some(choice.clone()))?
+        if kept(mut s, b, 1)? == .None { return "told without need" }
+        choice.direct.reverse()
+        iroh.Endpoint.set_published(b, s.url, .Some(choice.clone()))?
+        if !(kept(mut s, b, 2)? is .Some(r) && r.addr == choice) { return "another order is no news" }
+        iroh.Endpoint.set_about(b, .Some("me"))?
+        if !(kept(mut s, b, 3)? is .Some(r) && r.addr == choice && r.about == .Some("me")) { return "about" }
+        // The server stays, whatever else changes.
+        iroh.Endpoint.set_lookups(b, [iroh.Lookup { url: "http://127.0.0.1:1", publish: false }, quiet.clone()])?
+        if !(kept(mut s, b, 3)? is .Some(r) && r.addr == choice) { return "kept" }
+        iroh.Endpoint.set_published(b, s.url, .Some(iroh.EndpointAddr { id }))?
+        if !(kept(mut s, b, 4)? is .Some(r) && r.addr == iroh.EndpointAddr { id }) { return "not taken back" }
+        // Its Lookup says nothing, so nothing is said again.
+        iroh.Endpoint.set_published(b, s.url, .None)?
+        if kept(mut s, b, 4)? == .None { return "said without being asked" }
+        // One that went is forgotten.
+        iroh.Endpoint.set_published(b, s.url, .Some(choice.clone()))?
+        if kept(mut s, b, 5)? == .None { return "once more" }
+        iroh.Endpoint.set_lookups(b, [])?
+        quiet.publish = true
+        iroh.Endpoint.set_lookups(b, [quiet.clone()])?
+        let here = iroh.Endpoint.address(b)?
+        if !(kept(mut s, b, 6)? is .Some(r) && r.addr.direct == here.direct) { return "not forgotten" }
+        for bad in [iroh.EndpointAddr { id: id_of(0x33) }, iroh.EndpointAddr { id, relay: .Some("nonsense") }, iroh.EndpointAddr { id, more_relays: ["nonsense"] }] {
+            if !((try iroh.Endpoint.set_published(b, s.url, .Some(bad.clone()))) is .Err(.Invalid { .. })) { return "took $bad" }
+        }
+        if !((try iroh.Endpoint.set_published(b, "http://127.0.0.1:1", .None)) is .Err(.Invalid { .. })) { return "no server of ours" }
+        ""
+    }
+}
+
+test "an app chooses what a lookup server says of it, in its order, until it wants that no more" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let s = pkarr_open(0)?
+        let wrong = try chosen(mut s)
+        pkarr_close(move s)
+        assert wrong? == ""
+    }
+}
+
+/// The addresses at which iroh looks for the endpoint with seed 0x77, of three on this machine, when only the first and the third were published.
+priv fn tried_by_iroh() -> [bool; 3] needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let path = peer_path()?
+    let server = spawn(path, ["lookup"])?
+    defer server.abort()
+    let told = std.bytes.Bytes.new()
+    let pkarr = said(mut server, mut told, "pkarr")?
+    let (one, two, three) = (local_udp(0)?, local_udp(0)?, local_udp(0)?)
+    defer std.sys.Net.close_quiet(move one)
+    defer std.sys.Net.close_quiet(move two)
+    defer std.sys.Net.close_quiet(move three)
+    let hits: [bool; 3] = [false; 3]
+    provide { Live } {
+        let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: pkarr.clone(), direct: true }) })?
+        let (id, end) = (id_of(0x77), std.sys.Clock.now() + 10 * SECOND)
+        iroh.Endpoint.set_published(b, pkarr, .Some(iroh.EndpointAddr { id, direct: [std.sys.SocketAddr.localhost(std.sys.Net.local_port(three)?), std.sys.SocketAddr.localhost(std.sys.Net.local_port(one)?)] }))?
+        for _ in 0..30 { let _ = iroh.Endpoint.next(b, 10)? }
+        let caller = spawn(path, ["connect", std.text.show(id), "--pkarr", pkarr.clone()])?
+        defer caller.abort()
+        // Both, and a while longer for the one that should have none.
+        let late = end
+        while std.sys.Clock.now() < std.num.min(end, late) {
+            // Nobody dials where the endpoint really is.
+            if iroh.Endpoint.next(b, 10)? is .Some(.Connected { .. }) { fail Missing { what: "silence", instead: "a connection" } }
+            let buf = std.bytes.Bytes.new()
+            if (try std.sys.Net.recv_from(one, mut buf, 4_096)) is .Ok(_) { hits[0] = true }
+            if (try std.sys.Net.recv_from(two, mut buf, 4_096)) is .Ok(_) { hits[1] = true }
+            if (try std.sys.Net.recv_from(three, mut buf, 4_096)) is .Ok(_) { hits[2] = true }
+            if hits[0] && hits[2] && late == end { late = std.sys.Clock.now() + SECOND }
+        }
+    }
+    hits
+}
+
+@tag("iroh")
+test "iroh looks for us at the addresses that the app chose, and nowhere else" {
+    provide { std.sys.Host, bquic.native.Native } { assert tried_by_iroh()? == [true, false, true] }
+}
+
+test "a choice that was given up while it was on its way is not followed by our own address, and what does not fit goes from the end" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let config = found_by("http://127.0.0.1:1")
+        config.lookup = .Some(iroh.Lookup { url: "http://127.0.0.1:1", publish: false, direct: true })
+        config.relay = .Some(iroh.Relay { url: "http://127.0.0.1:2" })
+        let e = end_bind(key, config, 1)?
+        let choice = iroh.EndpointAddr { id: id_of(0x33) }
+        for n in 0..60 { choice.direct.push(std.sys.SocketAddr.localhost(60 - n.to_u16())) }
+        let set = try e.set_published("http://127.0.0.1:1", .Some(choice.clone()))
+        e.tell_tick(SECOND)
+        let via = e.servers[0].told.via
+        let sent = if e.link(via) is .Some(k) { copy_of(e.links[k].request.view_of()) } else { [] }
+        // Our own address is another now, which the server need not hear.
+        let (before, due_before) = (e.address(), e.servers[0].told.due)
+        e.relay_up = true
+        e.tell_address()
+        let is_calm = e.address() != before && e.servers[0].told.due == due_before && due_before > SECOND
+        let unset = try e.set_published("http://127.0.0.1:1", .None)
+        let _ = e.take_page(via, .Err("refused"), SECOND)
+        e.tell_tick(1_000 * SECOND)
+        let (due, after) = (e.servers[0].told.due, e.servers[0].told.via)
+        end_close(move e, 0)
+        assert set.is_ok() && unset.is_ok() && via != 0 && after == 0 && due == NEVER && is_calm
+        let at = std.bytes.find(sent, 0, sent.len(), "\r\n\r\n") + 4
+        let r = iroh.read_signed(id_of(0x33), sent[at..sent.len()])?
+        assert r.addr.direct.len() > 20 && r.addr.direct == choice.direct.slice(0, r.addr.direct.len())
+    }
+}

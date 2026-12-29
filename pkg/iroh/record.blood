@@ -30,9 +30,23 @@ pub fn check_lookups(all: Vec<Lookup>) fails { Error } {
         let l = all[i].clone()
         let _ = (Relay { url: l.url.clone(), ca_sha256: l.ca_sha256, proxy: l.proxy.clone() }).check()?
         if l.dns is .Some(domain) && (try push_name(mut std.bytes.Bytes.new(), bare("_iroh.${std.text.repeat("x", 52)}.$domain"))).is_err() { fail .Invalid { why: "no name server can have the domain $domain" } }
+        if l.publish && !l.relay && !l.direct { fail .Invalid { why: "the lookup server ${l.url} is told neither a relay nor IP addresses" } }
         // What each says is told apart by its URL.
         for k in 0..i { if all[k].url == l.url { fail .Invalid { why: "the lookup server ${l.url} is there twice" } } }
     }
+}
+
+/// What `set_published` refuses, on every layer. `id`: ours.
+pub fn check_published(id: EndpointId, addr: Option<EndpointAddr>) fails { Error } {
+    let .Some(a) = addr else { return }
+    if a.id != id { fail .Invalid { why: "that is the address of another endpoint" } }
+    if a.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
+    for url in a.more_relays { let _ = RelayUrl.parse(url)? }
+}
+
+/// What a lookup server says of an endpoint whose address is `addr`.
+pub fn Lookup.pick(l: Lookup, addr: EndpointAddr) -> EndpointAddr {
+    EndpointAddr { id: addr.id, relay: if l.relay { addr.relay.clone() } else { .None }, direct: if l.direct { addr.direct.clone() } else { [] } }
 }
 
 /// What `bind` refuses, on every layer.
@@ -102,6 +116,7 @@ priv fn signed_text(micros: u64, packet: [u8]) -> std.bytes.Bytes {
 pub fn push_record(mut out: std.bytes.Bytes, key: SecretKey, addr: EndpointAddr, micros: u64, about: Option<str> = .None) fails { std.Malformed } {
     let entries: Vec<str> = []
     if addr.relay is .Some(url) { entries.push("relay=$url") }
+    for url in addr.more_relays { entries.push("relay=$url") }
     for a in addr.direct { entries.push("addr=${a.text()}") }
     if about is .Some(text) { entries.push("$ABOUT$text") }
     let packet = std.bytes.Bytes.new()
@@ -151,9 +166,9 @@ pub fn about_of(entries: Vec<str>) -> Option<str> {
 pub fn addr_of(id: EndpointId, entries: Vec<str>) -> EndpointAddr {
     let addr = EndpointAddr { id }
     for e in entries {
-        if e.starts_with("relay=") && addr.relay == .None {
+        if e.starts_with("relay=") {
             let url = e[6..e.len()].clone()
-            if (try RelayUrl.parse(url)).is_ok() { addr.relay = .Some(url) }
+            if (try RelayUrl.parse(url)).is_ok() { if addr.relay == .None { addr.relay = .Some(url) } else { addr.more_relays.push(url) } }
         }
         if e.starts_with("addr=") && (try std.sys.SocketAddr.parse(e[5..e.len()])) is .Ok(a) { addr.direct.push(a) }
     }
