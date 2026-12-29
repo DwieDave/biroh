@@ -287,6 +287,10 @@ priv fn Network.stop(mut n: Network, s: Stream, code: u64) fails { Error } {
     n.conns[i].streams[s.index()].ways[side].stopped = .Some(code)
     n.conns[i].streams[s.index()].ways[side].told = false
     n.conns[i].streams[s.index()].ways[side].blocked = false
+    if n.is_past(s.conn) {
+        n.conns[i].left[s.conn.side()] = n.has_left(s.conn)
+        return
+    }
     n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
 }
 

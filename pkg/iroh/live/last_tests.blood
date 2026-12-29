@@ -137,3 +137,37 @@ test "in memory as on the network" {
         assert dead.contains("NotOpen") && !dead.contains("Ok")
     }
 }
+
+/// What an app finds that stops the only stream of a peer that has gone, instead of reading it.
+priv fn unwanted() -> bool needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (ours, theirs) = joined(a, b)?
+    let s = iroh.Endpoint.open(ours)?
+    let _ = iroh.Endpoint.write(s, "never mind")?
+    let (heard, over): (Option<iroh.Stream>, bool) = (.None, false)
+    for _ in 0..1_000 {
+        let _ = iroh.Endpoint.next(a, 1)?
+        let e = iroh.Endpoint.next(b, 5)?
+        if e is .Some(.Readable { stream }) {
+            heard = .Some(stream)
+            iroh.Endpoint.close_conn(ours, 0, "")?
+        }
+        if e is .Some(.Closed { .. }) {
+            over = true
+            break
+        }
+    }
+    let .Some(stream) = heard else { return false }
+    let stopped = (try iroh.Endpoint.stop(stream, 1)).is_ok()
+    // Nothing is left of the connection then.
+    let gone = (try iroh.Endpoint.read(stream, mut std.bytes.Bytes.new(), 9)) == .Err(iroh.Error.NotOpen) && (try iroh.Endpoint.close_conn(theirs, 0, "")).is_err()
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    over && stopped && gone
+}
+
+test "a stream that is stopped after the goodbye is let go of" {
+    provide { std.sys.Host, bquic.native.Native, Live } { assert unwanted()? }
+    provide { std.sys.Host, iroh.Endpoint.Test } { assert unwanted()? }
+}

@@ -1041,15 +1041,69 @@ priv fn left_of_three(mut a: End, mut b: End, bytes: u64) -> (Vec<u64>, u64) nee
     }
     a.keep_ended(2)
     let kept: Vec<u64> = []
-    for l in a.ended.view_linear() { kept.push(l.raw) }
+    for l in a.ended { kept.push(l.raw) }
     // The rounds above have begun the first one's minute already.
-    for k in 0..a.ended.len_linear() { a.ended[k].until = 0 }
+    for l in mut a.ended { l.until = 0 }
     let now = std.sys.Clock.now()
     a.end_ended(now)
     a.end_ended(now + ENDED_NS - 1)
-    let before = a.ended.len_linear()
+    let before = a.ended.len()
     a.end_ended(now + ENDED_NS)
-    (kept, before * 10 + a.ended.len_linear())
+    (kept, before * 10 + a.ended.len())
+}
+
+/// `b` opens all the streams it may and sends a byte on each. On two of them more follows, of which the first packet gets lost, and then
+/// the connection ends. How many of its streams `a` keeps something of, how much that is, and how much came behind the gaps.
+priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error } {
+    meet(mut a, mut b)?
+    let ids: Vec<bquic.wire.StreamId> = []
+    for n in 0..256 {
+        let id = if n < 128 { b.lines[0].quic.open_bidi_stream()? } else { b.lines[0].quic.open_uni_stream()? }
+        let _ = b.lines[0].quic.stream_write(id, "x", false)?
+        ids.push(id)
+    }
+    let count: u64 = 50
+    for _ in 0..400 {
+        if a.lines[0].unread.len() == 256 { break }
+        alone(mut b, 5, mut count)?
+        alone(mut a, 5, mut count)?
+    }
+    let (now, before) = (std.sys.Clock.now(), a.lines[0].quic.stats().bytes_recv)
+    let (near, far) = (a.socks[0].near, b.socks[0].near)
+    for id in [ids[0], ids[200]] {
+        let _ = b.lines[0].quic.stream_write(id, std.bytes.Bytes.zeroed(2_000), false)?
+        // The second may have to wait a little for its turn.
+        let (first, end) = (true, now + SECOND)
+        while std.sys.Clock.now() < end {
+            let packet = std.bytes.Bytes.new()
+            let n = b.lines[0].quic.write_packet(mut packet, std.sys.Clock.now())?
+            if n == 0 { continue }
+            if first {
+                first = n < 1_000
+                continue
+            }
+            End.receive(mut a, packet.view_of(), .None, 0, near, far, mut count, std.sys.Clock.now())
+            break
+        }
+    }
+    let behind = a.lines[0].quic.stats().bytes_recv - before
+    a.drop_line(0, .Some(iroh.Close.Lost { why: "gone" }))
+    if a.ended.len() != 1 { return (0, 0, behind) }
+    let kept: u64 = 0
+    for t in a.ended[0].tails { kept += t.bytes.len() }
+    (a.ended[0].tails.len(), kept, behind)
+}
+
+test "of what a peer sent only that is kept after its goodbye which can still be read" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got: Option<(u64, u64, u64)> = try left_with_gaps(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (streams, kept, behind) = got ?? (0, 0, 0)
+        // With nothing behind the gaps, none was tried.
+        assert "$streams streams, $kept bytes, ${behind > 500}" == "256 streams, 256 bytes, true"
+    }
 }
 
 test "what nobody reads after a goodbye is let go of: the oldest of too many or too much first, and all after a minute" {
@@ -1076,7 +1130,7 @@ test "of too many that leave the oldest is forgotten first" {
 }
 
 /// `a` says goodbye and is gone at once, while `b` still sends over the socket that it has for `a` alone: what went wrong.
-priv fn gone_at_once(move a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let ready = try {
         meet(mut a, mut b)?
         b.lines[0].punch.trusted = true
@@ -1088,6 +1142,16 @@ priv fn gone_at_once(move a: End, mut b: End) -> str needs { bquic.native.Native
     if !ready? { return "no socket of its own" }
     // A packet to a port that nobody has any more fails, and this is what `send_alike` makes of it. The goodbye lies there already.
     let count: u64 = 50
+    if refused {
+        // Such a packet for real. The error comes a moment later, and macOS tells it once what lay there is read.
+        let _ = std.sys.Net.send_from(b.owns.view_linear()[0].fd.view_linear()[0], std.bytes.Bytes.zeroed(9), 0) ?? 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        b.take_own(mut count, std.sys.Clock.now())
+        if b.owns[0].broken { return "the error came first" }
+        if !b.lines[0].quic.is_draining() && !b.lines[0].quic.is_closed() { return "the goodbye is lost" }
+        b.take_own(mut count, std.sys.Clock.now())
+        return if b.owns[0].broken { "" } else { "no error came" }
+    }
     b.owns[0].broken = true
     let poller = b.poller.share()
     std.sync.Shared.with_mutex(poller) { mut p => End.tend(mut b, mut p, mut count, std.sys.Clock.now()) }
@@ -1099,7 +1163,16 @@ priv fn gone_at_once(move a: End, mut b: End) -> str needs { bquic.native.Native
 test "a peer that says goodbye and is gone at once is heard, though its port no longer answers" {
     provide { std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
-        let got = try gone_at_once(move a, mut b)
+        let got = try gone_at_once(move a, mut b, false)
+        end_close(move b, std.sys.Clock.now())
+        assert got? == ""
+    }
+}
+
+test "a goodbye is read although the socket has an error to tell, too" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try gone_at_once(move a, mut b, true)
         end_close(move b, std.sys.Clock.now())
         assert got? == ""
     }

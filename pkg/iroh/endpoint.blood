@@ -238,9 +238,9 @@ pub enum Event {
     Datagram { conn: Conn },
     /// `send_datagram` takes messages again after it did not.
     DatagramWritable { conn: Conn },
-    /// The connection is over, or never came up. Its handles are dead, but for one thing: if the peer ended it, or it was lost, streams
-    /// and messages that had arrived can still be read, to their end. After that, a minute without a read, or `close_conn`,
-    /// they are gone. An endpoint keeps the last 64 such connections, and no older ones once they hold more than 64 MB.
+    /// The connection is over, or never came up. Its handles are dead, but for one thing: if the peer ended it, or it was lost, what had
+    /// arrived of streams and messages can still be read, to its end. After that, after a minute without a read, or with
+    /// `stop` or `close_conn`, it is gone. What an endpoint keeps of all such connections is bounded: the oldest goes first.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
     Moved { conn: Conn, direct: Option<std.sys.SocketAddr> },
