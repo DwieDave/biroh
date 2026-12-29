@@ -188,6 +188,18 @@ fn is_loopback(a: std.sys.SocketAddr) -> bool {
     match a.ip() { .V4(ip) => ip.octets()[0] == 127, .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST }
 }
 
+/// Whether this machine no longer has this address: no socket can be bound to it. Any other failure says nothing about that.
+fn is_gone(at: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let made = try std.sys.bind_udp(at.with_port(0))
+    match move made {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        }
+        .Err(x) => x.kind is .Other { code } && code == (if std.os.linux() { 99 } else { 49 }),
+    }
+}
+
 /// Addresses for documentation (RFC 5737, RFC 3849): nobody is there, and the way to them is the way to everybody.
 priv const FAR_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
 priv const FAR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
