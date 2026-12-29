@@ -77,8 +77,6 @@ struct Hall {
     inside: std.sync.Atomic<u64>,
     /// These and those that lost it and are not closed yet.
     bodies: std.sync.Atomic<u64>,
-    /// Goes up when `Admission` may have changed its mind.
-    look: std.sync.Atomic<u64>,
     over: std.sync.Atomic<bool>,
     /// Why a worker could not go on.
     why: std.sync.Mutex<Option<iroh.Error>>,
@@ -89,7 +87,6 @@ linear struct Worker {
     guests: Vec<Guest>,
     at: Map<u64, u64>,
     tick: u64,
-    look: u64,
     /// Orders for clients that have a tray and are not here yet.
     late: Vec<Order>,
     /// Whether the client it listens to has sent a packet in this round.
@@ -122,7 +119,7 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     for k in 0..threads {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
-        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [], said: false, held: .None, helped: 0 }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0 }))
         pollers.push_linear(std.sync.Mutex.new(move poller))
         match move made { .Ok(w) => h.wakers.push_linear(move w), .Err(e) => fail io(e) }
     }
@@ -142,18 +139,12 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
 priv fn RelayServer.mind(mut s: RelayServer, h: Hall)
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
-    let pages = s.pages
     while !h.over.load(.Acquire) && !std.tasks.scope_cancelled() {
         if (try s.step(IDLE_NS / MILLI)) is .Err(e) {
             if std.tasks.scope_cancelled() { return }
             fail e
         }
         for n in std.mem.replace(mut s.moving, []) { if s.at.lookup(n) is .Some(i) { s.hand_over(i, h) } }
-        if s.pages != pages {
-            pages = s.pages
-            let _ = h.look.fetch_add(1, .AcqRel)
-            h.wake_all()
-        }
     }
 }
 
@@ -190,7 +181,7 @@ fn Hall.new(threads: u64, queue: u64, max_clients: u64) -> Hall needs { std.sys.
     }
     Hall {
         rooms: move rooms, desks: move desks, newcomers: move newcomers, wakers: Vec.new_linear(), queue, max_clients,
-        inside: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), look: std.sync.Atomic.new(0u64), over: std.sync.Atomic.new(false),
+        inside: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), over: std.sync.Atomic.new(false),
         why: std.sync.Mutex.new<Option<iroh.Error>>(.None),
     }
 }
@@ -383,10 +374,8 @@ fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync
             }
         }
     }
-    let look = h.look.load(.Acquire)
-    if now >= w.tick || look != w.look {
+    if now >= w.tick {
         w.tick = now + SECOND
-        w.look = look
         w.look_after(now, mut poller, h)
     }
     w.flush(mut busy, mut poller, h)

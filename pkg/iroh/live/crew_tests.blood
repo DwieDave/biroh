@@ -428,7 +428,7 @@ priv fn shares(clients: u64) -> (u64, bool, u64)
     for k in 0..2u64 {
         pollers.push_linear(std.sys.Poll.open()?)
         h.wakers.push_linear(pollers[k].waker(std.sys.Token { raw: 0 })?)
-        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [], said: false, held: .None, helped: 0 }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0 }))
     }
     // They go to the two in turns.
     for n in 1..=2 * clients { ends.push_linear(seat_by_hand(h, listener, n)?) }

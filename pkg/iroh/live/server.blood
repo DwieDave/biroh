@@ -190,8 +190,6 @@ pub linear struct RelayServer {
     /// It is the door of a `run`: who has proven an id waits in `moving` for a worker.
     crewed: bool,
     moving: Vec<u64>,
-    /// How many requests `Admission.answer` got. Each may have changed who belongs here.
-    pages: u64,
 }
 
 pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
@@ -226,7 +224,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
     RelayServer {
         addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
-        fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [], pages: 0,
+        fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
 }
 
@@ -634,9 +632,6 @@ priv fn RelayServer.read_page(mut s: RelayServer, i: u64, move rx: std.bytes.Byt
     s.guests[i].tx.push_str("HTTP/1.1 ${reply.status}\r\ncontent-type: application/json\r\ncontent-length: ${reply.json.len()}\r\nconnection: close\r\n\r\n${reply.json}")
     s.leave(i, now)
     s.guests[i].due = now + TAKE_NS
-    // It may have changed who belongs here.
-    s.tick = 0
-    s.pages += 1
 }
 
 priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { std.sys.Random, Admission } fails { Over } {
