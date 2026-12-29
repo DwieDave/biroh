@@ -149,8 +149,6 @@ fn End.report_networks(e: End, mut r: iroh.NetReport) {
 
 /// How often we look whether the machine's network is another, where the system does not tell us.
 priv const LOOK_OUT_NS: u64 = 5 * SECOND
-/// The first look comes after so long: right after `bind` it would make the first handshake wait.
-priv const FIRST_LOOK_NS: u64 = SECOND
 /// After news from the system we look at once and so many times more, a second apart: a new IPv6 address is of use only a little later.
 priv const LOOKS_AFTER: u64 = 3
 /// In the poller: the system's news of addresses and routes.
@@ -245,7 +243,7 @@ priv fn way_out(far: std.sys.SocketAddr) -> Option<std.sys.IpAddr> needs { bquic
 /// temporary one.
 fn our_v6() -> Option<std.sys.Ipv6Addr> needs { bquic.native.Native, std.sys.Net } { v6_of(way_out(std.sys.SocketAddr.v6(FAR_V6, 9))) }
 
-priv fn v6_of(out: Option<std.sys.IpAddr>) -> Option<std.sys.Ipv6Addr> { if out is .Some(.V6(ip)) && is_for_others(ip) { .Some(ip) } else { .None } }
+fn v6_of(out: Option<std.sys.IpAddr>) -> Option<std.sys.Ipv6Addr> { if out is .Some(.V6(ip)) && is_for_others(ip) { .Some(ip) } else { .None } }
 
 /// Not one that means nothing without its interface (fe80::/10), nor loopback, a group, nobody or IPv4.
 priv fn is_for_others(ip: std.sys.Ipv6Addr) -> bool {
@@ -275,7 +273,7 @@ fn is_gone(at: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
 priv const FAR_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
 priv const FAR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 
-priv fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
+fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
     let v4: Vec<u32> = []
     for ip in std.sys.Net.local_addrs() ?? [] {
         let b = ip.octets()
@@ -288,12 +286,13 @@ priv fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
 
 /// Looks whether the machine is on another network or has slept, and does what the app would with `network_changed`.
 fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
-    if e.watch.at == 0 { e.watch.at = now + FIRST_LOOK_NS }
+    // `bind` has looked, and later than the system was asked to tell. So nothing is missed until the first news.
+    if e.watch.at == 0 { e.watch.at = if e.news.is_empty_linear() { now + LOOK_OUT_NS } else { NEVER } }
     let due = now >= e.watch.at
     // Nobody tells of a sleep. For that alone we do not wake up: whoever has a connection or a relay does so anyway.
     if !due && (e.news.is_empty_linear() || now < e.watch.checked + SECOND) { return }
     let ahead = std.sys.Clock.wall().ns - now.to_i64()
-    let slept = e.watch.had is .Some(_) && ahead - e.watch.ahead > SLEPT_NS
+    let slept = e.watch.checked > 0 && ahead - e.watch.ahead > SLEPT_NS
     e.watch.ahead = ahead
     e.watch.checked = now
     if !due && !slept { return }
@@ -302,8 +301,7 @@ fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net
     let nowhere = there.v4.is_empty() && there.out_v6 == .None
     e.watch.at = if e.news.is_empty_linear() { now + (if nowhere { NOWHERE_NS } else { LOOK_OUT_NS }) } else if e.watch.more > 0 { now + SECOND } else { NEVER }
     if e.watch.more > 0 { e.watch.more -= 1 }
-    // What it was at `bind` counts for the first look.
-    let moved = if e.watch.had is .Some(h) { h != there } else { e.watch.v6 != v6_of(there.out_v6) || !e.is_where_told() }
+    let moved = !(e.watch.had is .Some(h) && h == there)
     let settled = e.watch.next is .Some(n) && n == there
     if moved && !slept && !settled {
         e.watch.next = .Some(move there)

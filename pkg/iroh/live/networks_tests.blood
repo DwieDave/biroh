@@ -633,21 +633,19 @@ priv fn hears_system(mut e: End) -> str needs { std.sys.Host, bquic.native.Nativ
     let system = std.sys.dial_udp(at)?
     defer std.sys.Net.close_quiet(move system)
     let seen = Seen {}
-    works(mut e, mut seen, 200)?
-    if seen.looks != 0 { return "it looks in the first moments" }
-    works(mut e, mut seen, 1_200)?
-    if seen.looks != 1 || seen.changes != 0 || e.watch.at != NEVER { return "the first look: ${seen.looks}, ${seen.changes}" }
+    works(mut e, mut seen, 1_400)?
+    if seen.looks != 0 || seen.changes != 0 || e.watch.at != NEVER { return "it looks without a word: ${seen.looks}, ${seen.changes}" }
     // A flood about nothing is one look, and three more later.
     for _ in 0..500 { std.sys.Net.send(system, message_of(.Address)) ?? () }
     works(mut e, mut seen, 200)?
-    if seen.looks != 2 { return "a flood: ${seen.looks - 1} looks" }
+    if seen.looks != 1 { return "a flood: ${seen.looks} looks" }
     works(mut e, mut seen, 3_800)?
-    if seen.looks != 5 || seen.changes != 0 || e.watch.at != NEVER { return "after a flood: ${seen.looks}, ${seen.changes}" }
+    if seen.looks != 4 || seen.changes != 0 || e.watch.at != NEVER { return "after a flood: ${seen.looks}, ${seen.changes}" }
     // Nobody says that the machine moved, or it is no news.
     Place.move_to(["127.0.0.1", "192.168.1.9"])
     for said in [Notice.Host, .Asked] { std.sys.Net.send(system, message_of(said))? }
     works(mut e, mut seen, 5_500)?
-    if seen.looks != 5 || e.watch.at != NEVER { return "it looks by the clock: ${seen.looks}" }
+    if seen.looks != 4 || e.watch.at != NEVER { return "it looks by the clock: ${seen.looks}" }
     // Now it does, in many words.
     let start = std.perf.now_ns()
     for _ in 0..20 { std.sys.Net.send(system, message_of(.Address))? }
@@ -656,7 +654,7 @@ priv fn hears_system(mut e: End) -> str needs { std.sys.Host, bquic.native.Nativ
     if seen.changes != 1 || took < 250 || took > 900 { return "it hears of the change after $took ms: ${seen.changes}" }
     // A few more looks, and then none.
     works(mut e, mut seen, 4_500)?
-    if seen.changes != 1 || seen.looks > 12 || e.watch.at != NEVER { return "afterwards: ${seen.looks} looks, ${seen.changes} changes" }
+    if seen.changes != 1 || seen.looks > 11 || e.watch.at != NEVER { return "afterwards: ${seen.looks} looks, ${seen.changes} changes" }
     ""
 }
 

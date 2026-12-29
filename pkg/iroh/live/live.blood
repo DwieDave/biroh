@@ -324,10 +324,11 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     if !named.is_empty() && socks.is_empty_linear() { fail .Io { why: "none of the addresses to listen on is to be had" } }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let news = news_from(if config.watch_network { bquic.network_news() } else { .None }, mut poller)
+    let had: Option<Whereabouts> = if config.watch_network { .Some(here()) } else { .None }
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
+        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
         ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
