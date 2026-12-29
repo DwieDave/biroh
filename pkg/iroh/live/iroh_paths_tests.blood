@@ -279,12 +279,12 @@ priv fn houses_of(at: iroh.Binding) -> Vec<std.sys.SocketAddr> needs { iroh.Endp
     all
 }
 
-priv fn end_relays(move all: Vec<RelayServer>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } { std.Vec.drain_with(move all) { move r => r.close() } }
+priv fn end_relays(move all: Vec<RelayServer>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } { std.Vec.drain_with(move all) { move r => r.close() } }
 
-priv fn Scene.new(a: Vec<u64>, b: Vec<u64>) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError } { Scene.with(a, b, std.sys.SocketAddr.localhost(0), false)? }
+priv fn Scene.new(a: Vec<u64>, b: Vec<u64>) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } { Scene.with(a, b, std.sys.SocketAddr.localhost(0), false)? }
 
 /// `wide`: they listen on every address of their machine.
-priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide: bool) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError } {
+priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide: bool) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } {
     let at = RelayServer.bind(RelayServerConfig { listen: relay_at })?
     let url = url_of(at)
     let relay: Vec<RelayServer> = Vec.new_linear()
@@ -306,7 +306,7 @@ priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide:
     Scene { relay: move relay, four: move four, six: move six, mail: move mail, mail6: move mail6, a: x, b: y, for_a: move for_a, for_b: move for_b, tick: 5 }
 }
 
-priv fn Scene.close(move s: Scene) needs { std.sys.Host, bquic.native.Native, iroh.Endpoint } {
+priv fn Scene.close(move s: Scene) needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Admission } {
     let Scene { relay, four, six, mail, mail6, a, b, for_a, for_b, .. } = move s
     // First, since an endpoint waits a second for its relay to hang up, and here no second passes.
     end_relays(move relay)

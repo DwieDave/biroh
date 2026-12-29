@@ -291,7 +291,7 @@ test "relays that cannot be reached do not hold up what goes through another" {
 }
 
 test "a relay does not start where another one listens" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .None) } {
         let relay = RelayServer.bind(plain())?
         let second = try RelayServer.bind(RelayServerConfig { listen: relay.addr })
         relay.close()
