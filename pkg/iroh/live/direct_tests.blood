@@ -60,8 +60,8 @@ priv fn hear(a: iroh.Binding, b: iroh.Binding, stream: iroh.Stream, len: u64, ms
 @derive(Copy)
 priv struct Pair { a: iroh.Binding, b: iroh.Binding, ours: iroh.Stream, theirs: iroh.Stream }
 
-priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { Missing, iroh.Error, std.NotFound, std.Malformed } {
-    let config = iroh.Config { alpns: [NET.clone()], max_paths: paths, relay: .Some(iroh.Relay { url: url.clone(), reflectors: if reflector is .Some(r) { [r] } else { [] } }), listen: [std.sys.SocketAddr.localhost(0)] }
+priv fn on_relay(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64, listen: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(0)]) -> Pair needs { iroh.Endpoint, std.test.Asserts } fails { Missing, iroh.Error, std.NotFound, std.Malformed } {
+    let config = iroh.Config { alpns: [NET.clone()], max_paths: paths, relay: .Some(iroh.Relay { url: url.clone(), reflectors: if reflector is .Some(r) { [r] } else { [] } }), listen: listen.clone() }
     let a = bind_as(0x33, config)?
     let b = bind_as(0x77, config)?
     let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
@@ -163,6 +163,157 @@ priv fn told_by_hand(url: str) -> bool needs { std.sys.Host, bquic.native.Native
         assert (try iroh.Endpoint.add_address(p.ours.conn, iroh.EndpointAddr { id: id_of(0x33), direct: to.direct.clone() })) is .Err(.Invalid { .. })
         iroh.Endpoint.add_address(p.ours.conn, iroh.EndpointAddr { id: to.id, direct: to.direct.clone() })?
         both_move(p, 5_000)?.0 == .Some(to.direct[0])
+    }
+}
+
+/// Lets a test take away IPv4 or IPv6, as a change of the network does. The relay stays.
+priv shareable service Leaving {
+    /// From now on only the other one is there, and this machine has an IPv4 address.
+    fn leave(v4: bool);
+    /// Whether a packet may go there.
+    fn lets(v4: bool) -> bool;
+    fn name();
+    fn is_named() -> bool;
+}
+
+@derive(Copy)
+priv struct Taken { v4: bool, v6: bool, named: bool }
+
+priv fn drop_taken(move all: std.sync.Shared<std.sync.Mutex<Taken>>) { std.sync.Shared.release_mutex<Taken>(move all) }
+
+priv layer Leaving.Kept: Leaving {
+    let left: std.sync.Shared<std.sync.Mutex<Taken>> = std.sync.Shared.new_mutex<Taken>(Taken { v4: false, v6: false, named: false })
+    defer drop_taken(move left)
+    fn leave(v4: bool) { std.sync.Shared.with_mutex(left) { mut s => s = Taken { v4, v6: !v4, named: true } } }
+    fn lets(v4: bool) -> bool { std.sync.Shared.with_mutex(left) { mut s => if v4 { !s.v4 } else { !s.v6 } } }
+    fn name() { std.sync.Shared.with_mutex(left) { mut s => s.named = true } }
+    fn is_named() -> bool { std.sync.Shared.with_mutex(left) { mut s => s.named } }
+}
+
+/// Whoever asks for every IPv4 address of this machine gets 127.0.0.1, and hears of it only once `Leaving` names it.
+priv layer LeftNet: std.sys.Net needs { std.sys.Net, Leaving } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, if addr.is_v4() { std.sys.SocketAddr.localhost(addr.port()) } else { std.sys.SocketAddr.localhost_v6(addr.port()) })? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { if Leaving.is_named() { [std.sys.Ipv4Addr.LOCALHOST] } else { [] } }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { if Leaving.lets(addr.is_v4()) { std.sys.Net.send_to(fd, addr, bytes)? } else { bytes.len() } }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// Where `conn` goes now, if that is direct.
+priv fn way_now(conn: iroh.Conn) -> Option<std.sys.SocketAddr> needs { iroh.Endpoint } fails { iroh.Error } {
+    for w in ways(conn)? { if w.1 { return w.0 } }
+    .None
+}
+
+/// Runs both in short steps, so that a packet is there and back well under `GOOD_NS`.
+priv fn quick(p: Pair) needs { iroh.Endpoint } fails { iroh.Error } { for at in [p.a, p.b] { let _ = iroh.Endpoint.next(at, 1)? } }
+
+/// Runs both until they are direct, over IPv4 or not as `v4` says, and each has heard `words` from the other one, for at most `ms`.
+/// After how many ms they were direct, and after how many both had heard it.
+priv fn direct_after(p: Pair, v4: bool, words: str, ms: u64) -> (u64, u64) needs { iroh.Endpoint, std.sys.Clock } fails { iroh.Error } {
+    let start = std.sys.Clock.now()
+    let (got_a, got_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (direct, heard) = (NEVER, NEVER)
+    loop {
+        quick(p)?
+        let _ = iroh.Endpoint.read(p.ours, mut got_a, 100)?
+        let _ = iroh.Endpoint.read(p.theirs, mut got_b, 100)?
+        let took = (std.sys.Clock.now() - start) / MILLI
+        if direct == NEVER && way_now(p.ours.conn)? is .Some(x) && way_now(p.theirs.conn)? is .Some(y) && x.is_v4() == v4 && y.is_v4() == v4 { direct = took }
+        if heard == NEVER && got_a.view_of() == std.bytes.of_str(words) && got_b.view_of() == std.bytes.of_str(words) { heard = took }
+        if took > ms || (direct != NEVER && heard != NEVER) { return (direct, heard) }
+    }
+}
+
+/// How long it takes until both are direct again when one of them changes its network, whoever dialled if `first`. From IPv6 to IPv4 while the
+/// connection is quiet, so that nothing under way shows that a path is gone. Then back, while both say something: until they are direct, and until
+/// that is heard.
+priv fn there_and_back(url: str, first: bool) -> (u64, u64, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Leaving.Kept } { provide { LeftNet } { provide { Live } {
+        // The other one's address has to be known by then, one's own is new.
+        if first { Leaving.name() }
+        let p = on_relay(url, .None, 8, [std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.localhost_v6(0)])?
+        iroh.Endpoint.trust(p.theirs.conn)
+        assert direct_after(p, false, "", 5_000)?.0 != NEVER
+        for _ in 0..500 { quick(p)? }
+        assert way_now(p.ours.conn)? is .Some(x) && !x.is_v4()
+        let who = if first { p.a } else { p.b }
+        Leaving.leave(false)
+        iroh.Endpoint.network_changed(who)
+        let (there, _) = direct_after(p, true, "", 6_000)?
+        for _ in 0..200 { quick(p)? }
+        Leaving.leave(true)
+        // A phone says it several times.
+        for _ in 0..3 {
+            iroh.Endpoint.network_changed(who)
+            quick(p)?
+        }
+        for s in [p.ours, p.theirs] { say(s, "on")? }
+        let (back, heard) = direct_after(p, false, "on", if first { 6_000 } else { 1_000 })?
+        (there, back, heard)
+    } } }
+}
+
+test "a connection that was quiet is direct again right after either side changed its network" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let url = "http://${up.recv()?.relay.text()}"
+            for first in [true, false] {
+                let (there, back, heard) = there_and_back(url, first)?
+                assert there < 1_000 && heard < 1_000
+                // The other one knows this address already, so nothing new has it look sooner than `LEAST_NS` after the last time.
+                assert !first || back < 1_000
+            }
+        }
+    }
+}
+
+/// How many PINGs line 0 has sent, on all its paths.
+priv fn pings(e: End) -> u64 {
+    let n: u64 = 0
+    for p in e.lines[0].quic.paths() { if e.lines[0].quic.path_stats(p.id) is .Some(s) { n += s.frames_sent.ping } }
+    n
+}
+
+/// How many paths line 0 of `a` has, and how many PINGs it sends for one word of a new network, for five in one go, and for five one after
+/// the other.
+priv fn asked_paths(mut a: End, mut b: End) -> (u64, Vec<u64>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+{
+    let (count, asked): (u64, Vec<u64>) = (50, [])
+    for (words, apart) in [(0u64, 0u64), (1, 0), (5, 0), (5, 1)] {
+        let before = pings(a)
+        for _ in 0..words {
+            a.network_changed()
+            if apart > 0 { alone(mut a, apart, mut count)? }
+        }
+        for _ in 0..20 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+        }
+        asked.push(pings(a) - before)
+    }
+    (a.lines[0].quic.paths().len(), asked)
+}
+
+test "after a change of the network each path is asked once, by whoever called and by whoever was called" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for called in [false, true] {
+            let (a, b) = two_here()?
+            let _ = try meet(mut a, mut b)
+            let got: Option<(u64, Vec<u64>)> = if called { try asked_paths(mut b, mut a) } else { try asked_paths(mut a, mut b) }
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            let .Some((paths, asked)) = got else { fail std.NotFound {} }
+            // Nothing else asks by then.
+            assert asked[1] == paths && asked[2] == paths && asked[3] <= 5 * paths
+        }
     }
 }
 
