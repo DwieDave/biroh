@@ -54,6 +54,8 @@ test "frames from the relay decode as iroh encodes them" {
     let batch = unhex("07${KEY_42}030006$HELLO")
     assert RelayFrame.decode(batch)? == RelayFrame.Packets { from: id, ecn: 3, segment: 6, at: 36 }
     assert std.text.from_utf8_slice(batch[36..batch.len()])? == "Hello World!"
+    assert RelayFrame.decode(unhex("06${KEY_42}00"))? == RelayFrame.Packets { from: id, ecn: 0, segment: 0, at: 34 }
+    assert RelayFrame.decode(unhex("07${KEY_42}000006"))? == RelayFrame.Packets { from: id, ecn: 0, segment: 6, at: 36 }
     assert RelayFrame.decode(unhex("00${"07".repeat(16)}"))? == RelayFrame.Challenge([7; 16])
     assert RelayFrame.decode(unhex("02"))? == RelayFrame.Confirmed
     assert RelayFrame.decode(unhex("03026e6f"))? == RelayFrame.Denied { why: "no" }
@@ -137,6 +139,7 @@ test "the relay passes a client's packets on under the sender's id" {
     assert ClientFrame.decode(batch)? == ClientFrame.Packets { to: id_2a() }
     forward(mut batch, [9; 32])
     assert RelayFrame.decode(batch)? == RelayFrame.Packets { from: [9; 32], ecn: 3, segment: 6, at: 36 }
+    for short in ["04${KEY_42}00", "05${KEY_42}000006"] { assert ClientFrame.decode(unhex(short))? == ClientFrame.Packets { to: id_2a() } }
     assert ClientFrame.decode(unhex("092a2a2a2a2a2a2a2a"))? == ClientFrame.Ping([42; 8])
     // Too short, and what only a relay says.
     for bad in ["", "04", "04$KEY_42", "05${KEY_42}0300", "09", "06${KEY_42}03$HELLO", "02"] {

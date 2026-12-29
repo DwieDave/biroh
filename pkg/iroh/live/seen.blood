@@ -58,7 +58,7 @@ fn End.keep_log(mut e: End, raw: u64, mut quic: bquic.Connection) {
 
 /// What is known of the network. The rest comes with whoever finds it out.
 fn End.report(e: End) -> iroh.NetReport {
-    let r = iroh.NetReport { udp_v4: false, udp_v6: false, public_v4: .None, public_v6: .None, varies: .None, mapped: .None, captive: .None, relays: e.relays() }
+    let r = iroh.NetReport { udp_v4: false, udp_v6: false, public_v4: .None, public_v6: .None, varies: .None, mapped: .None, captive: e.survey.portal.captive, relays: e.relays() }
     for s in e.socks.view_linear() {
         let .Some(at) = s.seen else { continue }
         if at.is_v4() {
@@ -71,6 +71,7 @@ fn End.report(e: End) -> iroh.NetReport {
     }
     // Whoever has a direct path has UDP, whether anybody told us our address or not.
     for l in e.lines.view_linear() { if l.up && l.route is .Direct(at) { if at.is_v4() { r.udp_v4 = true } else { r.udp_v6 = true } } }
+    e.report_networks(mut r)
     r
 }
 

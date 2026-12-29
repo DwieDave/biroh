@@ -50,10 +50,10 @@ fn End.ask_anew(mut e: End) needs { bquic.native.Native } {
 }
 
 /// A connection from socket `i` to `to`, where the host of `r` tells our address.
-priv fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> bquic.Connection needs { bquic.native.Native } fails { bquic.Error, iroh.Error } {
+fn End.scout_to(e: End, i: u64, r: iroh.Relay, to: std.sys.SocketAddr, now: u64) -> bquic.Connection needs { bquic.native.Native } fails { bquic.Error, iroh.Error } {
     let host = iroh.RelayUrl.parse(r.url)?.name()
     // As iroh's client. Its packets also keep the NAT's mapping.
-    let transport = bquic.TransportConfig { take_observed: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: bquic.MIN_INITIAL_UDP_PAYLOAD }
+    let transport = bquic.TransportConfig { take_observed: true, keep_alive_ms: 25_000, max_idle_timeout_ms: 35_000, handshake_timeout_ms: 3_000, max_udp_payload_size: bquic.MIN_INITIAL_UDP_PAYLOAD, initial_max_streams_bidi: 0, initial_max_streams_uni: 0 }
     let near = e.socks.view_linear()[i].near
     if r.ca_sha256 is .None && !e.trusted.is_empty_linear() { return bquic.Connection.client_with_tls(e.trusted.view_linear()[1], host, transport, near, to, now)? }
     let ctx = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: [DISCOVERY] })?
@@ -100,7 +100,8 @@ fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, no
     let near = e.socks[i].near
     if (try e.socks[i].scout[0].read_packet(packet, near, from, now)) is .Err(_) { return drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
     if e.socks[i].scout[0].seen_at() is .Some(at) {
-        let at = unmapped(at)
+        // A host that listens for IPv6 and IPv4 at once sees `::ffff:192.0.2.1`.
+        let at = iroh.plain(at)
         if at.is_v4() == near.is_v4() { e.saw(i, at, now) }
     }
 }
@@ -112,13 +113,6 @@ fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr, now: u64) needs { std.sys
     e.socks[i].seen = .Some(at)
     e.socks[i].seen_at = now
     e.tell_address()
-}
-
-/// A host that listens for IPv6 and IPv4 at once sees `::ffff:192.0.2.1`.
-priv fn unmapped(at: std.sys.SocketAddr) -> std.sys.SocketAddr {
-    let .V6(ip) = at.ip() else { return at }
-    let b = ip.octets()
-    if b[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]), at.port()) } else { at }
 }
 
 /// When socket `s` has to do something about its address.

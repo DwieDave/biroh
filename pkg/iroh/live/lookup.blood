@@ -108,7 +108,7 @@ priv fn Server.start_or_stop(mut s: Server) {
 
 fn End.set_published(mut e: End, url: str, addr: Option<iroh.EndpointAddr>) needs { std.sys.Net } fails { iroh.Error } {
     let .Some(k) = e.servers.find_index({ s => s.l.url == url }) else { fail iroh.Error.Invalid { why: "no lookup server of ours is at $url" } }
-    iroh.check_published(e.key.id(), addr)?
+    iroh.check_published(e.id, addr)?
     e.servers[k].chosen = addr.clone()
     e.servers[k].start_or_stop()
     e.retell()
@@ -124,9 +124,9 @@ fn End.set_about(mut e: End, about: Option<str>) needs { std.sys.Net } fails { i
 
 /// The app says where a peer is, or that nobody there knows it.
 fn End.known(mut e: End, addr: iroh.EndpointAddr, source: str) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
-    if addr.relay is .Some(url) { let _ = iroh.RelayUrl.parse(url)? }
+    addr.check_relays()?
     let now = std.sys.Clock.now()
-    let nobody = is_nowhere(addr)
+    let nobody = addr.is_nowhere()
     if nobody { e.finder.said.forget(addr.id, source) } else { e.finder.said.add(addr, source) }
     let asking: Vec<u64> = []
     for k in 0..e.seeks.len() {
@@ -139,8 +139,6 @@ fn End.known(mut e: End, addr: iroh.EndpointAddr, source: str) needs { bquic.nat
     for raw in asking { e.end_seek(raw) }
     e.wake()
 }
-
-priv fn is_nowhere(addr: iroh.EndpointAddr) -> bool { addr.relay == .None && addr.direct.is_empty() }
 
 /// The dials to `peer`, and connections that came of one and are on the relay.
 priv fn End.dialling(e: End, peer: iroh.EndpointId) -> Vec<u64> {
@@ -188,7 +186,7 @@ priv fn End.tell(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.
     e.servers[k].told.said = .Some(addr.clone())
     e.servers[k].told.about = e.finder.about.clone()
     // Nothing to say. But whoever gave up its relay, or wants it so, takes back what it said, and one that is only away for now does not.
-    if is_nowhere(addr) && (e.servers[k].told.micros == 0 || !(e.ours.is_empty() || e.servers[k].chosen is .Some(_))) { return }
+    if addr.is_nowhere() && (e.servers[k].told.micros == 0 || !(e.ours.is_empty() || e.servers[k].chosen is .Some(_))) { return }
     // Never the same twice, also if the clock was set back.
     e.finder.micros = std.num.max(std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000, e.finder.micros + 1)
     e.servers[k].told.micros = e.finder.micros
@@ -258,6 +256,12 @@ priv fn End.fitting(e: End, raw: u64, addr: iroh.EndpointAddr, open: u64) -> iro
     fresh.direct.retain() { a => !tried.contains(a) }
     let kept = had + SPARE * open
     fresh.direct.truncate(std.num.max(if MAX_WAYS > kept { MAX_WAYS - kept } else { 0 }, SPARE))
+    // Of the few relays one is kept for each of the others, and one is what everyone gets.
+    let (vias, relays) = (e.vias(raw), addr.relays())
+    relays.retain() { url => !vias.any({ v => e.link(v) is .Some(k) && e.links.view_linear()[k].text == url }) }
+    relays.truncate(std.num.max(MAX_RELAYS - std.num.min(vias.len() + open, MAX_RELAYS), 1))
+    fresh.relay = relays.get_cloned(0)
+    fresh.more_relays = if relays.is_empty() { [] } else { relays.slice(1, relays.len()) }
     fresh
 }
 

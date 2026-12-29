@@ -1,0 +1,349 @@
+/// The mapper against a router of our own on 127.0.0.1. No packet leaves this machine.
+namespace iroh.portmap
+
+/// What the router can do, and how it misbehaves.
+priv struct Ways {
+    pcp: bool = false, pmp: bool = false, upnp: bool = false,
+    /// What it answers to orders for a port, one after the other, before it says yes.
+    no: Vec<u64> = [],
+    /// So many datagrams it does not hear.
+    deaf: u64 = 0,
+    ip: std.sys.Ipv4Addr = PUBLIC, lease: u32 = 3_600,
+    trick: Trick = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Trick { None, OtherSocket, OtherNonce, OtherHost, Endless, Mute }
+
+priv linear struct Call { fd: std.os.Fd, got: std.bytes.Bytes }
+
+priv linear struct Router { search: std.os.Fd, service: std.os.Fd, pages: std.os.Fd, other: std.os.Fd, calls: Vec<Call>, ways: Ways, heard: Vec<str> }
+
+priv fn udp_here() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { open_udp(true)? }
+
+priv fn router(ways: Ways) -> Router needs { std.sys.Net } fails { std.sys.IoError } {
+    let pages = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move pages)
+    std.sys.Net.set_nonblocking(pages, true)?
+    let search = udp_here()?
+    errdefer std.sys.Net.close_quiet(move search)
+    let service = udp_here()?
+    errdefer std.sys.Net.close_quiet(move service)
+    let other = udp_here()?
+    Router { search: move search, service: move service, pages: move pages, other: move other, calls: Vec.new_linear(), ways: ways.clone(), heard: [] }
+}
+
+priv fn Call.drop(move c: Call) needs { std.sys.Net } {
+    let Call { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Router.drop(move r: Router) needs { std.sys.Net } {
+    let Router { search, service, pages, other, calls, .. } = move r
+    Vec.drain_with(move calls) { move c => c.drop() }
+    std.sys.Net.close_quiet(move search)
+    std.sys.Net.close_quiet(move service)
+    std.sys.Net.close_quiet(move pages)
+    std.sys.Net.close_quiet(move other)
+}
+
+priv fn Router.rules(r: Router) -> Rules needs { std.sys.Net } fails { std.sys.IoError } {
+    Rules { search: std.sys.SocketAddr.localhost(std.sys.Net.local_port(r.search)?), service: std.sys.Net.local_port(r.service)?, loopback: true }
+}
+
+/// What it heard since it was asked last.
+priv fn Router.said(mut r: Router) -> str { std.text.join(std.mem.take(mut r.heard), ", ") }
+
+/// Answers whatever is there.
+priv fn Router.work(mut r: Router) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(r.search, mut b, 4_096) catch { std.sys.IoError { .. } => break }
+        r.heard.push("search")
+        if r.is_deaf() { continue }
+        let host = if r.ways.trick == .OtherHost { "192.0.2.1" } else { "127.0.0.1" }
+        let text = "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://$host:${std.sys.Net.local_port(r.pages)?}/root.xml\r\n\r\n"
+        let _ = std.sys.Net.send_to(r.search, from.addr, std.bytes.of_str(text))?
+    }
+    loop {
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(r.service, mut b, 4_096) catch { std.sys.IoError { .. } => break }
+        let answer = r.answer(b)
+        if r.is_deaf() || answer.is_empty() { continue }
+        let _ = if r.ways.trick == .OtherSocket { std.sys.Net.send_to(r.other, from.addr, answer)? } else { std.sys.Net.send_to(r.service, from.addr, answer)? }
+    }
+    let come = try std.sys.Net.accept_nonblocking(r.pages)
+    if move come is .Ok(fd) {
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        r.calls.push_linear(Call { fd: move fd, got: std.bytes.Bytes.new() })
+    }
+    let still: Vec<Call> = Vec.new_linear()
+    while !r.calls.is_empty_linear() {
+        let popped = try r.calls.pop_linear()
+        let .Ok(c) = move popped else { break }
+        if r.serve(mut c) { c.drop() } else { still.push_linear(move c) }
+    }
+    drop_none(move std.mem.replace(mut r.calls, move still))
+}
+
+priv fn drop_none(move all: Vec<Call>) needs { std.sys.Net } { Vec.drain_with(move all) { move c => c.drop() } }
+
+priv fn Router.is_deaf(mut r: Router) -> bool {
+    if r.ways.deaf == 0 { return false }
+    r.ways.deaf -= 1
+    true
+}
+
+/// To a question by PCP or NAT-PMP, or nothing.
+priv fn Router.answer(mut r: Router, b: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = b.to_vec()
+    if b[0] == 2 {
+        r.heard.push("pcp ${std.bytes.load_u32_be(b, 4)}")
+        if !r.ways.pcp { return if r.ways.pmp { [0, 129, 0, 1, 0, 0, 0, 9] } else { [] } }
+        all[1] = 0x81
+        for k in 8..24u64 { all[k] = 0 }
+        if r.ways.trick == .OtherNonce { all[24] ^= 1 }
+        all[42] = 0x1b
+        all[43] = 0x58
+        for k in 0..4u64 { all[56 + k] = r.ways.ip.octets()[k] }
+        for k in 0..4u64 { all[4 + k] = (r.ways.lease >> (24 - 8 * k.to_u32()) & 0xff).to_u8() }
+        return all
+    }
+    if b[1] == 0 {
+        r.heard.push("pmp ip")
+        let o = r.ways.ip.octets()
+        return if r.ways.pmp { [0, 128, 0, 0, 0, 0, 0, 9, o[0], o[1], o[2], o[3]] } else { [] }
+    }
+    r.heard.push("pmp ${std.bytes.load_u16_be(b, 6)} ${std.bytes.load_u32_be(b, 8)}")
+    if r.ways.pmp { [0, 129, 0, 0, 0, 0, 0, 9, b[4], b[5], 0x1b, 0x58, b[8], b[9], b[10], b[11]] } else { [] }
+}
+
+/// Serves a page. True when the connection is over.
+priv fn Router.serve(mut r: Router, mut c: Call) -> bool needs { std.sys.Net } {
+    let _ = std.sys.Net.recv_upto(c.fd, mut c.got, 65_536) ?? 0
+    let text = ascii(c.got.view_of())
+    let head = text.find("\r\n\r\n") ?? { return false }
+    if text.len() - head - 4 < (std.num.parse_u64(header(text[0..head].clone(), "content-length")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }) { return false }
+    if r.ways.trick == .Mute { return false }
+    if text.starts_with("GET") {
+        if r.ways.trick == .Endless {
+            // As much as goes at a time, and never the end.
+            let more = "HTTP/1.1 200 OK\r\n\r\n"
+            for _ in 0..4_000 { more.push("<a>0123456789</a>") }
+            let _ = std.sys.Net.send_vectored2(c.fd, std.bytes.of_str(more), b"") ?? 0
+            return false
+        }
+        r.heard.push("describe")
+        std.sys.Net.send(c.fd, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n$DESCRIPTION")) ?? ()
+        return true
+    }
+    let all = leaves(text[head + 4..text.len()].clone()) ?? []
+    let action = header(text[0..head].clone(), "soapaction")
+    let (said, code): (str, u64) = if action.contains("#Add") {
+        ("add ${value(all, "NewExternalPort")} ${value(all, "NewInternalPort")} ${value(all, "NewInternalClient")} ${value(all, "NewProtocol")} ${value(all, "NewLeaseDuration")}", if r.ways.upnp { r.ways.no.try_remove(0) ?? 0 } else { 501 })
+    } else if action.contains("#Delete") { ("delete ${value(all, "NewExternalPort")} ${value(all, "NewProtocol")}", 0) } else { ("ip", 0) }
+    r.heard.push(said)
+    let answer = if code == 0 { "HTTP/1.1 200 OK\r\n\r\n<e:E><b><u:R><NewExternalIPAddress>${r.ways.ip.text()}</NewExternalIPAddress></u:R></b></e:E>" } else { "HTTP/1.1 500 No\r\n\r\n<e><errorCode>$code</errorCode></e>" }
+    std.sys.Net.send(c.fd, std.bytes.of_str(answer)) ?? ()
+    true
+}
+
+/// Lets time pass for both until `to`, by a clock of the test's own. How often the address became another.
+priv fn pass(mut m: Mapper, mut r: Router, mut now: u64, to: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let changes: u64 = 0
+    while now < to {
+        if m.step(now) { changes += 1 }
+        r.work()?
+        if m.stage == .Rest { now = std.num.max(now, std.num.min(to, m.due(now))) } else {
+            now = std.num.min(to, now + 10 * MILLI)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    changes
+}
+
+priv const HOUR: u64 = 3_600 * SECOND
+
+/// What a router of this kind hears in the first seconds, in the next six minutes and at the end, and what we have after the first.
+priv fn story(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let r = router(ways)?
+    errdefer r.drop()
+    let m = Mapper.new(5000, r.rules()?)?
+    let now: u64 = SECOND
+    let told = try tell(mut m, mut r, mut now)
+    m.close()
+    // Even on one machine a packet may come a moment after it was sent.
+    for _ in 0..2_000 {
+        r.work() ?? ()
+        if !r.heard.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let last = r.said()
+    r.drop()
+    match told { .Ok(text) => "$text | $last", .Err(_) => "failed" }
+}
+
+priv fn tell(mut m: Mapper, mut r: Router, mut now: u64) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let changes = pass(mut m, mut r, mut now, 10 * SECOND)?
+    let at = if m.mapped() is .Some(a) { a.text() } else { "none" }
+    let first = r.said()
+    changes += pass(mut m, mut r, mut now, 370 * SECOND)?
+    "$first | $changes $at | ${r.said()}"
+}
+
+test "each protocol gets us a port, asks for it again every five minutes and gives it back" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        assert story(Ways { pcp: true, pmp: true, upnp: true })? == "search, pcp 3600 | 1 203.0.113.7:7000 | pcp 3600 | pcp 0"
+        assert story(Ways { pmp: true, upnp: true })? == "search, pcp 3600, pmp 5000 7200, pmp ip | 1 203.0.113.7:7000 | pmp 7000 7200, pmp ip | pmp 0 0"
+        assert story(Ways { upnp: true })? == "search, pcp 3600, pcp 3600, pmp 5000 7200, pmp 5000 7200, describe, add 5000 5000 127.0.0.1 UDP 7200, ip | 1 203.0.113.7:5000 | add 5000 5000 127.0.0.1 UDP 7200, ip | delete 5000 UDP"
+    }
+}
+
+/// The first part of a story: what the router heard in ten seconds, and what we had then.
+priv fn start(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let parts = story(ways)?.split(" | ")
+    "${parts[0]} | ${parts[1]}"
+}
+
+test "a lost question is asked again" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        assert start(Ways { pcp: true, deaf: 1 })? == "search, search, pcp 3600 | 1 203.0.113.7:7000"
+        assert start(Ways { pcp: true, deaf: 2 })? == "search, search, search, pcp 3600 | 1 203.0.113.7:7000"
+    }
+}
+
+test "UPnP's refusals lead to another port, a port without an end, or none" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let before = "search, pcp 3600, pcp 3600, pmp 5000 7200, pmp 5000 7200, describe"
+        let taken = start(Ways { upnp: true, no: [718] })?
+        let tries = taken.split(", add ")
+        assert tries.len() == 3 && !tries[2].starts_with("5000 ") && tries[2].contains(" 5000 127.0.0.1 UDP 7200, ip | 1 203.0.113.7:")
+        assert start(Ways { upnp: true, no: [725] })? == "$before, add 5000 5000 127.0.0.1 UDP 7200, add 5000 5000 127.0.0.1 UDP 0, ip | 1 203.0.113.7:5000"
+        assert start(Ways { upnp: true, no: [606, 606, 606, 606] })? == "$before, add 5000 5000 127.0.0.1 UDP 7200 | 0 none"
+        let never: Vec<u64> = []
+        for _ in 0..40 { never.push(718) }
+        let all = start(Ways { upnp: true, no: never })?
+        assert all.split(", add ").len() == 10 && all.ends_with("| 0 none")
+    }
+}
+
+test "what does not come from the router, or leads away from it, counts for nothing" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        assert start(Ways { trick: .OtherHost, pcp: true })?.ends_with("| 0 none")
+        for trick in [Trick.OtherSocket, .OtherNonce] {
+            let heard = start(Ways { trick, pcp: true })?
+            assert heard.contains("pcp 3600, pcp 3600, pmp") && heard.ends_with("| 0 none")
+        }
+        for trick in [Trick.Endless, .Mute] { assert start(Ways { trick, upnp: true })?.ends_with("| 0 none") }
+        for ip in [std.sys.Ipv4Addr.from_bits(0), std.sys.Ipv4Addr.from_octets([224, 0, 0, 1])] { assert start(Ways { ip, pcp: true })?.ends_with("| 0 none") }
+        assert start(Ways { lease: 0, pcp: true })?.ends_with("| 0 none")
+    }
+}
+
+/// A machine with these addresses.
+priv layer Homes: std.sys.Net needs { std.sys.Net } {
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        [std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_octets([10, 1, 0, 9]), std.sys.Ipv4Addr.from_octets([10, 9, 0, 9]), std.sys.Ipv4Addr.from_octets([203, 0, 113, 9])]
+    }
+    ..
+}
+
+test "only a router in a local network of ours is asked, and with our address there" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } { provide { Homes } {
+        let all: Vec<str> = []
+        for text in ["10.1.0.1", "10.9.0.1", "10.9.0.9", "192.168.1.1", "203.0.113.1", "127.0.0.1"] {
+            all.push(if ours_for(Rules {}, std.sys.Ipv4Addr.parse(text)?) is .Some(ip) { ip.text() } else { "-" })
+        }
+        assert std.text.join(all, " ") == "10.1.0.9 10.9.0.9 10.1.0.9 - - -"
+        // This machine is no router unless a test says so.
+        let r = router(Ways { pcp: true })?
+        errdefer r.drop()
+        let strict = r.rules()?
+        strict.loopback = false
+        let n = Mapper.new(5000, strict)?
+        let now: u64 = SECOND
+        let changes = try pass(mut n, mut r, mut now, 10 * SECOND)
+        let heard = r.said()
+        r.drop()
+        Mapper.close_quietly(move n)
+        assert changes == .Ok(0) && heard.starts_with("search") && !heard.contains("pcp")
+    } }
+}
+
+/// What becomes of a port when the router is restarted, is gone, comes back, and when the network is another.
+priv fn hard_times(mut m: Mapper, mut r: Router) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = SECOND
+    let _ = pass(mut m, mut r, mut now, 10 * SECOND)?
+    if m.mapped().is_none() || r.said() == "" { return "no port" }
+    // Restarted, it knows nothing, and is asked again soon.
+    let _ = pass(mut m, mut r, mut now, 310 * SECOND)?
+    if r.said() != "pcp 3600" { return "not asked again" }
+    // Gone: what it gave us counts until its lease ends, and not longer.
+    r.ways.deaf = 1_000_000
+    if pass(mut m, mut r, mut now, 3_800 * SECOND)? != 0 || m.mapped().is_none() { return "gone too early" }
+    if pass(mut m, mut r, mut now, 4_000 * SECOND)? != 1 || m.mapped().is_some() { return "not gone" }
+    // It is looked for ever more rarely, at most every 15 minutes, with four questions a time.
+    let _ = r.said()
+    let _ = pass(mut m, mut r, mut now, now + 4 * HOUR)?
+    let searches = r.said().split(", ").len()
+    if searches < 56 || searches > 72 { return "$searches searches" }
+    r.ways.deaf = 0
+    if pass(mut m, mut r, mut now, now + 901 * SECOND)? != 1 { return "not back" }
+    // Another network: nothing counts any more, and the search begins at once.
+    let _ = r.said()
+    m.start_over()
+    if m.mapped().is_some() { return "still there" }
+    if pass(mut m, mut r, mut now, now + SECOND)? != 1 || r.said() != "search, pcp 3600" { return "no new start" }
+    ""
+}
+
+test "a port is asked for again from a router that restarted, withdrawn when its lease ends, and found again" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let r = router(Ways { pcp: true })?
+        errdefer r.drop()
+        let m = Mapper.new(5000, r.rules()?)?
+        let wrong = try hard_times(mut m, mut r)
+        Mapper.close_quietly(move m)
+        r.drop()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(_) => "failed" }
+        assert said == ""
+    }
+}
+
+/// Gives a port back to a router that has stopped to answer. What went wrong.
+priv fn leaves_mute(mut m: Mapper, mut r: Router) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = SECOND
+    let _ = pass(mut m, mut r, mut now, 10 * SECOND)?
+    if m.mapped().is_none() { return "no port" }
+    r.ways.trick = .Mute
+    m.give_back(now)
+    if m.mapped().is_some() || m.is_back() { return "it does not wait for the router" }
+    let _ = pass(mut m, mut r, mut now, now + BACK_NS / 2)?
+    if m.is_back() { return "it gives up early" }
+    // Another network makes no new start of it, either.
+    m.start_over()
+    let _ = pass(mut m, mut r, mut now, now + BACK_NS)?
+    if !m.is_back() { return "it waits for ever" }
+    let _ = r.said()
+    let _ = pass(mut m, mut r, mut now, now + HOUR)?
+    r.said()
+}
+
+test "giving a port back ends even if the router says nothing, and no other is asked for" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let r = router(Ways { upnp: true })?
+        errdefer r.drop()
+        let m = Mapper.new(5000, r.rules()?)?
+        let wrong = try leaves_mute(mut m, mut r)
+        Mapper.close_quietly(move m)
+        r.drop()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(_) => "failed" }
+        assert said == ""
+    }
+}
+
+/// Without giving anything back.
+priv fn Mapper.close_quietly(move m: Mapper) needs { std.sys.Net } {
+    let Mapper { fd, .. } = move m
+    drop_all(move fd)
+}

@@ -256,3 +256,111 @@ test "two relays left at once each see an orderly end, with something of theirs 
         for r in relays.view_linear() { assert (std.sys.Net.recv_upto(r, mut got, 100) ?? 1) == 0 }
     }
 }
+
+/// What a relay that speaks one version only was offered, one connection after the other, and whether the last of them logged in.
+@derive(Eq, Show)
+priv struct Met { offered: Vec<str>, is_in: bool }
+
+/// Steps `l` until `done`, for two seconds at most. Its own clock stands still, so that it does nothing that has to wait for a pause.
+priv fn goes_on(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, done: |Link| -> bool) needs { std.sys.Host, bquic.native.Native } {
+    let notes: Vec<Note> = []
+    for _ in 0..2_000 {
+        l.ready = true
+        stepped(mut l, mut poller, key, SECOND, mut notes)
+        if done(l) { return }
+        std.sys.Clock.sleep(std.time.nanos(MILLI))
+    }
+}
+
+/// Everybody who comes and offers something else than `version` hears `no`. Not `named`: the relay takes the offer without a word on which
+/// version it speaks. Then `offered` is what we say of it, and `is_in` whether we signed its challenge.
+priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let l = link_new(iroh.Relay { url: url.clone(), is_old })?
+    defer link_close(move l, mut poller)
+    let met = Met { offered: [], is_in: false }
+    let notes: Vec<Note> = []
+    for _ in 0..5 {
+        stepped(mut l, mut poller, key, SECOND, mut notes)
+        // It pauses.
+        if l.stage == .Waiting { break }
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        goes_on(mut l, mut poller, key) { l => l.stage == .Upgrading && !l.ws.has_tx() && l.sealed_at == l.sealed.len() }
+        let got = std.bytes.Bytes.new()
+        while !got.to_str()?.ends_with("\r\n\r\n") { if std.sys.Net.recv_upto(client, mut got, 4_096)? == 0 { return met } }
+        let (offer, ws_key): (str, str) = ("", "")
+        for line in got.to_str()?.split("\r\n") {
+            if line.starts_with("Sec-WebSocket-Protocol: ") { offer = line[24..line.len()].clone() }
+            if line.starts_with("Sec-WebSocket-Key: ") { ws_key = line[19..line.len()].clone() }
+        }
+        met.offered.push(offer.clone())
+        let out = std.bytes.Bytes.new()
+        if offer != "iroh-relay-v$version" {
+            std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 $no\r\nContent-Length: 0\r\n\r\n"))?
+            goes_on(mut l, mut poller, key) { l => l.stage != .Upgrading }
+            continue
+        }
+        let _ = http.write_websocket_upgrade(mut out, ws_key, if named { "Sec-WebSocket-Protocol: $offer\r\n" } else { "" }, b"")
+        let message = std.bytes.Bytes.new()
+        iroh.push_challenge(mut message, [7u8; 16])
+        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, message.view_of(), .None)
+        std.sys.Net.send(client, out.view_of())?
+        std.sys.Net.set_nonblocking(client, true)?
+        got.clear()
+        let login: Vec<u8> = []
+        for _ in 0..2_000 {
+            l.ready = true
+            stepped(mut l, mut poller, key, SECOND, mut notes)
+            let _ = std.sys.Net.recv_upto(client, mut got, 4_096) ?? 0
+            if http.ws_decode_frame(got.view_of(), iroh.RELAY_MAX_PACKET) is .Frame { frame, .. } {
+                login = frame.payload.clone()
+                break
+            }
+            if l.stage == .Waiting { break }
+            std.sys.Clock.sleep(std.time.nanos(MILLI))
+        }
+        if !named { return Met { offered: downs(notes), is_in: !login.is_empty() } }
+        if login.len() != 98 || login[33] != 64 || login[1..33] != key.id().to_bytes() { break }
+        let proven = if version == 3 { iroh.read_login(login, [7u8; 16], [iroh.RelayUrl.parse(url)?]) is .Some(_) }
+            else { key.id().verify(std.hash.blake3_derive_key("iroh-relay handshake v1 challenge signature", [7u8; 16]), login[34..98]) }
+        out.clear()
+        message.clear()
+        iroh.push_confirmed(mut message)
+        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, message.view_of(), .None)
+        std.sys.Net.send(client, out.view_of())?
+        goes_on(mut l, mut poller, key) { l => l.stage == .Ready }
+        met.is_in = proven && l.stage == .Ready
+        break
+    }
+    met
+}
+
+test "a relay that does not say which version it speaks is refused at once, and before we sign" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for is_old in [false, true] { assert met_by(3, "", is_old, false)? == Met { offered: ["the relay refused the connection (HTTP 101)"], is_in: false } }
+    }
+}
+
+test "only a relay that is named as old is offered older versions, one after the other, and only if it asks for another one" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (three, two, one) = ("iroh-relay-v3", "iroh-relay-v2", "iroh-relay-v1")
+        for is_old in [false, true] { assert met_by(3, "426 Upgrade Required", is_old)? == Met { offered: [three.clone()], is_in: true } }
+        // What relays of 0.97 and 0.98 say, and what those of 1.7 say.
+        for no in ["400 Bad Request", "426 Upgrade Required"] {
+            assert met_by(2, no, true)? == Met { offered: [three.clone(), two.clone()], is_in: true }
+            assert met_by(1, no, true)? == Met { offered: [three.clone(), two.clone(), one.clone()], is_in: true }
+            assert met_by(1, no, false)? == Met { offered: [three.clone()], is_in: false }
+        }
+        // It does not want us, in no version.
+        assert met_by(1, "401 Unauthorized", true)? == Met { offered: [three.clone()], is_in: false }
+        // After the last one there is a pause.
+        assert met_by(9, "400 Bad Request", true)? == Met { offered: [three, two, one], is_in: false }
+    }
+}

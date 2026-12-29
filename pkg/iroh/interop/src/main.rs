@@ -155,6 +155,10 @@ async fn endpoint(key: SecretKey, relay: Option<RelayUrl>, ca: Option<Certificat
     if let Some(addr) = value("--dns") {
         builder = builder.address_lookup(DnsAddressLookup::builder(ORIGIN.into()).dns_resolver(DnsResolver::with_nameserver(addr.parse()?)));
     }
+    // Before it is bound: else its first record goes out without the text, and whoever asks early gets none.
+    if let Some(about) = value("--about") {
+        builder = builder.user_data_for_address_lookup(about.parse()?);
+    }
     if let Some(ca) = ca {
         builder = builder.ca_tls_config(CaTlsConfig::custom_roots([ca]));
     }
@@ -209,9 +213,6 @@ async fn serve(at: Option<RelayUrl>, mut ca: Option<CertificateDer<'static>>, wi
         (None, None)
     };
     let ep = endpoint(SecretKey::from_bytes(&[0x42; 32]), url.clone(), ca, classic, (Ipv4Addr::LOCALHOST, 0).into(), both).await?;
-    if let Some(about) = value("--about") {
-        ep.set_user_data_for_address_lookup(Some(about.parse()?));
-    }
     println!("id {}", ep.id());
     if let Some(url) = &url {
         println!("relay {url}");

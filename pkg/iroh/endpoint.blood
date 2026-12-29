@@ -191,6 +191,9 @@ pub struct Config {
     /// UDP addresses to listen on, port 0 for any free one. Empty: reachable by relay only. `[::]` beside another one is
     /// left out on a machine without IPv6.
     pub listen: Vec<std.sys.SocketAddr> = []
+    /// As `listen`, but one that the system refuses is left out, and tried again whenever the network changes. If addresses are named
+    /// and none is to be had, `bind` fails.
+    pub listen_if: Vec<std.sys.SocketAddr> = []
     /// The longest UDP payload, 1,200 to 8,940 bytes, in both directions, since the peer is told. Nobody needs to set it: how much
     /// a path carries is found by probing.
     pub max_packet: u64 = 8_940

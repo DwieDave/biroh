@@ -1,14 +1,17 @@
 /// The relay with several threads, against the same clients as in `server_tests`, which run beside it here.
 namespace iroh.live
 
-/// A relay with `threads` workers, until its task is cancelled. Says where it is.
-priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>)
+/// A relay with `threads` workers, or by `step` with none, until its task is cancelled. Says where it is.
+priv fn crew_at(threads: u64, tls: bool, there: std.sync.Channel<std.sys.SocketAddr>, rate: Option<Rate> = .None)
     needs { std.sys.Fs, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
-    let relay = RelayServer.bind(if tls { https() } else { plain() })?
+    let config = if tls { https() } else { plain() }
+    config.rate = rate
+    let relay = RelayServer.bind(config)?
     defer relay.close()
     let _ = there.send(relay.addr)
-    relay.run(threads)?
+    if threads > 0 { return relay.run(threads)? }
+    while !std.tasks.scope_cancelled() { relay.step(20)? }
 }
 
 /// Lets these clients talk until `done`. False when that takes ten seconds.
@@ -64,6 +67,9 @@ test "with several threads packets go to the newest connection of an id, and who
                 assert all[1].news() == [iroh.RelayFrame.Confirmed, iroh.RelayFrame.Replaced]
                 assert all[2].news() == [iroh.RelayFrame.Confirmed]
                 let _ = all[0].news()
+                all[0].put(packet_to(0x33, "x".repeat(65_502)))?
+                assert all_settled(mut all)
+                assert all[2].news().len() == 1
                 all[0].put(packet_to(0x33, "hello"))?
                 all[0].put(packet_to(0x42, "nobody"))?
                 assert all_settled(mut all)
@@ -462,10 +468,82 @@ priv fn shares(clients: u64) -> (u64, bool, u64)
     (clients - left, !asleep, if h.desks[1].with({ mut d => d.fresh.is_empty() }) { done } else { 0 })
 }
 
+test "a worker reads nothing of a client that pauses, also when that has room for more" {
+    provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let h = Hall.new(1, 65_536, 1_024)?
+        defer h.close()
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        h.wakers.push_linear(poller.waker(std.sys.Token { raw: 0 })?)
+        let w = Worker { k: 0, guests: Vec.new_linear(), at: Map.new(), tick: NEVER, late: [], said: false, held: .None, helped: 0 }
+        defer w.close()
+        let far = seat_by_hand(h, listener, 1)?
+        defer std.sys.Net.close_quiet(move far)
+        let (busy, none): (Vec<u64>, Vec<std.sync.Mutex<Worker>>) = ([], Vec.new_linear())
+        defer std.Vec.drain_with(move none) { move x =>
+            let worker = std.sync.Mutex.into_inner(move x)
+            worker.close()
+        }
+        let _ = w.begin(mut poller, h, mut busy)
+        http.ws_encode_frame_into(mut w.guests[0].rx, true, http.WS_OPCODE_PING, b"x", .Some([1, 2, 3, 4]))
+        for paused in [true, false] {
+            w.guests[0].paused = paused
+            w.go_round(mut poller, none, [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: true, hangup: false, error: false }], h, mut busy)
+            assert w.guests[0].rx.is_empty() == !paused
+        }
+    }
+}
+
 test "a worker sends a few packets a round for one that sleeps, and lets it sleep" {
     provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .Some("t")) } { assert shares(HELP)? == (HELP, false, HELP) }
 }
 
 test "many clients with one small packet each do not make one worker do the work of two" {
     provide { std.sys.Host, bquic.native.Native, Admission.Listed([], .Some("t")) } { assert shares(20)? == (HELP, true, 20) }
+}
+
+/// The first says as much as it can to the second in packets of `size` bytes, for three quarters of a second, while the third and the fourth pass a
+/// packet to each other. How many bytes the second got, and how often the packet went over.
+priv fn pour(mut all: Vec<Raw>, size: u64) -> (u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { http.WsError } {
+    let (many, back, forth) = (packet_to(2, "x".repeat(size)), packet_to(3, "over"), packet_to(4, "over"))
+    let (had, rounds, end) = (all[1].bytes, 0u64, std.sys.Clock.now() + 3 * SECOND / 4)
+    all[2].put(forth)?
+    while std.sys.Clock.now() < end {
+        if !all[0].is_sending() { for _ in 0..1 + 20_000 / size { all[0].put(many)? } }
+        for i in 0..4 { all[i].turn(true) }
+        for i in 2..4u64 {
+            if all[i].packets.is_empty() { continue }
+            rounds += 1
+            all[i].packets.clear()
+            all[i].put(if i == 2 { forth } else { back })?
+        }
+        std.tasks.sleep(std.time.nanos(200_000)) ?? ()
+    }
+    (all[1].bytes - had, rounds)
+}
+
+test "a client over its rate is slowed down, by step and with threads, in small packets and in large ones, and nobody else is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for (threads, tls) in [(0u64, false), (0, true), (1, false), (1, true), (2, false), (6, false)] {
+            let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+            defer there.release()
+            scope {
+                let work = fork { crew_at(threads, tls, there, .Some(Rate { bytes_per_second: 400_000 }))? }
+                defer work.cancel()
+                let all = crew_guests(there.recv()?, tls, [1, 2, 3, 4])?
+                defer raw_close_all(move all)
+                for i in 0..4 { let _ = all[i].news() }
+                for size in [60u64, 50_000] {
+                    let (got, rounds) = pour(mut all, size)?
+                    // 300 kB, a burst of 40 kB, one read of 64 kB, and what TLS and the frames add.
+                    assert got >= 150_000 && got <= 500_000
+                    assert rounds >= 50
+                }
+                assert !all[0].over && all[0].news().filter({ f => f == iroh.RelayFrame.RateLimited }).len() == 1
+                assert all[2].news().filter({ f => f == iroh.RelayFrame.RateLimited }).is_empty()
+            }
+        }
+    }
 }

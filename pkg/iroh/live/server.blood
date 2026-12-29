@@ -10,13 +10,14 @@ priv const LEAVE_NS: u64 = 2 * SECOND
 const ASK_NS: u64 = 15 * SECOND
 /// And let go when it stays silent up to here.
 const LOST_NS: u64 = 30 * SECOND
+/// How often a client over its rate gets some of it back, as in iroh. And at least so long between two looks at who may speak again.
+priv const REFILL_NS: u64 = 100 * MILLI
+priv const GAP_NS: u64 = 5 * MILLI
 priv const HEAD_MAX: u64 = 16_384
 /// The largest body of a request that `Admission.answer` gets.
 priv const BODY_MAX: u64 = 131_072
 /// How long a client has to take an answer from there.
 priv const TAKE_NS: u64 = 30 * SECOND
-/// The largest message: a packet of `iroh.RELAY_MAX_PACKET` and what goes before it.
-priv const MESSAGE_MAX: u64 = 65_536 + 36
 
 /// Clients that have not logged in have places of their own. When all are taken the first to come goes.
 const MAX_WAITING: u64 = 256
@@ -102,6 +103,16 @@ pub struct RelayCert {
     pub key: std.bytes.Bytes
 }
 
+/// How much each client may say, by all of its packets together, however small they are. Whoever says more is read later: nothing of it is
+/// lost at the relay, and its own system holds it back.
+@derive(Copy)
+pub struct Rate {
+    /// At least 10.
+    pub bytes_per_second: u64
+    /// What it may say at once after a pause. Without it a tenth of a second's worth.
+    pub burst: Option<u64> = .None
+}
+
 pub struct RelayServerConfig {
     pub listen: std.sys.SocketAddr
     /// The URLs clients know this relay by. A login counts only for one of them. Empty: the address
@@ -116,6 +127,7 @@ pub struct RelayServerConfig {
     /// Bytes that may wait for one client whose socket takes no more. What comes on top is dropped, and QUIC sends it again. With
     /// `run` eight times that may wait while only the client's thread is late, and 64 times for all clients of a thread together.
     pub queue: u64 = 262_144
+    pub rate: Option<Rate> = .None
 }
 
 @derive(Copy, Eq)
@@ -126,6 +138,76 @@ enum Phase {
     Moving
     In
     Leaving
+}
+
+/// What a client may still say. Filled every `REFILL_NS`, as in iroh.
+@derive(Copy)
+struct Toll {
+    /// Bytes for each of these, 0 without a limit. And how many it holds.
+    each: u64 = 0
+    most: u64 = 0
+    /// Below 0: it has said more than it had.
+    left: i64 = 0
+    /// When it was last filled.
+    at: u64 = 0
+    /// Until then nothing more is read.
+    until: u64 = 0
+    told: bool = false
+}
+
+fn Toll.new(rate: Option<Rate>, now: u64) -> Toll {
+    let .Some(r) = rate else { return Toll {} }
+    // Beyond a terabyte a second nothing is a limit.
+    let a_second = std.num.min(r.bytes_per_second, 1 << 40)
+    let most = std.num.min(r.burst ?? a_second / 10, 1 << 40)
+    Toll { each: a_second / (SECOND / REFILL_NS), most, left: most.to_i64(), at: now }
+}
+
+/// The client has said `n` bytes. True: it has to pause until `until`.
+fn Toll.pay(mut t: Toll, n: u64, now: u64) -> bool {
+    if t.each == 0 { return false }
+    let times = (std.num.max(now, t.at) - t.at) / REFILL_NS
+    t.at += times * REFILL_NS
+    // More would only run over.
+    let enough = (t.most.to_i64() - t.left).to_u64() / t.each + 1
+    t.left = std.num.min(t.left + (std.num.min(times, enough) * t.each).to_i64(), t.most.to_i64()) - n.to_i64()
+    if t.left > 0 { return false }
+    t.until = t.at + ((-t.left).to_u64() / t.each + 1) * REFILL_NS
+    true
+}
+
+/// The clients that nobody listens to for a while, and when the first of them is heard again.
+struct Pauses {
+    who: Vec<u64> = []
+    next: u64 = NEVER
+}
+
+fn Pauses.add(mut p: Pauses, n: u64, until: u64) {
+    p.who.push(n)
+    p.next = std.num.min(p.next, until)
+}
+
+/// How long the poller may wait, at most `most`.
+fn Pauses.wait(p: Pauses, most: u64) -> u64 needs { std.sys.Clock } {
+    if p.next == NEVER { return most }
+    let now = std.sys.Clock.now()
+    std.num.min(most, std.num.max(p.next, now) - now)
+}
+
+/// Listens again to those whose pause is over.
+fn Pauses.end(mut p: Pauses, mut guests: Vec<Guest>, at: Map<u64, u64>, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll } {
+    if now < p.next { return }
+    let who = std.mem.replace(mut p.who, [])
+    p.next = NEVER
+    for n in who {
+        let .Some(i) = at.lookup(n) else { continue }
+        // Not one look for each of a thousand clients.
+        if guests[i].toll.until > now { p.add(n, std.num.max(guests[i].toll.until, now + GAP_NS)) } else {
+            guests[i].paused = false
+            // If that fails it falls silent, and is let go.
+            let _ = guests[i].watch(mut poller)
+        }
+    }
 }
 
 linear struct Guest {
@@ -163,6 +245,12 @@ linear struct Guest {
     told: Set<u64>,
     /// The same at a worker.
     seats: Set<Seat>,
+    toll: Toll = Toll {},
+    /// How much was in `rx` before the last read.
+    had: u64 = 0,
+    /// It has said more than it may, and nobody listens. And whether the poller knows it at all.
+    paused: bool = false,
+    watched: bool = true,
 }
 
 pub linear struct RelayServer {
@@ -170,6 +258,8 @@ pub linear struct RelayServer {
     priv urls: Vec<iroh.RelayUrl>,
     priv max_clients: u64,
     priv queue: u64,
+    priv rate: Option<Rate>,
+    priv pauses: Pauses,
     priv listener: std.os.Fd,
     priv listening: bool,
     priv poller: std.sys.Poller,
@@ -197,6 +287,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
 {
     let here = config.listen.text()
     if config.cert is .None && !here.starts_with("127.") && !here.starts_with("[::1]") { fail iroh.Error.Invalid { why: "a relay without a certificate serves this machine only" } }
+    if config.rate is .Some(r) && (r.bytes_per_second < 10 || r.burst == .Some(0)) { fail iroh.Error.Invalid { why: "a rate of at least 10 bytes a second, and a burst of at least one" } }
     let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
     errdefer std.Vec.drain_with(move tls) { move t => t.close() }
     if config.cert is .Some(c) {
@@ -222,7 +313,7 @@ pub fn RelayServer.bind(config: RelayServerConfig) -> RelayServer
         std.sys.Poll.register_fd(mut poller, reflectors[0].fd.borrow(), std.sys.Token { raw: REFLECTOR }, reading) catch { e => fail io(e) }
     }
     RelayServer {
-        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, listener: move listener, listening: true,
+        addr, urls: move urls, max_clients: config.max_clients, queue: config.queue, rate: config.rate, pauses: Pauses {}, listener: move listener, listening: true,
         poller: move poller, tls: move tls, reflectors: move reflectors, guests: Vec.new_linear(), at: Map.new(), who: move who,
         fresh: [], next: 2, tick: 0, came: 0, crewed: false, moving: [],
     }
@@ -240,13 +331,14 @@ pub fn RelayServer.step(mut s: RelayServer, timeout_ms: u64)
     let ready: Vec<std.sys.PollEvent> = []
     // Deadlines are looked at once a second.
     let wait = if !s.fresh.is_empty() { 0 } else if s.guests.is_empty_linear() && s.listening { timeout_ms } else { std.num.min(timeout_ms, 1_000) }
-    let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(wait * MILLI)) catch { e => fail io(e) }
+    let _ = std.sys.Poll.wait(mut s.poller, mut ready, .Some(s.pauses.wait(wait * MILLI))) catch { e => fail io(e) }
     let now = std.sys.Clock.now()
+    s.pauses.end(mut s.guests, s.at, mut s.poller, now)
     let speaking: Vec<u64> = []
     let knocks = false
     for event in ready {
         let n = event.token.raw
-        if n == LISTENER { knocks = true } else if n == REFLECTOR { reflect(s.reflectors[0]) } else { speaking.push(n) }
+        if n == LISTENER { knocks = true } else if n == REFLECTOR { reflect(s.reflectors[0]) } else if s.at.lookup(n) is .Some(i) && s.guests[i].paused { s.refresh(i) } else { speaking.push(n) }
     }
     let done: u64 = 0
     while done < speaking.len() {
@@ -347,7 +439,7 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, now: u64) ne
     let g = Guest {
         n, fd: move fd, host, tls: move tls, phase: .Asking, due: now + PROVE_NS, heard: now, asked: 0, challenge: [0u8; 16], token: .None, id: [0u8; 32], who: .None,
         rx: std.bytes.Bytes.new(), scanned: 0, part: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        wants_room: false, fresh: false, lent: false, told: Set.new(), seats: Set.new(),
+        wants_room: false, fresh: false, lent: false, told: Set.new(), seats: Set.new(), toll: Toll.new(s.rate, now),
     }
     if !ok {
         let_go(move g)
@@ -424,14 +516,14 @@ priv fn RelayServer.look_after(mut s: RelayServer, now: u64) needs { bquic.nativ
     iroh.push_ping(mut ping, [0u8; 8])
     let i = 0
     while i < s.guests.len_linear() {
-        let late = now >= s.guests[i].due || (s.guests[i].phase == .In && now >= s.guests[i].heard + LOST_NS)
+        let late = now >= s.guests[i].due || (s.guests[i].phase == .In && now >= s.guests[i].last() + LOST_NS)
         let out = s.guests[i].phase == .In && !(s.guests[i].who is .Some(id) && Admission.stays(id))
         if late || out {
             // Another one takes its place.
             s.drop_guest(i)
             continue
         }
-        if s.guests[i].phase == .In && now >= s.guests[i].heard + ASK_NS && s.guests[i].asked <= s.guests[i].heard {
+        if s.guests[i].phase == .In && now >= s.guests[i].last() + ASK_NS && s.guests[i].asked <= s.guests[i].last() {
             s.guests[i].asked = now
             s.say(i, ping.view_of())
         }
@@ -465,6 +557,7 @@ fn RelayServer.lend(mut s: RelayServer, who: [u64], writing: bool) -> Vec<std.sy
         let .Some(i) = s.at.lookup(n) else { continue }
         if s.guests[i].lent { continue }
         s.guests[i].lent = true
+        s.guests[i].had = s.guests[i].rx.len()
         let tls = std.mem.replace(mut s.guests[i].tls, Vec.new_linear())
         let from = if writing { std.mem.replace(mut s.guests[i].tx, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() }
         let to = if writing { std.mem.replace(mut s.guests[i].sealed, std.bytes.Bytes.new()) } else { std.mem.replace(mut s.guests[i].rx, std.bytes.Bytes.new()) }
@@ -509,7 +602,12 @@ priv fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
     for n in back {
         let .Some(i) = s.at.lookup(n) else { continue }
         s.refresh(i)
-        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) }
+        let more = s.guests[i].rx.len() - s.guests[i].had
+        if (try s.obey(i, now)) is .Err(_) { s.drop_guest(i) } else if s.guests[i].phase == .In && s.guests[i].toll.pay(more, now) && s.guests[i].pause(mut s.pauses, mut s.poller) {
+            let message = std.bytes.Bytes.new()
+            iroh.push_rate_limited(mut message)
+            s.say(i, message.view_of())
+        }
     }
     for n in gone { if s.at.lookup(n) is .Some(i) { s.drop_guest(i) } }
 }
@@ -539,9 +637,30 @@ fn Guest.wait_for_room(mut g: Guest, mut poller: std.sys.Poller) -> bool needs {
     if g.phase == .Leaving && !wants { std.sys.Net.shutdown_write(g.fd) ?? () }
     if wants == g.wants_room { return true }
     g.wants_room = wants
-    let interest = if wants { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-    (try std.sys.Poll.modify_fd(mut poller, g.fd.borrow(), std.sys.Token { raw: g.n }, interest)).is_ok()
+    g.watch(mut poller)
 }
+
+/// Has the poller look for what is of interest now. False if it cannot.
+fn Guest.watch(mut g: Guest, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    let was = g.watched
+    g.watched = !g.paused || g.wants_room
+    // A poller takes nobody of whom nothing is of interest.
+    if !g.watched { return !was || (try std.sys.Poll.deregister_fd(mut poller, g.fd.borrow())).is_ok() }
+    let interest = if g.paused { std.sys.Interest.of(.Writable) } else if g.wants_room { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: g.n }
+    (if was { try std.sys.Poll.modify_fd(mut poller, g.fd.borrow(), token, interest) } else { try std.sys.Poll.register_fd(mut poller, g.fd.borrow(), token, interest) }).is_ok()
+}
+
+/// Listens to it no more until its pause is over. True: it has not been told yet that it says too much.
+fn Guest.pause(mut g: Guest, mut pauses: Pauses, mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    g.paused = true
+    pauses.add(g.n, g.toll.until)
+    let _ = g.watch(mut poller)
+    !std.mem.replace(mut g.toll.told, true)
+}
+
+/// When it last said something, or could have.
+fn Guest.last(g: Guest) -> u64 { std.num.max(g.heard, g.toll.until) }
 
 /// What waits for it.
 fn Guest.waiting(g: Guest) -> u64 { g.tx.len() + g.sealed.len() - g.sealed_at }
@@ -647,7 +766,7 @@ priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { s
             if !s.urls.any({ u => u.target() == path || u.probe_target() == path }) { return s.read_page(i, move rx, head, end, now) }
             if head.method != .Get { s.answer(i, "404 Not Found", "", now) }
             else if s.urls.any({ u => u.target() == path }) {
-                if !value_of(rx, head, "Sec-WebSocket-Protocol").split(",").any({ p => p.trim() == iroh.RELAY_PROTOCOL }) {
+                if !versions_of(rx, head).contains(iroh.RELAY_PROTOCOL) {
                     s.answer(i, "426 Upgrade Required", "upgrade: websocket\r\nsec-websocket-protocol: ${iroh.RELAY_PROTOCOL}\r\n", now)
                     return
                 }
@@ -679,6 +798,20 @@ priv fn value_of(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str 
     std.bytes.to_str(rx.view_span(span)) ?? ""
 }
 
+/// The versions that a client offers, in however many lines.
+priv fn versions_of(rx: std.bytes.Bytes, head: http.RequestHead) -> Vec<str> {
+    let (all, lines): (Vec<str>, std.bytes.Span) = ([], head.headers)
+    let end = lines.off + lines.len
+    loop {
+        let span = http.header_in(rx.view_of(), lines, "Sec-WebSocket-Protocol") catch { std.NotFound {} => { return all } }
+        for p in (std.bytes.to_str(rx.view_span(span)) ?? "").split(",") { all.push(p.trim()) }
+        let next = span.off + span.len
+        while next < end && rx.byte(next.to_u64()) != '\n' { next += 1 }
+        if next == end { return all }
+        lines = std.bytes.Span { off: next + 1, len: end - next - 1 }
+    }
+}
+
 priv fn RelayServer.read_frames(mut s: RelayServer, i: u64, now: u64) needs { Admission } fails { Over } {
     let at = 0
     while s.guests[i].phase == .Proving || s.guests[i].phase == .In {
@@ -697,7 +830,7 @@ enum Said { Ping(Vec<u8>), Message(Vec<u8>) }
 /// The next of what `rx` holds from `at` on, once it is there in full.
 fn Guest.next_said(mut g: Guest, mut at: u64) -> Option<Said> fails { Over } {
     loop {
-        let frame = match http.ws_decode_frame(g.rx.view_of()[at..g.rx.len()], MESSAGE_MAX) {
+        let frame = match http.ws_decode_frame(g.rx.view_of()[at..g.rx.len()], iroh.RELAY_MAX_PACKET) {
             .Incomplete => { return .None },
             .TooLarge { .. } | .Malformed => fail Over {},
             .Frame { frame, consumed } => {
@@ -713,7 +846,7 @@ fn Guest.next_said(mut g: Guest, mut at: u64) -> Option<Said> fails { Over } {
         // Text and closing end it, and so does a message out of order.
         if opcode != (if begun { http.WS_OPCODE_CONTINUATION } else { http.WS_OPCODE_BINARY }) { fail Over {} }
         if fin && !begun { return .Some(.Message(move payload)) }
-        if payload.is_empty() || g.part.len() + payload.len() > MESSAGE_MAX { fail Over {} }
+        if payload.is_empty() || g.part.len() + payload.len() > iroh.RELAY_MAX_PACKET { fail Over {} }
         g.part.push_bytes(payload)
         if fin { return .Some(.Message(std.bytes.Bytes.into_vec(std.mem.replace(mut g.part, std.bytes.Bytes.new())))) }
     }
@@ -727,7 +860,6 @@ priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u
     match iroh.ClientFrame.decode(message) catch { std.Malformed { .. } => fail Over {} } {
         .Packets { to } => {
             let .Some(j) = s.newest(to) else { return }
-            if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, s.guests[i].id)
             s.say(j, message)
             let _ = s.guests[i].told.insert(s.guests[j].n)

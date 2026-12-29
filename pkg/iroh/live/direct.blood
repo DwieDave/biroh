@@ -83,9 +83,11 @@ priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh
 priv fn sock_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.socks.view_linear().find_index({ s => s.near.is_v4() == to.is_v4() }) }
 
 /// Sends one UDP packet. False: the socket did not take it, and it is lost.
-fn send_udp(e: End, to: std.sys.SocketAddr, packet: [u8]) -> bool needs { std.sys.Net } {
+fn send_udp(mut e: End, to: std.sys.SocketAddr, packet: [u8]) -> bool needs { std.sys.Net } {
     let .Some(i) = sock_for(e, to) else { return false }
-    (try std.sys.Net.send_to(e.socks.view_linear()[i].fd, to, packet)).is_ok()
+    let sent = try std.sys.Net.send_to(e.socks.view_linear()[i].fd, to, packet)
+    if sent is .Err(x) { e.blame(i, x.kind) }
+    sent.is_ok()
 }
 
 /// So many addresses have a socket of their own at most: a process may open 256 files on macOS.
@@ -138,16 +140,24 @@ priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     for s in e.socks.view_linear() {
         if s.near.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) {
             for ip in std.sys.Net.local_addrs() ?? [] { all.push(std.sys.SocketAddr.v4(ip, s.near.port())) }
-        } else if s.near.ip() != std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0u8; 16])) { all.push(s.near) }
+        } else if s.near.ip() == std.sys.IpAddr.V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+            if e.watch.v6 is .Some(ip) { all.push(std.sys.SocketAddr.v6(ip, s.near.port())) }
+        } else { all.push(s.near) }
     }
     all
 }
 
-/// Every address of ours. What the reflector saw comes first: a machine with many interfaces fills an offer.
+/// Every address of ours. Those named by hand and what the reflector saw come first: a machine with many interfaces fills an offer.
+/// Without a socket there is none.
 fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
-    let addrs: Vec<std.sys.SocketAddr> = []
-    for s in e.socks.view_linear() { if s.seen is .Some(a) { addrs.push(a) } }
-    for a in local_addrs(e) { if !addrs.contains(a) { addrs.push(a) } }
+    if e.socks.is_empty_linear() { return [] }
+    let addrs = e.external.clone()
+    for s in e.socks.view_linear() { if s.seen is .Some(a) && !addrs.contains(a) { addrs.push(a) } }
+    if e.mapped() is .Some(a) && !addrs.contains(a) { addrs.push(a) }
+    let local = local_addrs(e)
+    for a in local { if !addrs.contains(a) && !is_loopback(a) { addrs.push(a) } }
+    // To a socket that is only there it always leads. Else it is worth telling only where nothing else is, as in iroh.
+    for a in local { if is_loopback(a) && !addrs.contains(a) && (addrs.is_empty() || e.socks.view_linear().any({ s => s.near == a })) { addrs.push(a) } }
     addrs
 }
 
@@ -194,7 +204,7 @@ priv fn send_probe(mut e: End, to: std.sys.SocketAddr, packet: std.bytes.Bytes) 
         let sent = try std.sys.Net.send_from(e.owns.view_linear()[k].fd.view_linear()[0], packet, 0)
         if sent is .Err(x) && x.kind != .WouldBlock { e.owns[k].broken = true } else { return }
     }
-    let _ = send_udp(e, to, packet.view_of())
+    let _ = send_udp(mut e, to, packet.view_of())
 }
 
 priv fn probe_all(mut e: End, i: u64) needs { std.sys.Net } {

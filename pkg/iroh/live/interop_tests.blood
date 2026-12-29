@@ -511,3 +511,38 @@ priv fn asked_of_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.t
 test "iroh gets the key we export, and as many streams as we allow at the moment" {
     provide { std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
 }
+
+test "at iroh's relay neither the longest message nor an empty packet costs us our connection to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native } {
+        let host = spawn(peer_path()?, ["serve", "--relay"])?
+        defer host.abort()
+        let seen = std.bytes.Bytes.new()
+        let url = said(mut host, mut seen, "relay")?
+        let port = iroh.RelayUrl.parse(url)?.port()
+        provide { Live } {
+            let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) })?
+            let _ = wait_for(b, { e => e is .Address(a) && a.relay != .None })?
+            let r = raw_at(std.sys.SocketAddr.localhost(port), url, .None)?
+            defer raw_close(move r)
+            for _ in 0..200 {
+                r.turn(true)
+                if r.asked { break }
+                let _ = iroh.Endpoint.next(b, 5)?
+            }
+            r.log_in(0x19, url)?
+            for _ in 0..40 {
+                r.turn(true)
+                let _ = iroh.Endpoint.next(b, 5)?
+            }
+            r.put(packet_to(0x77, "x".repeat(65_502)))?
+            r.put(packet_to(0x77, ""))?
+            let lost = false
+            for _ in 0..200 {
+                r.turn(true)
+                if iroh.Endpoint.next(b, 5)? is .Some(.RelayFailed { .. }) { lost = true }
+            }
+            assert !lost && !r.over && iroh.Endpoint.address(b)?.relay is .Some(_)
+            iroh.Endpoint.close(b)?
+        }
+    }
+}

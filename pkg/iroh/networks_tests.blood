@@ -1,0 +1,45 @@
+namespace iroh
+
+test "an address named by hand counts as ours until it is taken back, in the test layer too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let by_hand = std.sys.SocketAddr.parse("192.0.2.1:7000")?
+        let (config, later) = (listening(), std.sys.SocketAddr.parse("[2001:db8::1]:7001")?)
+        config.external = [by_hand, by_hand]
+        let (a, b) = (bound(1, listening())?, bound(2, config)?)
+        let there = Endpoint.address(b)?
+        assert there.direct.len() == 2 && there.direct[0] == by_hand
+        let own = there.direct[1]
+        assert dial_fails(a, EndpointAddr { id: there.id, direct: [later] }, ALPN)? == "timed out"
+        for _ in 0..2 { Endpoint.add_external(b, later)? }
+        assert Endpoint.next(b, 0)? == .Some(Event.Address(EndpointAddr { id: there.id, direct: [by_hand, later, own] }))
+        assert Endpoint.next(b, 0)? == .None
+        let conn = Endpoint.connect(a, EndpointAddr { id: there.id, direct: [later] }, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: up, .. }) && up == conn
+        let _ = Endpoint.next(b, 0)?
+        for _ in 0..2 { Endpoint.remove_external(b, by_hand)? }
+        assert Endpoint.next(b, 0)? is .Some(.Address(x)) && x.direct == [later, own]
+        assert Endpoint.next(b, 0)? == .None
+        // One of its own that is named by hand, too, stays when that is taken back.
+        Endpoint.add_external(b, own)?
+        Endpoint.remove_external(b, own)?
+        assert Endpoint.address(b)?.direct == [later, own]
+        for wrong in ["192.0.2.1:0", "0.0.0.0:1", "[::]:1", "[::ffff:0.0.0.0]:1"] { assert (try Endpoint.add_external(b, std.sys.SocketAddr.parse(wrong)?)) is .Err(.Invalid { .. }) }
+        // Without a socket there is nothing to reach.
+        let far = bound(3, Config { alpns: [ALPN], external: [by_hand] })?
+        assert Endpoint.address(far)?.direct == []
+        Endpoint.close(b)?
+        assert (try Endpoint.add_external(b, later)) == .Err(Error.NotOpen) && (try Endpoint.remove_external(b, later)) == .Err(Error.NotOpen)
+    }
+}
+
+test "an address that may be missing is left out in the test layer, too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (one, two) = (std.sys.SocketAddr.parse("127.0.0.1:7000")?, std.sys.SocketAddr.parse("127.0.0.1:7001")?)
+        let a = bound(1, Config { alpns: [ALPN], listen: [one] })?
+        let b = bound(2, Config { alpns: [ALPN], listen_if: [one, two] })?
+        assert Endpoint.address(b)?.direct == [two]
+        assert (try bound(3, Config { alpns: [ALPN], listen_if: [one] })) is .Err(.Io { .. })
+        Endpoint.close(a)?
+        assert Endpoint.address(bound(4, Config { alpns: [ALPN], listen_if: [one] })?)?.direct == [one]
+    }
+}

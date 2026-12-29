@@ -27,7 +27,7 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
 priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2], ask: Option<Ask> = .None, given_up: bool = false }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64, ask_first: bool, max_waiting: u64, give_tokens: bool, listen: Vec<std.sys.SocketAddr>, external: Vec<std.sys.SocketAddr>, relays: Vec<str> }
 
 /// How an endpoint is found and finds others, and its dials that wait for `known`.
 priv struct Finds { servers: Vec<Lookup>, chosen: Vec<(str, EndpointAddr)> = [], own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
@@ -80,19 +80,79 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
             direct.push(a.with_port(n.port))
         } else { direct.push(a) }
     }
+    // Every address is to be had here, unless another endpoint has it.
+    for a in config.listen_if {
+        if a.port() == 0 {
+            n.port += 1
+            direct.push(a.with_port(n.port))
+        } else if !direct.contains(a) && !n.ends.any({ e => e.open && e.listen.contains(a) }) { direct.push(a) }
+    }
+    if direct.is_empty() && !config.listen_if.is_empty() { fail .Io { why: "none of the addresses to listen on is to be had" } }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
+    let relays: Vec<str> = if relay is .Some(r) && config.relays.is_empty() { [r.clone()] } else { [] }
+    for r in config.relays { relays.push(r.url.clone()) }
+    let external = externals(config.external)?
+    n.ends.push(MemEnd { relays, listen: direct.clone(), external: external.clone(), addr: EndpointAddr { id, relay, direct: with_external(external, direct) }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets, ask_first: config.ask_first, max_waiting: config.max_waiting, give_tokens: config.give_tokens })
     Binding { raw: n.ends.len() - 1 }
 }
 
 priv fn Network.set_relay(mut n: Network, at: Binding, relay: Option<Relay>) fails { Error } {
     let i = n.end(at)?
     if relay is .Some(r) { let _ = r.check()? }
+    n.ends[i].relays = if relay is .Some(r) { [r.url.clone()] } else { [] }
     n.ends[i].addr.relay = url_of(relay)
     let addr = n.ends[i].addr.clone()
     n.ends[i].events.push(.Address(move addr))
 }
+
+/// Without a socket nothing leads to an address named by hand.
+priv fn with_external(external: Vec<std.sys.SocketAddr>, listen: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    if listen.is_empty() { return [] }
+    let all = external.clone()
+    for a in listen { if !all.contains(a) { all.push(a) } }
+    all
+}
+
+priv fn Network.set_external(mut n: Network, at: Binding, addr: std.sys.SocketAddr, on: bool) fails { Error } {
+    let i = n.end(at)?
+    let a = plain(addr)
+    if on { check_external(a)? }
+    n.ends[i].external.retain() { x => on || x != a }
+    if on && !n.ends[i].external.contains(a) { n.ends[i].external.push(a) }
+    let direct = with_external(n.ends[i].external, n.ends[i].listen)
+    if direct == n.ends[i].addr.direct { return }
+    n.ends[i].addr.direct = direct
+    let told = n.ends[i].addr.clone()
+    n.ends[i].events.push(.Address(move told))
+}
+
+/// Of several the first is the nearest here.
+priv fn Network.settle(mut n: Network, i: u64) {
+    if n.ends[i].addr.relay is .Some(r) && n.ends[i].relays.contains(r) { return }
+    let next = n.ends[i].relays.get_cloned(0)
+    if n.ends[i].addr.relay == next { return }
+    n.ends[i].addr.relay = move next
+    let addr = n.ends[i].addr.clone()
+    n.ends[i].events.push(.Address(move addr))
+}
+
+priv fn Network.add_relay(mut n: Network, at: Binding, relay: Relay) fails { Error } {
+    let i = n.end(at)?
+    let text = relay.check()?.canonical()
+    if n.ends[i].relays.any({ r => is_url(r, text) }) { return }
+    n.ends[i].relays.push(relay.url.clone())
+    n.settle(i)
+}
+
+priv fn Network.remove_relay(mut n: Network, at: Binding, url: str) fails { Error } {
+    let i = n.end(at)?
+    let text = RelayUrl.parse(url)?.canonical()
+    n.ends[i].relays.retain() { r => !is_url(r, text) }
+    n.settle(i)
+}
+
+priv fn is_url(url: str, text: str) -> bool { (try RelayUrl.parse(url)) is .Ok(u) && u.canonical() == text }
 
 priv fn Network.next(mut n: Network, at: Binding) -> Option<Event> fails { Error } {
     let i = n.end(at)?
@@ -119,7 +179,8 @@ priv fn Network.found(mut n: Network, from: u64, to: EndpointAddr) -> EndpointAd
 }
 
 priv fn EndpointAddr.gain(mut a: EndpointAddr, more: EndpointAddr) {
-    if a.relay == .None { a.relay = more.relay.clone() }
+    if a.relay == .None { a.relay = more.relay.clone() } else if more.relay is .Some(r) { a.more_relays.push(r.clone()) }
+    for r in more.more_relays { a.more_relays.push(r.clone()) }
     for x in more.direct { a.direct.push(x) }
 }
 
@@ -147,8 +208,8 @@ priv fn Network.set_about(mut n: Network, at: Binding, about: Option<str>) fails
 /// Dials that waited for this go on.
 priv fn Network.known(mut n: Network, at: Binding, addr: EndpointAddr, source: str) fails { Error } {
     let i = n.end(at)?
-    if addr.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
-    let nobody = addr.relay == .None && addr.direct.is_empty()
+    addr.check_relays()?
+    let nobody = addr.is_nowhere()
     if nobody { n.ends[i].finds.said.forget(addr.id, source) } else { n.ends[i].finds.said.add(addr, source) }
     let waiting = n.ends[i].finds.seeks.filter({ s => s.to.id == addr.id })
     n.ends[i].finds.seeks.retain() { s => s.to.id != addr.id }
@@ -171,7 +232,7 @@ priv fn Network.end_seek(mut n: Network, conn: Conn) -> bool {
 }
 
 priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bool {
-    if to.relay is .Some(a) && there.relay is .Some(b) && a == b { return true }
+    if there.relay is .Some(b) && (to.relay == .Some(b.clone()) || to.more_relays.contains(b)) { return true }
     // A relay-only endpoint has no socket to dial from.
     if from.direct.is_empty() { return false }
     for a in to.direct { if there.direct.contains(a) { return true } }
@@ -184,11 +245,11 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     check_alpns(how.alpns)?
     if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
+    if to.is_nowhere() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
     let conn = Conn { raw: n.conns.len() * 2 }
     n.conns.push(MemConn { ends: [from, from], open: false, up: false, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
-    if n.ends[from].finds.own && known.relay == .None && known.direct.is_empty() {
+    if n.ends[from].finds.own && known.is_nowhere() {
         n.ends[from].finds.seeks.push(Sought { conn, to: to.clone(), how: how.clone() })
         n.tell(conn, .Seek { peer: to.id })
     } else { n.join(from, conn, to, known, how) }
@@ -245,8 +306,13 @@ priv fn Network.peer(n: Network, at: Binding, id: EndpointId) -> Option<PeerStat
 }
 
 priv fn Network.relays(n: Network, at: Binding) -> Vec<RelayStatus> fails { Error } {
-    let .Some(url) = n.ends[n.end(at)?].addr.relay else { return [] }
-    [RelayStatus { url: url.clone(), ours: true, up: true, took_ns: .None, why: .None }]
+    let i = n.end(at)?
+    let all: Vec<RelayStatus> = []
+    for url in n.ends[i].relays {
+        let ours = n.ends[i].addr.relay == .Some(url.clone())
+        all.push(RelayStatus { url: url.clone(), ours, up: ours, took_ns: .None, why: .None })
+    }
+    all
 }
 
 priv fn Network.counters(n: Network, at: Binding) -> Counters fails { Error } {
@@ -444,6 +510,10 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         std.sync.Shared.with_mutex(net) { mut n => n.ends[n.end(at)?].addr.clone() }
     }
     fn set_relay(at: Binding, relay: Option<Relay>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_relay(at, relay)? } }
+    fn add_external(at: Binding, addr: std.sys.SocketAddr) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_external(at, addr, true)? } }
+    fn remove_external(at: Binding, addr: std.sys.SocketAddr) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_external(at, addr, false)? } }
+    fn add_relay(at: Binding, relay: Relay) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.add_relay(at, relay)? } }
+    fn remove_relay(at: Binding, url: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.remove_relay(at, url)? } }
     /// Nothing is measured here.
     fn stats(conn: Conn) -> ConnStats fails { Error } {
         std.sync.Shared.with_mutex(net) { mut n => n.check(conn)? }
