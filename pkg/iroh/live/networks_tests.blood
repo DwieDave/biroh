@@ -261,14 +261,20 @@ priv fn cut(fd: std.os.Fd, to: std.sys.SocketAddr) needs { std.sys.Net } fails {
     std.sys.Net.shutdown_write(fd) catch { x => fail io(x) }
 }
 
-/// The shared socket of `a` is shut down below its connection to `b`, really. What went wrong.
+/// All sockets of `a` are shut down below its connection to `b`, really. What went wrong.
 priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let near = a.socks[0].near
     meet(mut a, mut b)?
     if !gets_through(mut a, mut b)? { return "no connection" }
-    // Those for one address only count as broken, so that all goes over the shared one.
-    for k in 0..a.owns.len_linear() { a.owns[k].broken = true }
-    // To b there may be one already.
+    // The one to b alone is there already.
+    let own: u64 = 0
+    for k in 0..a.owns.len_linear() {
+        for i in 0..a.owns[k].fd.len_linear() {
+            std.sys.Net.shutdown_write(a.owns[k].fd[i]) catch { x => fail io(x) }
+            own += 1
+        }
+    }
+    if own == 0 { return "no socket of its own" }
     cut(a.socks[0].fd, std.sys.SocketAddr.localhost(9))?
     let count: u64 = 50
     let start = std.sys.Clock.now()
