@@ -37,7 +37,7 @@ What a program may have to change:
 
 Known:
 
-- **With `.Bbr` a connection can fall silent for some seconds** after many packets in a row are lost, and then goes on by itself. We have not caught it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
+- **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
 - A large transfer with short messages beside it may be a little slower through our relay than with 0.3.0. We saw that in an earlier state of 0.3.2 and have not measured the final one.
 
 ## 0.3.1
