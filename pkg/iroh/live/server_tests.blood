@@ -790,6 +790,18 @@ priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) ->
     times
 }
 
+/// Whether `clients` with the key of `at` get in. The test's clock runs ahead of the machine, and a login takes real time.
+priv fn gets_in(mut relay: RelayServer, at: iroh.Binding, clients: u64) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, iroh.Endpoint } fails { iroh.Error }
+{
+    for _ in 0..5_000 {
+        if inside(relay, 0x33) == clients { return true }
+        relay.step(0)?
+        let _ = iroh.Endpoint.next(at, 1)?
+    }
+    false
+}
+
 test "two endpoints with one key take turns at the relay ever more slowly, and one that comes back is not taken for two" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
         provide { WarpClock } {
@@ -803,11 +815,12 @@ test "two endpoints with one key take turns at the relay ever more slowly, and o
                 let a = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(a) ?? ()
                 assert ousted(mut relay, [a], 3)? == [0]
-                old[0].turn(true)
-                assert old[0].news().contains(iroh.RelayFrame.Replaced) && inside(relay, 0x33) == 2
+                assert gets_in(mut relay, a, 2)?
+                assert until(mut relay, mut old) { _, old => old[0].heard.contains(iroh.RelayFrame.Replaced) }?
                 // The relay lets go of both. Ours is back a second later.
                 relay.disconnect(id_of(0x33))
-                assert ousted(mut relay, [a], 5)? == [0] && inside(relay, 0x33) == 1
+                assert ousted(mut relay, [a], 5)? == [0]
+                assert gets_in(mut relay, a, 1)?
                 let b = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(b) ?? ()
                 // Waits of 1, 2, 4, 8, 16 and 32 seconds for each.
