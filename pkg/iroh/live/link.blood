@@ -490,6 +490,8 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
             match move event {
                 .Message(.Binary(message)) => l.take(move message, key, mut notes)?,
                 .Closed(_) => fail Broken { why: "the relay closed the connection" },
+                // A version that we did not offer is refused before we get here.
+                .Opened { protocol: .None } => fail Broken { why: "the relay refused the connection (HTTP 101)" },
                 .Opened { .. } | .Message(.Text(_)) | .Ping(_) | .Pong(_) => (),
             }
         }

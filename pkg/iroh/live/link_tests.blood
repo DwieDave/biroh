@@ -272,8 +272,9 @@ priv fn goes_on(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, do
     }
 }
 
-/// Everybody who comes and offers something else than `version` hears `no`.
-priv fn met_by(version: u64, no: str, is_old: bool) -> Met needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
+/// Everybody who comes and offers something else than `version` hears `no`. Not `named`: the relay takes the offer without a word on which
+/// version it speaks. Then `offered` is what we say of it, and `is_in` whether we signed its challenge.
+priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let poller = std.sys.Poll.open()?
@@ -306,7 +307,7 @@ priv fn met_by(version: u64, no: str, is_old: bool) -> Met needs { std.sys.Host,
             goes_on(mut l, mut poller, key) { l => l.stage != .Upgrading }
             continue
         }
-        let _ = http.write_websocket_upgrade(mut out, ws_key, "Sec-WebSocket-Protocol: $offer\r\n", b"")
+        let _ = http.write_websocket_upgrade(mut out, ws_key, if named { "Sec-WebSocket-Protocol: $offer\r\n" } else { "" }, b"")
         let message = std.bytes.Bytes.new()
         iroh.push_challenge(mut message, [7u8; 16])
         http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, message.view_of(), .None)
@@ -322,8 +323,10 @@ priv fn met_by(version: u64, no: str, is_old: bool) -> Met needs { std.sys.Host,
                 login = frame.payload.clone()
                 break
             }
+            if l.stage == .Waiting { break }
             std.sys.Clock.sleep(std.time.nanos(MILLI))
         }
+        if !named { return Met { offered: downs(notes), is_in: !login.is_empty() } }
         if login.len() != 98 || login[33] != 64 || login[1..33] != key.id().to_bytes() { break }
         let proven = if version == 3 { iroh.read_login(login, [7u8; 16], [iroh.RelayUrl.parse(url)?]) is .Some(_) }
             else { key.id().verify(std.hash.blake3_derive_key("iroh-relay handshake v1 challenge signature", [7u8; 16]), login[34..98]) }
@@ -337,6 +340,12 @@ priv fn met_by(version: u64, no: str, is_old: bool) -> Met needs { std.sys.Host,
         break
     }
     met
+}
+
+test "a relay that does not say which version it speaks is refused at once, and before we sign" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for is_old in [false, true] { assert met_by(3, "", is_old, false)? == Met { offered: ["the relay refused the connection (HTTP 101)"], is_in: false } }
+    }
 }
 
 test "only a relay that is named as old is offered older versions, one after the other, and only if it asks for another one" {
