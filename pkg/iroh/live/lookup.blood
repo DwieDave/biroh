@@ -4,8 +4,6 @@ namespace iroh.live
 
 /// How often we say again where we are, as iroh does.
 priv const AGAIN_TOLD_NS: u64 = 300 * SECOND
-/// When a question to a name server is sent, counted from the first time. After the last one that way is given up.
-priv const ASK_AT: [u64; 7] = [0, 200 * MILLI, 500 * MILLI, 1_100 * MILLI, 2_100 * MILLI, 3_000 * MILLI, 5_000 * MILLI]
 
 /// Our own record at a server.
 struct Told {
@@ -35,6 +33,9 @@ struct Finder {
     /// Where peers are: by the app's word, and by the servers'.
     said: iroh.Book = iroh.Book.new()
     heard: iroh.Book = iroh.Book.new()
+    /// Whom to ask for names, or none, and what they are asked.
+    names: Vec<iroh.NameServer> = []
+    asks: Vec<Question> = []
 }
 
 /// A dial that asks where its peer is. It goes on for a while when the connection is there: later answers name more ways.
@@ -60,9 +61,6 @@ struct Seek {
 /// So many of a dial's ways are kept free for everyone who may still name some, and so many everyone gets.
 priv const SPARE: u64 = 4
 
-/// The question of dial `raw` to a name server, on a socket of its own. `url`: which lookup server's it is.
-linear struct Question { raw: u64, url: str, fd: std.os.Fd, number: u16, name: str, servers: Vec<std.sys.SocketAddr>, sent: u64, began: u64 }
-
 priv fn server_of(l: iroh.Lookup) -> iroh.Relay { iroh.Relay { url: l.url.clone(), ca_sha256: l.ca_sha256, proxy: l.proxy.clone() } }
 
 priv fn new_server(l: iroh.Lookup) -> Server { Server { l: l.clone(), told: Told { due: if l.publish { 0 } else { NEVER } } } }
@@ -70,6 +68,7 @@ priv fn new_server(l: iroh.Lookup) -> Server { Server { l: l.clone(), told: Told
 /// The servers that `config` names. Fails for one that cannot work.
 fn servers_of(config: iroh.Config) -> Vec<Server> fails { iroh.Error } {
     iroh.check_about(config.about)?
+    iroh.check_name_servers(config.name_servers)?
     let all = config.all_lookups()
     iroh.check_lookups(all)?
     all.map({ l => new_server(l) })
@@ -188,7 +187,7 @@ priv fn End.untold(mut e: End, k: u64, why: str, now: u64) {
 fn End.can_seek(e: End, peer: iroh.EndpointId) -> bool { !e.servers.is_empty() || e.finder.own || e.finder.said.addr(peer) is .Some(_) }
 
 /// Whether link `raw` speaks to a lookup server for us.
-fn End.is_lookup_page(e: End, raw: u64) -> bool { e.servers.any({ s => s.told.via == raw }) || e.seeks.any({ s => s.pages.any({ p => p.0 == raw }) }) }
+fn End.is_lookup_page(e: End, raw: u64) -> bool { e.servers.any({ s => s.told.via == raw }) || e.seeks.any({ s => s.pages.any({ p => p.0 == raw }) }) || e.finder.asks.any({ a => a.pages.any({ p => p.0 == raw }) }) }
 
 /// Dials where the peer of dial `raw` is known to be, and asks everybody else who may know.
 fn End.seek(mut e: End, raw: u64, peer: iroh.EndpointId, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
@@ -235,6 +234,7 @@ priv fn End.fitting(e: End, raw: u64, addr: iroh.EndpointAddr, open: u64) -> iro
 
 /// The server behind link `via` answered, or did not. False when this was about something else.
 fn End.take_page(mut e: End, via: u64, got: Result<http.Reply, str>, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    if e.take_name_page(via, got) { return true }
     let body: Result<Vec<u8>, str> = match got { .Ok(r) => if r.status / 100 == 2 { .Ok(r.body.clone()) } else { .Err("HTTP ${r.status}") }, .Err(why) => .Err(why.clone()) }
     if e.servers.find_index({ s => s.told.via == via }) is .Some(k) {
         if body is .Err(why) { e.untold(k, why, now) } else {
@@ -294,7 +294,7 @@ priv fn End.end_seek(mut e: End, raw: u64) {
     e.lose_dial(raw, if s.found && s.why.is_empty() { "timed out" } else { "no address for it: ${s.reason()}" })
 }
 
-/// Asks name servers, and takes in what they say.
+/// Asks name servers, and takes in what they say of peers.
 fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
     let old = std.mem.take(mut e.seeks)
     for s in old {
@@ -305,78 +305,30 @@ fn End.seek_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic
     }
     for k in 0..e.seeks.len() {
         let raw = e.seeks[k].raw
-        for l in e.seeks[k].asks.clone() { if !e.questions.view_linear().any({ q => q.raw == raw && q.url == l.url }) && !e.ask(mut poller, k, l, now) { e.seeks[k].asks.retain() { a => a.url != l.url } } }
-    }
-    let k: u64 = 0
-    while k < e.questions.len_linear() {
-        let (raw, url) = (e.questions[k].raw, e.questions[k].url.clone())
-        let answer = e.answer_to(k, now)
-        if answer is .Some(texts) && e.seeks.find_index({ s => s.raw == raw }) is .Some(i) {
-            e.seeks[i].asks.retain() { a => a.url != url }
-            // Unsigned, so it has no time and counts as older than any record. That the peer is there it has to prove itself.
-            if !texts.is_empty() { e.widen(i, iroh.Record { addr: iroh.addr_of(e.seeks[i].peer, texts), about: iroh.about_of(texts) }, url, now) }
+        for l in e.seeks[k].asks.clone() {
+            if e.finder.asks.any({ a => a.raw == raw && a.url == l.url }) || e.ask(k, l) { continue }
+            e.seeks[k].asks.retain() { a => a.url != l.url }
+            e.seeks[k].why.push((l.url.clone(), "there is no name server"))
         }
-        let over = answer is .Some(_) || !e.seeks.any({ s => s.raw == raw && s.asks.any({ a => a.url == url }) })
-        if over { e.drop_question(k, mut poller) } else { k += 1 }
-        e.end_seek(raw)
+    }
+    e.finder.asks.retain() { a => a.raw == 0 || e.seeks.any({ s => s.raw == a.raw && s.asks.any({ l => l.url == a.url }) }) }
+    e.ask_tick(mut poller, now)
+    let done = e.finder.asks.filter({ a => a.raw != 0 && a.over is .Some(_) })
+    e.finder.asks.retain() { a => a.raw == 0 || a.over == .None }
+    for a in done {
+        let .Some(i) = e.seeks.find_index({ s => s.raw == a.raw }) else { continue }
+        e.seeks[i].asks.retain() { l => l.url != a.url }
+        match a.over {
+            // Unsigned, so it has no time and counts as older than any record. That the peer is there it has to prove itself.
+            .Some(.Ok(texts)) => if texts.is_empty() { e.seeks[i].why.push((a.url.clone(), "nobody knows where it is")) } else {
+                e.widen(i, iroh.Record { addr: iroh.addr_of(e.seeks[i].peer, texts), about: iroh.about_of(texts) }, a.url, now)
+            },
+            .Some(.Err(why)) => e.seeks[i].why.push((a.url.clone(), why.clone())),
+            .None => (),
+        }
     }
     let waiting = e.seeks.clone()
     for s in waiting { e.end_seek(s.raw) }
-}
-
-/// Opens a socket for the question of `seeks[k]` to the name servers of `l`. False when there is nobody to ask.
-priv fn End.ask(mut e: End, mut poller: std.sys.Poller, k: u64, l: iroh.Lookup, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
-    let .Some(domain) = l.dns else { return false }
-    let servers = if l.name_servers.is_empty() { iroh.name_servers(std.sys.Fs.read_text("/etc/resolv.conf") ?? "") } else { l.name_servers.clone() }
-    if servers.is_empty() { return false }
-    // One socket, so all of one family.
-    let v4 = servers[0].is_v4()
-    servers.retain() { s => s.is_v4() == v4 }
-    let random = std.sys.Random.bytes(2) ?? []
-    if random.len() < 2 { return false }
-    let bound = try std.sys.bind_udp(if v4 { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 0) })
-    let .Ok(fd) = move bound else { return false }
-    let raw = e.seeks[k].raw
-    e.linked += 1
-    let ready: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + e.linked }, std.sys.Interest.of(.Readable))? }
-    if ready.is_err() {
-        std.sys.Net.close_quiet(move fd)
-        return false
-    }
-    e.questions.push_linear(Question { raw, url: l.url.clone(), fd: move fd, number: std.bytes.load_u16_be(random, 0), name: "${e.seeks[k].peer.dns_name()}.$domain", servers, sent: 0, began: now })
-    true
-}
-
-/// Sends question `k` when that is due, and reads what came. The answer, which is empty when nobody will give one.
-priv fn End.answer_to(mut e: End, k: u64, now: u64) -> Option<Vec<str>> needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        buf.clear()
-        let got = try std.sys.Net.recv_from(e.questions.view_linear()[k].fd, mut buf, 4_096)
-        let .Ok(info) = got else { break }
-        if !e.questions[k].servers.contains(info.addr) { continue }
-        if iroh.read_answer(buf, e.questions[k].number, e.questions[k].name, .Text) is .Found(texts) { return .Some(texts) }
-    }
-    let n = e.questions[k].sent
-    if now < e.questions[k].began + ASK_AT[n] { return .None }
-    if n + 1 == ASK_AT.len() { return .Some([]) }
-    let packet = std.bytes.Bytes.new()
-    if (try iroh.push_question(mut packet, e.questions[k].number, e.questions[k].name, .Text)).is_err() { return .Some([]) }
-    // Each time another one.
-    let to = e.questions[k].servers[n % e.questions[k].servers.len()]
-    let _ = std.sys.Net.send_to(e.questions.view_linear()[k].fd, to, packet.view_of()) ?? 0
-    e.questions[k].sent = n + 1
-    .None
-}
-
-priv fn End.drop_question(mut e: End, k: u64, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
-    let last = e.questions.len_linear() - 1
-    let popped = try e.questions.pop_linear()
-    let .Ok(tail) = move popped else { return }
-    let gone = if k == last { move tail } else { std.mem.replace(mut e.questions[k], move tail) }
-    let Question { fd, .. } = move gone
-    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
-    std.sys.Net.close_quiet(move fd)
 }
 
 /// When `tell_tick` or `seek_tick` have something to do.
@@ -384,8 +336,7 @@ fn End.lookup_due(e: End) -> u64 {
     let next = NEVER
     for s in e.servers { next = std.num.min(next, if s.told.via == 0 { s.told.due } else { s.told.until }) }
     for s in e.seeks { next = std.num.min(next, s.until) }
-    for q in e.questions.view_linear() { next = std.num.min(next, q.began + ASK_AT[q.sent]) }
-    next
+    std.num.min(next, e.asks_due())
 }
 
 /// What is known of `id`, with who said so.

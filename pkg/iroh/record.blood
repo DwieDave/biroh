@@ -35,6 +35,14 @@ pub fn check_lookups(all: Vec<Lookup>) fails { Error } {
     }
 }
 
+/// What `bind` refuses, on every layer.
+pub fn check_name_servers(all: Vec<NameServer>) fails { Error } {
+    for s in all {
+        if s is .Tls { name, .. } && (name == "" || (try push_name(mut std.bytes.Bytes.new(), name)).is_err()) { fail .Invalid { why: "no name server is called '$name'" } }
+        if s is .Https { url } && !RelayUrl.parse(url)?.tls { fail .Invalid { why: "a name server's URL has to begin with https: $url" } }
+    }
+}
+
 /// The servers a config names.
 pub fn Config.all_lookups(c: Config) -> Vec<Lookup> {
     let all: Vec<Lookup> = []

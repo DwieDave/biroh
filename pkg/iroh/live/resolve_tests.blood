@@ -1,0 +1,389 @@
+/// Name servers on this machine, in every way they are spoken to, and what they do wrong.
+namespace iroh.live
+
+/// The system knows this machine, and nobody else. No test asks a name server that is not ours.
+priv layer Here: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { if host == "localhost" || host == "other.localhost" { ["127.0.0.1"] } else { [] } }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Way { Udp, Tcp, Tls, Https }
+
+@derive(Copy, Eq, Show)
+priv enum How {
+    Good,
+    /// Says nothing by UDP.
+    Quiet,
+    /// By UDP only the head of an answer.
+    Cut,
+    /// Does not understand EDNS.
+    Old,
+    Failing,
+    /// Names more bytes than come.
+    Long,
+    /// Before it answers, somebody else does, and it answers another question.
+    Pushed,
+    /// Hangs up on whoever asks.
+    Rude,
+}
+
+linear struct Caller { fd: std.os.Fd, tls: Vec<bquic.TlsPipe>, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sealed: std.bytes.Bytes, sealed_at: u64, over: bool }
+
+/// Both answer whether the caller is gone.
+priv fn Caller.hear(mut c: Caller) -> bool needs { std.sys.Net, bquic.native.Native } { take_in(c.fd, mut c.tls, mut c.rx, false).1 }
+priv fn Caller.say(mut c: Caller) -> bool needs { std.sys.Net, bquic.native.Native } { give_out(c.fd, mut c.tls, mut c.tx, mut c.sealed, mut c.sealed_at) }
+
+/// A name server on this machine, by UDP and TCP at the same port. It knows one text and 127.0.0.1.
+linear struct Namer {
+    udp: std.os.Fd,
+    other: std.os.Fd,
+    tcp: std.os.Fd,
+    port: u16,
+    way: Way,
+    how: How,
+    tls: Vec<bquic.ServerTlsCtx>,
+    callers: Vec<Caller>,
+    text: str,
+    by_udp: u64,
+    by_tcp: u64,
+    names: Vec<str>,
+}
+
+priv fn local_udp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn namer_open(way: Way, how: How, text: str) -> Namer needs { std.sys.Net, std.sys.Fs, bquic.native.Native } fails { std.sys.IoError, bquic.Error } {
+    let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.set_nonblocking(tcp, true)?
+    let port = std.sys.Net.local_port(tcp)?
+    let udp = local_udp(port)?
+    errdefer std.sys.Net.close_quiet(move udp)
+    let other = local_udp(0)?
+    errdefer std.sys.Net.close_quiet(move other)
+    let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
+    errdefer Vec.drain_with(move tls) { move t => t.close() }
+    if (way == .Tls || way == .Https) && https().cert is .Some(cert) {
+        tls.push_linear(bquic.ServerTlsCtx.new(bquic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: [if way == .Tls { "dot" } else { "http/1.1" }] })?)
+    }
+    Namer { udp: move udp, other: move other, tcp: move tcp, port, way, how, tls: move tls, callers: Vec.new_linear(), text: text.clone(), by_udp: 0, by_tcp: 0, names: [] }
+}
+
+priv fn namer_close(move n: Namer) needs { std.sys.Net, bquic.native.Native } {
+    let Namer { udp, other, tcp, tls, callers, .. } = move n
+    for_each_closed(move callers)
+    Vec.drain_with(move tls) { move t => t.close() }
+    std.sys.Net.close_quiet(move udp)
+    std.sys.Net.close_quiet(move other)
+    std.sys.Net.close_quiet(move tcp)
+}
+
+priv fn for_each_closed(move callers: Vec<Caller>) needs { std.sys.Net, bquic.native.Native } {
+    Vec.drain_with(move callers) { move c =>
+        let Caller { fd, tls, .. } = move c
+        close_pipes(move tls)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// How the config names it.
+priv fn Namer.server(n: Namer) -> iroh.NameServer {
+    let at = std.sys.SocketAddr.localhost(n.port)
+    match n.way {
+        .Udp => .Udp { at },
+        .Tcp => .Tcp { at },
+        .Tls => .Tls { at, name: "localhost" },
+        .Https => .Https { url: "https://localhost:${n.port}/dns-query" },
+    }
+}
+
+/// The answer to `asked`. `number` is added to the question's.
+priv fn Namer.reply(mut n: Namer, asked: [u8], cut: bool, number: u16, text: str) -> Vec<u8> {
+    let end: u64 = 12
+    let name: Vec<str> = []
+    while end < asked.len() && asked[end] != 0 {
+        let label = std.bytes.Bytes.new()
+        label.push_bytes(asked[end + 1..end + 1 + asked[end].to_u64()])
+        name.push(label.to_str() ?? "?")
+        end += 1 + asked[end].to_u64()
+    }
+    let kind = std.bytes.load_u16_be(asked, end + 1)
+    let host = std.text.join(name, ".")
+    if !n.names.contains(host) { n.names.push(host.clone()) }
+    let out = std.bytes.Bytes.new()
+    let (old, bad) = (n.how == .Old && std.bytes.load_u16_be(asked, 10) != 0, n.how == .Failing)
+    out.push_u16_be(std.bytes.load_u16_be(asked, 0) ^ number)
+    out.push_u16_be(0x8180 | (if cut { 0x0200 } else { 0 }) | (if old { 1 } else if bad { 2 } else { 0 }))
+    out.push_u16_be(1)
+    let has = !cut && !old && !bad && (kind == 16 || kind == 1)
+    out.push_u16_be(if has { 1 } else { 0 })
+    out.push_u32_be(0)
+    out.push_bytes(asked[12..end + 5])
+    if has {
+        out.push_u16_be(0xc00c)
+        out.push_u16_be(kind)
+        out.push_u16_be(1)
+        out.push_u32_be(30)
+        if kind == 1 {
+            out.push_u16_be(4)
+            out.push_u32_be(0x7f000001)
+        } else {
+            out.push_u16_be(text.len().to_u16() + 1)
+            out.push_byte(text.len().to_u8())
+            out.push_str(text)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn Namer.turn(mut n: Namer) needs { std.sys.Net, bquic.native.Native } {
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let got = try std.sys.Net.recv_from(n.udp, mut buf, 4_096)
+        let .Ok(info) = got else { break }
+        n.by_udp += 1
+        if n.how == .Quiet || n.how == .Rude { continue }
+        if n.how == .Pushed {
+            let forged = n.reply(buf, false, 0, "addr=127.0.0.1:9")
+            let _ = std.sys.Net.send_to(n.other, info.addr, forged) ?? 0
+            let odd = n.reply(buf, false, 1, "addr=127.0.0.1:9")
+            let _ = std.sys.Net.send_to(n.udp, info.addr, odd) ?? 0
+            let _ = std.sys.Net.send_to(n.udp, info.addr, b"\x00\x01") ?? 0
+        }
+        let answer = n.reply(buf, n.how == .Cut, 0, n.text.clone())
+        let _ = std.sys.Net.send_to(n.udp, info.addr, answer) ?? 0
+    }
+    loop {
+        let came = try std.sys.Net.accept_nonblocking(n.tcp)
+        let .Ok(fd) = move came else { break }
+        let pipes: Vec<bquic.TlsPipe> = Vec.new_linear()
+        if !n.tls.is_empty_linear() {
+            let made = try bquic.TlsPipe.server(n.tls[0])
+            if move made is .Ok(p) { pipes.push_linear(move p) }
+        }
+        n.callers.push_linear(Caller { fd: move fd, tls: move pipes, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0, over: false })
+    }
+    for k in 0..n.callers.len_linear() {
+        let gone = n.callers[k].hear()
+        let asked = question_in(n.callers[k].rx.view_of(), n.way == .Https)
+        if asked is .Some(q) {
+            n.by_tcp += 1
+            n.callers[k].rx = std.bytes.Bytes.new()
+            let answer = n.reply(q, false, 0, n.text.clone())
+            if n.how == .Rude { n.callers[k].over = true } else if n.way == .Https {
+                n.callers[k].tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: ${answer.len()}\r\n\r\n")
+                n.callers[k].tx.push_bytes(answer)
+            } else {
+                n.callers[k].tx.push_u16_be(answer.len().to_u16() + (if n.how == .Long { 900 } else { 0 }))
+                n.callers[k].tx.push_bytes(answer)
+            }
+            if n.how == .Long { n.callers[k].over = true }
+        }
+        if n.callers[k].say() || gone { n.callers[k].over = true }
+    }
+    let old = std.mem.replace(mut n.callers, Vec.new_linear())
+    let left: Vec<Caller> = Vec.new_linear()
+    Vec.drain_with(move old) { move c => if c.over { left.push_linear(move c) } else { n.callers.push_linear(move c) } }
+    for_each_closed(move left)
+}
+
+/// The question in what a caller sent, once it is all there.
+priv fn question_in(got: [u8], by_http: bool) -> Option<Vec<u8>> {
+    if !by_http {
+        if got.len() < 2 { return .None }
+        let end = 2 + std.bytes.load_u16_be(got, 0).to_u64()
+        return if got.len() < end { .None } else { .Some(copy_of(got[2..end])) }
+    }
+    let at = std.bytes.find(got, 0, got.len(), "\r\n\r\n") + 4
+    // A question has 17 bytes at least, and comes in one piece here.
+    if !std.bytes.starts_with(got, "POST /dns-query HTTP/1.1\r\n") || got.len() < at + 17 { return .None }
+    .Some(copy_of(got[at..got.len()]))
+}
+
+/// What a dial by id came to.
+@derive(Show)
+priv struct Sum { up: bool, why: str, by_udp: u64, by_tcp: u64, forged: bool, ms: u64 }
+
+/// Dials an endpoint of which only `servers` know, and `n` if it is asked. `roots`: trust the test CA alone.
+priv fn by_id(mut n: Namer, servers: Vec<iroh.NameServer>, roots: bool) -> Sum needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    provide { Here } {
+        provide { Live } {
+            let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+            let b = bind_as(0x77, config)?
+            let there = iroh.Endpoint.address(b)?
+            n.text = "addr=${there.direct[0]}"
+            config.name_servers = servers.clone()
+            if roots { config.roots = .Some(std.sys.Fs.read_text("$TESTDATA/ca.pem") ?? "") }
+            config.lookup = .Some(iroh.Lookup { url: "http://127.0.0.1:1", dns: .Some("peers.test"), publish: false })
+            let a = bind_as(0x33, config)?
+            let began = std.sys.Clock.now()
+            let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id }, "x")?
+            let (up, why, over) = (false, "", false)
+            while !over && std.sys.Clock.now() < began + 11 * SECOND {
+                n.turn()
+                for at in [a, b] {
+                    if iroh.Endpoint.next(at, 1)? is .Some(event) && at == a && event.is_of(conn) {
+                        over = true
+                        if event is .Connected { .. } { up = true }
+                        if event is .Closed { why: .Lost { why: w }, .. } { why = w.clone() }
+                    }
+                }
+            }
+            let ms = (std.sys.Clock.now() - began) / MILLI
+            let forged = if iroh.Endpoint.peer(a, there.id)? is .Some(p) { p.addresses.any({ x => x.direct == .Some(std.sys.SocketAddr.localhost(9)) }) } else { false }
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+            Sum { up, why, by_udp: n.by_udp, by_tcp: n.by_tcp, forged, ms }
+        }
+    }
+}
+
+/// The same for one server that is as `way` and `how` say.
+priv fn asked_by(way: Way, how: How) -> Sum needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, bquic.Error } {
+    let n = namer_open(way, how, "")?
+    let servers: Vec<iroh.NameServer> = [n.server()]
+    let sum: Result<Sum, iroh.Error> = try by_id(mut n, servers, true)
+    namer_close(move n)
+    sum?
+}
+
+test "a name server is asked by UDP, TCP, TLS and HTTPS" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for way in [Way.Udp, .Tcp, .Tls, .Https] {
+            let sum = asked_by(way, .Good)?
+            assert sum.up && (if way == .Udp { sum.by_udp == 1 && sum.by_tcp == 0 } else { sum.by_udp == 0 && sum.by_tcp == 1 })
+        }
+    }
+}
+
+test "an answer that does not fit into UDP is fetched by TCP, and so is one that does not come" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let cut = asked_by(.Udp, .Cut)?
+        assert cut.up && cut.by_udp == 1 && cut.by_tcp == 1 && cut.ms < 1_000
+        let quiet = asked_by(.Udp, .Quiet)?
+        assert quiet.up && quiet.by_tcp == 1 && quiet.ms >= 1_000
+    }
+}
+
+test "a name server that does not know EDNS is asked without, however it is spoken to" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for way in [Way.Udp, .Tcp, .Tls, .Https] {
+            let sum = asked_by(way, .Old)?
+            assert sum.up && sum.by_udp + sum.by_tcp == 2
+        }
+    }
+}
+
+test "only the name server that was asked can answer, and only that question" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let sum = asked_by(.Udp, .Pushed)?
+        assert sum.up && !sum.forged
+    }
+}
+
+test "a name server that cannot tell, hangs up or names more bytes than come is told of, and another is asked" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let bad = asked_by(.Udp, .Failing)?
+        assert !bad.up && bad.why.contains("it answers with the error 2") && bad.ms < 1_000
+        for (way, how) in [(Way.Tcp, How.Long), (.Tls, .Long), (.Tcp, .Rude), (.Tls, .Rude), (.Https, .Rude)] {
+            let sum = asked_by(way, how)?
+            assert !sum.up && sum.why.contains("no address for it") && sum.ms < 2_000
+        }
+        // One where nobody is, by TCP, then a good one.
+        let n = namer_open(.Udp, .Good, "")?
+        let servers: Vec<iroh.NameServer> = [iroh.NameServer.Tcp { at: std.sys.SocketAddr.localhost(1) }, n.server()]
+        let sum: Result<Sum, iroh.Error> = try by_id(mut n, servers, true)
+        namer_close(move n)
+        let sum = sum?
+        assert sum.up && sum.ms < 1_000
+    }
+}
+
+test "a name server with a certificate for somebody else, or of somebody unknown, is not even asked" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for way in [Way.Tls, .Https] {
+            for is_known in [true, false] {
+                let n = namer_open(way, .Good, "")?
+                // The certificate is for localhost and 127.0.0.1.
+                let server = n.server()
+                if is_known {
+                    server = if way == .Tls { .Tls { at: std.sys.SocketAddr.localhost(n.port), name: "other.localhost" } } else { .Https { url: "https://other.localhost:${n.port}/dns-query" } }
+                }
+                let sum: Result<Sum, iroh.Error> = try by_id(mut n, [server], is_known)
+                namer_close(move n)
+                let sum = sum?
+                assert !sum.up && sum.by_tcp == 0 && sum.by_udp == 0 && sum.why.contains("TLS")
+            }
+        }
+    }
+}
+
+test "what cannot be a name server is refused, on both layers" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let at = std.sys.SocketAddr.localhost(1)
+        for bad in [iroh.NameServer.Tls { at, name: "" }, .Tls { at, name: "a..b" }, .Https { url: "http://127.0.0.1/dns-query" }, .Https { url: "nonsense" }] {
+            let config = iroh.Config { alpns: ["x"], name_servers: [bad.clone()] }
+            provide { Live } { assert (try bind_as(0x33, config)) is .Err(.Invalid { .. }) }
+            provide { iroh.Endpoint.Test } { assert (try bind_as(0x33, config)) is .Err(.Invalid { .. }) }
+        }
+    }
+}
+
+/// How often a record was fetched from a server at `peers.test`, whose name only `n` knows, and what `n` was asked for.
+priv fn by_host(mut n: Namer, mut s: Pkarr) -> (u64, Vec<str>) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    provide { Here } {
+        provide { Live } {
+            let roots = std.sys.Fs.read_text("$TESTDATA/ca.pem") ?? ""
+            let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], roots: .Some(roots), name_servers: [n.server()] }
+            config.lookup = .Some(iroh.Lookup { url: s.url.replace("127.0.0.1", "peers.test"), publish: false })
+            let a = bind_as(0x33, config)?
+            let _ = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77) }, "x")?
+            let end = std.sys.Clock.now() + 5 * SECOND
+            while s.gets == 0 && std.sys.Clock.now() < end {
+                n.turn()
+                s.turn()
+                let _ = iroh.Endpoint.next(a, 1)?
+            }
+            iroh.Endpoint.close(a)?
+        }
+    }
+    (s.gets, n.names.clone())
+}
+
+test "the name of a server is looked up by our name servers, and the system is not asked" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for way in [Way.Udp, .Tcp, .Tls, .Https] {
+            let n = namer_open(way, .Good, "")?
+            let opened = try pkarr_open(0)
+            let .Ok(s) = move opened else {
+                namer_close(move n)
+                assert false
+                return
+            }
+            let got = try by_host(mut n, mut s)
+            namer_close(move n)
+            pkarr_close(move s)
+            assert got? == (1, ["peers.test"])
+        }
+    }
+}
+
+test "names of this machine and of name servers go to the system, each other one is asked for once" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], name_servers: [.Https { url: "https://dns.test/dns-query" }] }
+        let e = end_bind(key, config, 1)?
+        for host in ["localhost", "a.localhost", "dns.test", "relay.test", "relay.test"] { e.events.push(.LookUp { host: host.clone() }) }
+        e.claim_names()
+        let left = e.events.clone()
+        let asked = e.finder.asks.map({ a => (a.name.clone(), a.kind == .V6) })
+        end_close(move e, 0)
+        assert left == [iroh.Event.LookUp { host: "localhost" }, .LookUp { host: "a.localhost" }, .LookUp { host: "dns.test" }]
+        assert asked == [("relay.test", false), ("relay.test", true)]
+    }
+}

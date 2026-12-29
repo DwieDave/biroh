@@ -118,6 +118,7 @@ test "a server that takes no records is told once, and asked again later each ti
     }
 }
 
+@derive(Copy)
 priv enum Change { GivenUp, Away, SeenAt(std.sys.SocketAddr), Network }
 
 /// Whether an endpoint has something to tell its lookup server at once, and what, after its relay was up and `change` happened.

@@ -136,7 +136,7 @@ linear struct End {
     servers: Vec<Server>,
     finder: Finder,
     seeks: Vec<Seek>,
-    questions: Vec<Question>,
+    talks: Vec<Talk>,
     home: u64,
     /// The last link's number.
     linked: u64,
@@ -253,7 +253,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     config.check()?
     let trusted: Vec<bquic.ClientTlsCtx> = Vec.new_linear()
     errdefer distrust(move trusted)
-    if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY] { trusted.push_linear(trust_only(pem, alpn)?) } }
+    if config.roots is .Some(pem) { for alpn in ["http/1.1", DISCOVERY, DOT] { trusted.push_linear(trust_only(pem, alpn)?) } }
     let retry: [u8; 32] = [0u8; 32]
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail iroh.Error.Io { why: "no randomness" } }
     for i in 0..32 { retry[i] = random[i] }
@@ -289,7 +289,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone() }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -314,6 +314,7 @@ fn End.reflect_at(mut e: End, relay: Option<iroh.Relay>) needs { bquic.native.Na
     e.mirror = .Some((url.name(), port))
     // note: behind a proxy the link never asks for this name, so it is asked for once, here.
     if r.proxy is .Some(p) && p.host != url.name() { e.events.push(.LookUp { host: url.name() }) }
+    e.claim_names()
     // A link that is there already, because a peer is on this relay, does not ask again.
     let known: Vec<str> = []
     for l in e.links.view_linear() { if l.proxy is .None && !l.is_page && l.url.name() == url.name() { for at in l.homes { known.push(at.ip().text()) } } }
@@ -1029,6 +1030,7 @@ priv fn End.step_links(mut e: End, mut poller: std.sys.Poller, mut count: u64, n
         let via = e.links[k].raw
         for note in notes { e.take_note(note, via, mut count, now) }
     }
+    e.claim_names()
 }
 
 /// What link `via` has to tell.
@@ -1106,7 +1108,7 @@ priv enum Turn {
 
 /// The wait found something at these sockets. Tells the links among them.
 priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
-    for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } }
+    for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } else if r.token.raw >= iroh.OURS { e.wake_talk(r.token.raw - iroh.OURS) } }
 }
 
 /// The oldest event, if there is one.
@@ -1259,16 +1261,13 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { b
 priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, questions, trusted, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, .. } = move e
     key.wipe()
     tls.close()
     distrust(move trusted)
     // The ports first: whoever closes to bind anew wants the same ones, and need not wait for a relay.
     drop_socks(move socks)
-    std.Vec.drain_with(move questions) { move q =>
-        let Question { fd, .. } = move q
-        std.sys.Net.close_quiet(move fd)
-    }
+    drop_talks(move talks)
     std.Vec.drain_with(move owns) { move o =>
         let Own { fd, .. } = move o
         std.Vec.drain_with(move fd) { move x => std.sys.Net.close_quiet(move x) }

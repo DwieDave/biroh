@@ -1,0 +1,435 @@
+/// Questions to name servers, by UDP, TCP, TLS and HTTPS.
+namespace iroh.live
+
+/// When a question goes to the next server, counted from the first time. The same one gets it again when there is no other.
+priv const ASK_AT: [u64; 6] = [0, 200 * MILLI, 500 * MILLI, 1_100 * MILLI, 2_100 * MILLI, 3_000 * MILLI]
+/// How long an answer may take in all.
+priv const NAME_NS: u64 = 5 * SECOND
+/// A server that is silent for so long by UDP is asked by TCP as well: some networks let only that through.
+priv const BY_TCP_NS: u64 = 1_100 * MILLI
+/// Whoever has a name's addresses of one kind waits so long for those of the other.
+priv const OTHER_KIND_NS: u64 = 200 * MILLI
+
+/// A question, and whom it goes to.
+struct Question {
+    /// Among those of this endpoint.
+    n: u64
+    /// The dial and the lookup server that it is for. 0 when it is for the addresses of a host.
+    raw: u64
+    url: str
+    name: str
+    kind: iroh.DnsKind
+    servers: Vec<iroh.NameServer>
+    /// All of this is 0 until the first round.
+    number: u16 = 0
+    began: u64 = 0
+    until: u64 = 0
+    due: u64 = 0
+    sent: u64 = 0
+    /// Whose turn it is.
+    turn: u64 = 0
+    /// Without EDNS when false, which a server did not understand.
+    roomy: bool = true
+    /// Servers: those that will not answer any more, those whose answer does not fit into UDP, and those to ask at once.
+    lost: Vec<u64> = []
+    cut: Vec<u64> = []
+    again: Vec<u64> = []
+    /// Links that ask by HTTPS, with the server.
+    pages: Vec<(u64, u64)> = []
+    why: Vec<str> = []
+    /// The answer, or why there is none.
+    over: Option<Result<Vec<str>, str>> = .None
+}
+
+/// A socket on which server `server` of question `ask` is asked.
+linear struct Talk {
+    ask: u64,
+    server: u64,
+    token: u64,
+    fd: std.os.Fd,
+    to: std.sys.SocketAddr,
+    /// TCP, with or without TLS.
+    is_stream: bool,
+    connecting: bool,
+    /// The poller found something.
+    ready: bool,
+    tls: Vec<bquic.TlsPipe>,
+    /// What goes out, sealed how far, and what came.
+    tx: std.bytes.Bytes,
+    sealed: std.bytes.Bytes,
+    sealed_at: u64,
+    rx: std.bytes.Bytes,
+    done: bool,
+}
+
+/// What a talk has to tell.
+priv enum Heard { Nothing, Packet(Vec<u8>), Over { why: str } }
+
+priv fn server_text(s: iroh.NameServer) -> str {
+    match s {
+        .Udp { at } => std.text.show(at),
+        .Tcp { at } => std.text.show(at),
+        .Tls { at, name } => "$name at $at",
+        .Https { url } => url.clone(),
+    }
+}
+
+/// Begins to ask `servers` for what `name` has. False when there is nobody to ask.
+fn End.begin_ask(mut e: End, raw: u64, url: str, name: str, kind: iroh.DnsKind, servers: Vec<iroh.NameServer>) -> bool {
+    if servers.is_empty() { return false }
+    e.linked += 1
+    e.finder.asks.push(Question { n: e.linked, raw, url: url.clone(), name: name.clone(), kind, servers: servers.clone() })
+    true
+}
+
+/// Asks the name servers of `l` for the peer of `seeks[k]`: its own, or those of the endpoint, or the system's.
+fn End.ask(mut e: End, k: u64, l: iroh.Lookup) -> bool needs { std.sys.Fs } {
+    let .Some(domain) = l.dns else { return false }
+    let servers = l.name_servers.map({ at => iroh.NameServer.Udp { at } })
+    if servers.is_empty() { servers = e.finder.names.clone() }
+    if servers.is_empty() { servers = iroh.name_servers(std.sys.Fs.read_text("/etc/resolv.conf") ?? "").map({ at => iroh.NameServer.Udp { at } }) }
+    let (raw, name) = (e.seeks[k].raw, "${e.seeks[k].peer.dns_name()}.$domain")
+    e.begin_ask(raw, l.url, name, .Text, servers)
+}
+
+/// Takes the names that links want looked up, if we have name servers. The system still gets `localhost`, which no name
+/// server has to know, and the names of name servers, which would have to answer for themselves.
+fn End.claim_names(mut e: End) {
+    if e.finder.names.is_empty() { return }
+    let old = std.mem.take(mut e.events)
+    for event in old {
+        if event is .LookUp { host } && !e.is_for_system(host) {
+            let asked = e.finder.asks.any({ a => a.raw == 0 && a.name == host })
+            let names = e.finder.names.clone()
+            if asked || (e.begin_ask(0, "", host, .V4, names) && e.begin_ask(0, "", host, .V6, names)) { continue }
+        }
+        e.events.push(event.clone())
+    }
+}
+
+priv fn End.is_for_system(e: End, host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || e.finder.names.any({ s => s is .Https { url } && (try iroh.RelayUrl.parse(url)) is .Ok(u) && u.name() == host })
+}
+
+/// Does what is due with every question.
+fn End.ask_tick(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for k in 0..e.finder.asks.len() {
+        if e.finder.asks[k].until == 0 {
+            e.finder.asks[k].began = now
+            e.finder.asks[k].until = now + NAME_NS
+            // Nobody can guess it, so nobody else can answer.
+            match try std.sys.Random.bytes(2) {
+                .Ok(random) => e.finder.asks[k].number = std.bytes.load_u16_be(random, 0),
+                .Err(_) => e.finder.asks[k].over = .Some(.Err("no randomness")),
+            }
+        }
+        for t in 0..e.talks.len_linear() { if e.talks[t].ask == e.finder.asks[k].n { e.hear_talk(k, t, mut poller) } }
+        for server in std.mem.take(mut e.finder.asks[k].again) { e.ask_server(k, server, mut poller, now) }
+        while e.finder.asks[k].over == .None && now >= e.finder.asks[k].due { e.ask_next(k, mut poller, now) }
+        if e.finder.asks[k].over == .None && now >= e.finder.asks[k].until {
+            let why = e.finder.asks[k].why.clone()
+            why.push("no name server answers")
+            e.finder.asks[k].over = .Some(.Err(std.text.join(why, "; ")))
+        }
+    }
+    e.end_hosts(now)
+    e.sweep_talks(mut poller)
+}
+
+/// The next round of `asks[k]`.
+priv fn End.ask_next(mut e: End, k: u64, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let a = e.finder.asks[k].clone()
+    if a.sent == ASK_AT.len() {
+        e.finder.asks[k].due = NEVER
+        return
+    }
+    let server = a.turn
+    while a.lost.contains(server) { server = (server + 1) % a.servers.len() }
+    e.finder.asks[k].turn = (server + 1) % a.servers.len()
+    e.finder.asks[k].sent = a.sent + 1
+    e.finder.asks[k].due = if a.sent + 1 == ASK_AT.len() { NEVER } else { a.began + ASK_AT[a.sent + 1] }
+    e.ask_server(k, server, mut poller, now)
+}
+
+/// Asks `server` of `asks[k]`, in every way that is open now.
+priv fn End.ask_server(mut e: End, k: u64, server: u64, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let a = e.finder.asks[k].clone()
+    if a.over is .Some(_) || a.lost.contains(server) { return }
+    let packet = std.bytes.Bytes.new()
+    // The same number for everyone lets caches on the way know the question again.
+    let number = if a.servers[server] is .Https { .. } { 0 } else { a.number }
+    if (try iroh.push_question(mut packet, number, a.name, a.kind, a.roomy)).is_err() { return e.lose_server(k, server, "no server can have this name") }
+    match a.servers[server] {
+        .Udp { at } => {
+            let is_cut = a.cut.contains(server)
+            if !is_cut {
+                let t = e.talk_with(a.n, server, false)
+                if t == .None { t = e.open_talk(a.n, server, at, .None, false, mut poller) }
+                let .Some(i) = t else { return e.lose_server(k, server, "no socket for it") }
+                let _ = std.sys.Net.send_to(e.talks.view_linear()[i].fd, at, packet.view_of()) ?? 0
+            }
+            if (is_cut || now >= a.began + BY_TCP_NS) && !e.ask_stream(a.n, server, at, .None, packet, mut poller) && is_cut { e.lose_server(k, server, "no way to it by TCP") }
+        },
+        .Tcp { at } => if !e.ask_stream(a.n, server, at, .None, packet, mut poller) { e.lose_server(k, server, "no way to it") },
+        .Tls { at, name } => if !e.ask_stream(a.n, server, at, .Some(name.clone()), packet, mut poller) { e.lose_server(k, server, "no way to it") },
+        .Https { url } => if !a.pages.any({ p => p.1 == server }) {
+            let made = try name_page(url, packet)
+            match move made {
+                .Ok(l) => {
+                    let via = e.add_link(move l, now)
+                    e.finder.asks[k].pages.push((via, server))
+                },
+                .Err(_) => e.lose_server(k, server, "no way to it"),
+            }
+        },
+    }
+}
+
+/// Asks by HTTPS as iroh does.
+priv fn name_page(url: str, packet: [u8]) -> Link fails { iroh.Error } {
+    let l = link_new(iroh.Relay { url: url.clone() })?
+    l.is_page = true
+    let kind = "application/dns-message"
+    l.request.push_str("POST ${l.url.page("")} HTTP/1.1\r\nHost: ${l.url.authority()}\r\nAccept: $kind\r\nContent-Type: $kind\r\nContent-Length: ${packet.len()}\r\nConnection: close\r\n\r\n")
+    l.request.push_bytes(packet)
+    l
+}
+
+priv fn End.talk_with(e: End, ask: u64, server: u64, is_stream: bool) -> Option<u64> {
+    e.talks.view_linear().find_index({ t => t.ask == ask && t.server == server && t.is_stream == is_stream && !t.done })
+}
+
+/// Sends `packet` over a stream of its own, unless there is one. `tls`: for whom its certificate has to be.
+priv fn End.ask_stream(mut e: End, ask: u64, server: u64, to: std.sys.SocketAddr, tls: Option<str>, packet: [u8], mut poller: std.sys.Poller) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    if e.talk_with(ask, server, true) is .Some(_) { return true }
+    let .Some(t) = e.open_talk(ask, server, to, tls, true, mut poller) else { return false }
+    e.talks[t].tx.push_u16_be(packet.len().to_u16())
+    e.talks[t].tx.push_bytes(packet)
+    true
+}
+
+/// A socket for `server` of question `ask`, the last of the talks then.
+priv fn End.open_talk(mut e: End, ask: u64, server: u64, to: std.sys.SocketAddr, tls: Option<str>, is_stream: bool, mut poller: std.sys.Poller) -> Option<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let pipes: Vec<bquic.TlsPipe> = Vec.new_linear()
+    if tls is .Some(name) && (try name_pipe(mut pipes, name, e.trusted.view_linear())).is_err() {
+        close_pipes(move pipes)
+        return .None
+    }
+    let made = try socket_to(to, is_stream)
+    let .Ok((fd, connecting)) = move made else {
+        close_pipes(move pipes)
+        return .None
+    }
+    e.linked += 1
+    let interest = if is_stream { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: iroh.OURS + e.linked }, interest)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        close_pipes(move pipes)
+        return .None
+    }
+    e.talks.push_linear(Talk {
+        ask, server, token: e.linked, fd: move fd, to, is_stream, connecting, ready: false, tls: move pipes,
+        tx: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), sealed_at: 0, rx: std.bytes.Bytes.new(), done: false,
+    })
+    .Some(e.talks.len_linear() - 1)
+}
+
+/// TLS with the server that `name` is. It trusts whom the endpoint trusts: `Config.roots`, or else the system's.
+priv fn name_pipe(mut into: Vec<bquic.TlsPipe>, name: str, trusted: [bquic.ClientTlsCtx]) needs { bquic.native.Native } fails { bquic.Error } {
+    if trusted.len() > DOT_ROOTS { return into.push_linear(bquic.TlsPipe.client(trusted[DOT_ROOTS], name)?) }
+    let ctx = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: [DOT.clone()] })?
+    defer ctx.close()
+    into.push_linear(bquic.TlsPipe.client(ctx, name)?)
+}
+
+/// What TLS for a name server is called there, and which of `End.trusted` is for it.
+priv const DOT: str = "dot"
+priv const DOT_ROOTS: u64 = 2
+
+/// A socket that is on its way to `to`, or that may send there at once.
+priv fn socket_to(to: std.sys.SocketAddr, is_stream: bool) -> (std.os.Fd, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    if is_stream {
+        let started = std.sys.Net.connect_start(to)?
+        return match move started {
+            .Connected { fd } => (move fd, false),
+            .InProgress { fd } => (move fd, true),
+        }
+    }
+    let fd = std.sys.bind_udp(if to.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0u8; 16]), 0) })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    (move fd, false)
+}
+
+/// The wait found something at the socket with number `token`.
+fn End.wake_talk(mut e: End, token: u64) {
+    for t in 0..e.talks.len_linear() { if e.talks[t].token == token { e.talks[t].ready = true } }
+}
+
+/// Takes in what came by `talks[t]`, which is for `asks[k]`.
+priv fn End.hear_talk(mut e: End, k: u64, t: u64, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let (server, is_stream) = (e.talks[t].server, e.talks[t].is_stream)
+    while !e.talks[t].done && e.finder.asks[k].over == .None {
+        match if is_stream { e.talks[t].read_stream(mut poller) } else { e.talks[t].read_packet() } {
+            .Nothing => { return },
+            .Packet(packet) => {
+                if is_stream { e.talks[t].done = true }
+                e.take_answer(k, server, packet, e.finder.asks[k].number, is_stream)
+            },
+            .Over { why } => {
+                e.talks[t].done = true
+                // One that was asked by TCP only because it is slow may still answer by UDP.
+                if !(e.finder.asks[k].servers[server] is .Udp { .. }) || e.finder.asks[k].cut.contains(server) { e.lose_server(k, server, why) }
+            },
+        }
+    }
+}
+
+/// The next packet from the server. Others may send to this socket, too.
+priv fn Talk.read_packet(mut t: Talk) -> Heard needs { std.sys.Net } {
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let got = try std.sys.Net.recv_from(t.fd, mut buf, 4_096)
+        let .Ok(info) = got else { return .Nothing }
+        if info.addr == t.to { return .Packet(std.bytes.Bytes.into_vec(move buf)) }
+    }
+}
+
+/// Goes on with the connection. Its answer has its length before it.
+priv fn Talk.read_stream(mut t: Talk, mut poller: std.sys.Poller) -> Heard needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    if t.connecting {
+        if !t.ready { return .Nothing }
+        t.ready = false
+        std.sys.Net.connect_finish(t.fd) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return .Nothing },
+            e => { return .Over { why: "network error (${e.kind})" } },
+        }
+        t.connecting = false
+    }
+    loop {
+        if give_out(t.fd, mut t.tls, mut t.tx, mut t.sealed, mut t.sealed_at) { return .Over { why: "the connection broke" } }
+        let raw = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(t.fd, mut raw, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { break },
+            e => { return .Over { why: "network error (${e.kind})" } },
+        }
+        let over = n == 0
+        if t.tls.is_empty_linear() { t.rx.push_bytes(raw) } else if !over {
+            over = t.tls[0].open(raw, mut t.rx) catch { x => { return .Over { why: tls_broken("it", x).why } } }
+        }
+        let got = t.rx.view_of()
+        if got.len() >= 2 {
+            let end = 2 + std.bytes.load_u16_be(got, 0).to_u64()
+            if got.len() >= end { return .Packet(copy_of(got[2..end])) }
+        }
+        if over { return .Over { why: "it hung up without an answer" } }
+    }
+    // Room in the socket is worth a word only while something waits for it.
+    let interest = if t.sealed_at < t.sealed.len() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify_fd(mut poller, t.fd.borrow(), std.sys.Token { raw: iroh.OURS + t.token }, interest) ?? ()
+    .Nothing
+}
+
+/// `server` said `packet`. `is_whole`: not by UDP, where it may be cut and where others may say things.
+priv fn End.take_answer(mut e: End, k: u64, server: u64, packet: [u8], number: u16, is_whole: bool) {
+    match iroh.read_answer(packet, number, e.finder.asks[k].name, e.finder.asks[k].kind) {
+        .Found(all) => { e.finder.asks[k].over = .Some(.Ok(all.clone())) },
+        .Failed { code } => if code == 1 && e.finder.asks[k].roomy {
+            e.finder.asks[k].roomy = false
+            e.finder.asks[k].again.push(server)
+        } else { e.lose_server(k, server, "it answers with the error $code") },
+        .Cut => if is_whole { e.lose_server(k, server, "its answer is cut") } else if !e.finder.asks[k].cut.contains(server) {
+            e.finder.asks[k].cut.push(server)
+            e.finder.asks[k].again.push(server)
+        },
+        .Other => if is_whole { e.lose_server(k, server, "that is no answer") },
+    }
+}
+
+/// `server` will not answer `asks[k]`: the next one's turn is now.
+priv fn End.lose_server(mut e: End, k: u64, server: u64, why: str) {
+    if e.finder.asks[k].over is .Some(_) || e.finder.asks[k].lost.contains(server) { return }
+    let text = "${server_text(e.finder.asks[k].servers[server])}: $why"
+    e.finder.asks[k].lost.push(server)
+    e.finder.asks[k].why.push(move text)
+    let n = e.finder.asks[k].n
+    for t in 0..e.talks.len_linear() { if e.talks[t].ask == n && e.talks[t].server == server { e.talks[t].done = true } }
+    if e.finder.asks[k].lost.len() == e.finder.asks[k].servers.len() {
+        e.finder.asks[k].over = .Some(.Err(std.text.join(e.finder.asks[k].why, "; ")))
+        return
+    }
+    e.finder.asks[k].due = 0
+    // It was no try.
+    if e.finder.asks[k].sent > 0 { e.finder.asks[k].sent -= 1 }
+}
+
+/// Link `via` asked a name server and is through. False when it asked for something else.
+fn End.take_name_page(mut e: End, via: u64, got: Result<http.Reply, str>) -> bool {
+    let .Some(k) = e.finder.asks.find_index({ a => a.pages.any({ p => p.0 == via }) }) else { return false }
+    let server: u64 = 0
+    for p in e.finder.asks[k].pages { if p.0 == via { server = p.1 } }
+    e.finder.asks[k].pages.retain() { p => p.0 != via }
+    if e.finder.asks[k].over is .Some(_) { return true }
+    match got {
+        .Ok(reply) => if reply.status / 100 == 2 { e.take_answer(k, server, reply.body, 0, true) } else { e.lose_server(k, server, "HTTP ${reply.status}") },
+        .Err(why) => e.lose_server(k, server, why),
+    }
+    true
+}
+
+/// Whoever waits for the addresses of a host gets them once both kinds are there, or one and the other takes its time.
+priv fn End.end_hosts(mut e: End, now: u64) {
+    let hosts: Vec<str> = []
+    for a in e.finder.asks { if a.raw == 0 && !hosts.contains(a.name) { hosts.push(a.name.clone()) } }
+    for host in hosts {
+        let (all, open): (Vec<str>, u64) = ([], 0)
+        for a in e.finder.asks {
+            if a.raw != 0 || a.name != host { continue }
+            match a.over {
+                .Some(.Ok(some)) => for x in some { all.push(x.clone()) },
+                .Some(.Err(_)) => (),
+                .None => open += 1,
+            }
+        }
+        if open == 0 {
+            e.finder.asks.retain() { a => a.raw != 0 || a.name != host }
+            end_found(mut e, host, all)
+        } else if !all.is_empty() {
+            for k in 0..e.finder.asks.len() {
+                if e.finder.asks[k].raw == 0 && e.finder.asks[k].name == host { e.finder.asks[k].until = std.num.min(e.finder.asks[k].until, now + OTHER_KIND_NS) }
+            }
+        }
+    }
+}
+
+/// Closes the sockets of which nobody expects anything.
+fn End.sweep_talks(mut e: End, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut e.talks, Vec.new_linear())
+    Vec.drain_with(move old) { move t =>
+        if !t.done && e.finder.asks.any({ a => a.n == t.ask && a.over == .None }) { e.talks.push_linear(move t) } else {
+            std.sys.Poll.deregister_fd(mut poller, t.fd.borrow()) ?? ()
+            end_talk(move t)
+        }
+    }
+}
+
+priv fn end_talk(move t: Talk) needs { bquic.native.Native, std.sys.Net } {
+    let Talk { fd, tls, .. } = move t
+    close_pipes(move tls)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn drop_talks(move talks: Vec<Talk>) needs { bquic.native.Native, std.sys.Net } { Vec.drain_with(move talks) { move t => end_talk(move t) } }
+
+/// When `ask_tick` has something to do.
+fn End.asks_due(e: End) -> u64 {
+    let next = NEVER
+    for a in e.finder.asks { if a.over == .None { next = std.num.min(next, std.num.min(a.due, a.until)) } }
+    next
+}
+
+priv fn copy_of(bytes: [u8]) -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move all)
+}

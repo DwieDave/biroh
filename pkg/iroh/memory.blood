@@ -71,6 +71,7 @@ priv fn url_of(relay: Option<Relay>) -> Option<str> {
 priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding fails { Error } {
     config.check()?
     check_about(config.about)?
+    check_name_servers(config.name_servers)?
     check_lookups(config.all_lookups())?
     let direct: Vec<std.sys.SocketAddr> = []
     for a in config.listen {
