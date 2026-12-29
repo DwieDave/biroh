@@ -1,0 +1,62 @@
+/// What an endpoint finds out and does about the network it is in, on 127.0.0.1 only.
+namespace iroh.live
+
+test "an address named by hand counts as ours until it is taken back" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (by_hand, later) = (std.sys.SocketAddr.parse("192.0.2.1:7000")?, std.sys.SocketAddr.parse("[2001:db8::1]:7001")?)
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], external: [by_hand, std.sys.SocketAddr.parse("[::ffff:192.0.2.1]:7000")?] })?
+        let own = iroh.Endpoint.address(at)?.direct[1]
+        assert iroh.Endpoint.address(at)?.direct == [by_hand, own]
+        for _ in 0..2 { iroh.Endpoint.add_external(at, later)? }
+        assert wait_for(at, { e => e is .Address(_) })? is .Address(x) && x.direct == [by_hand, later, own]
+        for _ in 0..2 { iroh.Endpoint.remove_external(at, by_hand)? }
+        assert wait_for(at, { e => e is .Address(_) })? is .Address(x) && x.direct == [later, own]
+        assert iroh.Endpoint.next(at, 50)? == .None
+        iroh.Endpoint.add_external(at, own)?
+        iroh.Endpoint.remove_external(at, own)?
+        assert iroh.Endpoint.address(at)?.direct == [later, own]
+        for wrong in ["192.0.2.1:0", "0.0.0.0:1", "[::]:1", "[::ffff:0.0.0.0]:1"] { assert (try iroh.Endpoint.add_external(at, std.sys.SocketAddr.parse(wrong)?)) is .Err(.Invalid { .. }) }
+        let far = bind_as(0x77, iroh.Config { alpns: [NET.clone()], external: [by_hand] })?
+        assert iroh.Endpoint.address(far)?.direct == []
+        iroh.Endpoint.close(far)?
+        iroh.Endpoint.close(at)?
+        assert (try iroh.Endpoint.add_external(at, later)) == .Err(.NotOpen) && (try iroh.Endpoint.remove_external(at, later)) == .Err(.NotOpen)
+    }
+}
+
+/// Whether somebody sends to `fd` while `at` works, within ten seconds.
+priv fn hears_something(at: iroh.Binding, fd: std.os.Fd) -> bool needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error } {
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..200 {
+        if (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { return true }
+        let _ = iroh.Endpoint.next(at, 50)?
+    }
+    false
+}
+
+/// Has iroh's peer, which knows only the relay, hear of a port that we name by hand: with `later` once it is connected.
+priv fn iroh_tries(later: bool) -> bool needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let port = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move port)
+    std.sys.Net.set_nonblocking(port, true)?
+    let by_hand = std.sys.SocketAddr.localhost(std.sys.Net.local_port(port)?)
+    let peer = spawn(peer_path()?, ["serve", "--relay", "--udp"])?
+    defer peer.abort()
+    let seen = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut peer, mut seen, "id")?) catch { _ => fail Missing { what: "an id", instead: seen.to_str()? } }
+    let url = said(mut peer, mut seen, "relay")?
+    provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)], external: if later { [] } else { [by_hand] } })?
+        let conn = iroh.Endpoint.connect(at, iroh.EndpointAddr { id, relay: .Some(url) }, NET)?
+        let _ = wait_for(at, { e => e is .Connected { conn: up, .. } && up == conn })?
+        if later { iroh.Endpoint.add_external(at, by_hand)? }
+        let heard = hears_something(at, port)?
+        iroh.Endpoint.close(at)?
+        heard
+    }
+}
+
+@tag("iroh")
+test "iroh is told of an address named by hand, and tries it" {
+    provide { std.sys.Host, bquic.native.Native } { for later in [false, true] { assert iroh_tries(later)? } }
+}

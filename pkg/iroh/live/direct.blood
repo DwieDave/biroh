@@ -143,10 +143,12 @@ priv fn local_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     all
 }
 
-/// Every address of ours. What the reflector saw comes first: a machine with many interfaces fills an offer.
+/// Every address of ours. Those named by hand and what the reflector saw come first: a machine with many interfaces fills an offer.
+/// Without a socket there is none.
 fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
-    let addrs: Vec<std.sys.SocketAddr> = []
-    for s in e.socks.view_linear() { if s.seen is .Some(a) { addrs.push(a) } }
+    if e.socks.is_empty_linear() { return [] }
+    let addrs = e.external.clone()
+    for s in e.socks.view_linear() { if s.seen is .Some(a) && !addrs.contains(a) { addrs.push(a) } }
     for a in local_addrs(e) { if !addrs.contains(a) { addrs.push(a) } }
     addrs
 }

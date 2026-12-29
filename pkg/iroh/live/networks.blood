@@ -1,0 +1,14 @@
+/// What an endpoint finds out and does about the network it is in.
+namespace iroh.live
+
+/// Counts `a` as ours from now on, or no longer. The app, the lookup server and the peers hear of it if that makes a difference.
+fn End.set_external(mut e: End, a: std.sys.SocketAddr, on: bool) needs { std.sys.Net } fails { iroh.Error } {
+    let at = iroh.plain(a)
+    if on { iroh.check_external(at)? }
+    let before = all_addrs(e)
+    e.external.retain() { x => on || x != at }
+    if on && !e.external.contains(at) { e.external.push(at) }
+    if all_addrs(e) == before { return }
+    e.tell_address()
+    e.wake()
+}
