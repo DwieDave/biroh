@@ -216,3 +216,39 @@ fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net
 
 /// Whether a socket there is at every address of the machine.
 priv fn is_everywhere(near: std.sys.SocketAddr) -> bool { near == std.sys.SocketAddr.unspecified(near.port()) || near == std.sys.SocketAddr.unspecified_v6(near.port()) }
+
+/// The proxy that the environment names on the way to `relay`, for `iroh.Relay.proxy` or `iroh.Lookup.proxy`. Nothing here asks for it
+/// unless the app does. As in iroh the first of `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY` and `https_proxy` that is set counts, whatever
+/// the relay's scheme, and `NO_PROXY` is not read. One that is of no use is `Invalid`, so that nobody goes past a proxy unknowingly.
+pub fn proxy_from_env(relay: str) -> Option<iroh.Proxy> needs { std.sys.Env } fails { iroh.Error } {
+    let to = iroh.RelayUrl.parse(relay)?
+    for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        // Under CGI this one is a header that the caller chose.
+        if name == "HTTP_PROXY" && std.sys.Env.var("REQUEST_METHOD") is .Some(_) { continue }
+        let url = std.sys.Env.var(name) ?? ""
+        if url == "" { continue }
+        // Without what is in it, which may hold a login.
+        return .Some(proxy_at(url, to) catch { std.Malformed { .. } => fail .Invalid { why: "$name is not the URL of an HTTP proxy" } })
+    }
+    .None
+}
+
+priv fn proxy_at(url: str, to: iroh.RelayUrl) -> iroh.Proxy fails { std.Malformed } {
+    let u = std.url.parse(url)?
+    let tls = u.scheme == "https"
+    if !tls && u.scheme != "http" || u.port == .Some(0) { fail std.Malformed { at: 0 } }
+    let target = "${to.host}:${to.port()}"
+    let hello = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n"
+    if u.userinfo != "" {
+        let colon = u.userinfo.find(":") ?? u.userinfo.len()
+        let login = std.enc.percent_decode_bytes(std.bytes.of_str(u.userinfo[0..colon]))?
+        // Whoever reads it takes the first colon for the end of the name.
+        if login.contains(':') { fail std.Malformed { at: 0 } }
+        login.push(':')
+        if colon < u.userinfo.len() { for b in std.enc.percent_decode_bytes(std.bytes.of_str(u.userinfo[colon + 1..u.userinfo.len()]))? { login.push(b) } }
+        hello.push("Proxy-Authorization: Basic ${std.enc.base64_str(login, .Standard)}\r\n")
+    }
+    hello.push("\r\n")
+    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    iroh.Proxy { tls, host, port: u.port ?? (if tls { 443 } else { 80 }), hello }
+}

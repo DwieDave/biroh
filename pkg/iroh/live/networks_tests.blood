@@ -551,3 +551,70 @@ test "our IPv6 address is offered like the IPv4 ones, and loopback only when the
         assert tells(std.sys.SocketAddr.localhost(0), .None, [std.sys.SocketAddr.parse("192.0.2.1:7000")?])? == "192.0.2.1:7000, 127.0.0.1 p"
     } }
 }
+
+/// The environment is what `Place` was told, each as NAME=value.
+priv layer PlaceEnv: std.sys.Env needs { std.sys.Env, Place } {
+    fn var(name: str) -> Option<str> {
+        for line in Place.addrs() { if line.starts_with("$name=") { return .Some(line[name.len() + 1..line.len()].clone()) } }
+        .None
+    }
+    ..
+}
+
+/// The proxy that these variables name, as one line, or why there is none.
+priv fn named_by(vars: Vec<str>, relay: str) -> str needs { std.sys.Env, Place } {
+    Place.move_to(vars)
+    let found = try proxy_from_env(relay)
+    match found {
+        .Ok(.Some(p)) => "${if p.tls { "tls " } else { "" }}${p.host} ${p.port} ${p.hello}"
+        .Ok(.None) => "none"
+        .Err(.Invalid { why }) => why.clone()
+        .Err(e) => "$e"
+    }
+}
+
+test "the environment names a proxy in iroh's order, and one that is of no use is not passed over" {
+    provide { std.sys.Host, Place.Told } { provide { PlaceEnv } {
+        let relay = "https://relay.example"
+        let hello = "CONNECT relay.example:443 HTTP/1.1\r\nHost: relay.example:443\r\n\r\n"
+        let all: Vec<str> = ["https_proxy=http://d:4", "HTTPS_PROXY=http://c:3", "http_proxy=http://b:2", "HTTP_PROXY=http://a:1"]
+        for (host, port) in [("a", 1u64), ("b", 2), ("c", 3), ("d", 4)] {
+            assert named_by(all, relay) == "$host $port $hello"
+            let _ = all.pop()?
+        }
+        assert named_by([], relay) == "none"
+        assert named_by(["HTTP_PROXY=", "NO_PROXY=relay.example", "https_proxy=http://d:4"], relay) == "d 4 $hello"
+        assert named_by(["REQUEST_METHOD=GET", "HTTP_PROXY=http://a:1"], relay) == "none"
+        assert named_by(["REQUEST_METHOD=GET", "HTTP_PROXY=http://a:1", "http_proxy=http://b:2"], relay) == "b 2 $hello"
+        // The scheme's own port, IPv6 on both sides, and TLS with the proxy.
+        assert named_by(["http_proxy=http://b"], relay) == "b 80 $hello"
+        assert named_by(["http_proxy=https://b/"], relay) == "tls b 443 $hello"
+        assert named_by(["http_proxy=http://[2001:db8::1]:8080"], "http://[2001:db8::2]:3340") == "2001:db8::1 8080 CONNECT [2001:db8::2]:3340 HTTP/1.1\r\nHost: [2001:db8::2]:3340\r\n\r\n"
+        for wrong in ["b:2", "127.0.0.1:2", "socks5://b:2", "http://", "http://b:0", "http://b c:2", "http://secret%zz@b:2", "http://sec%3Aret:x@b:2", "http://b:99999"] {
+            assert named_by(["http_proxy=$wrong", "https_proxy=http://d:4"], relay) == "http_proxy is not the URL of an HTTP proxy"
+        }
+        assert named_by(["http_proxy=http://b:2"], "relay.example").starts_with("not a relay URL")
+    } }
+}
+
+test "a proxy's login goes along, and nothing in it becomes a line of its own" {
+    // As RFC 7617 has it.
+    for (login, sent) in [
+        ("Aladdin:open%20sesame", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), ("user", "dXNlcjo="), ("u:p%3Aq%40r", "dTpwOnFAcg=="), ("u:%0d%0aX:%20y", "dToNClg6IHk=")
+    ] {
+        let p = proxy_at("http://$login@b:2", iroh.RelayUrl.parse("http://127.0.0.1:1")?)?
+        assert p.hello == "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nProxy-Authorization: Basic $sent\r\n\r\n"
+    }
+}
+
+test "a relay is reached through the proxy that the environment names" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceEnv } {
+        for (scheme, tls) in [("http", false), ("https", true)] {
+            Place.move_to(["https_proxy=$scheme://user:word@127.0.0.1:2"])
+            let by = proxy_from_env(TESTDATA_URL)?
+            assert by is .Some(p) && p.tls == tls
+            let _ = iroh.Relay.check(iroh.Relay { url: TESTDATA_URL.clone(), proxy: by.clone() })?
+            assert talk_through(TESTDATA_URL, by, tls, "HTTP/1.1 200 OK\r\n\r\n", 7)? == "welcome"
+        }
+    } }
+}
