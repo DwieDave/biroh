@@ -91,3 +91,21 @@ test "in memory whoever was here before has proved its address, if we give token
         }
     }
 }
+
+test "in memory a caller through the relay can be asked again, too" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let there = asking()
+        there.listen = []
+        there.relay = .Some(Relay { url: "http://127.0.0.1:1" })
+        let here = listening()
+        here.listen = []
+        here.relay = there.relay.clone()
+        let (a, b) = (bound(1, here)?, bound(2, there)?)
+        let conn = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        let .Some(.Knocking { knock, from: .None, peer: .Some(_), proved: false, .. }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        Endpoint.answer_knock(b, knock, .Retry)?
+        let .Some(.Knocking { knock: again, proved: true, .. }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        Endpoint.answer_knock(b, again, yes())?
+        assert again == knock && is_up(a, b, conn, again)?
+    }
+}

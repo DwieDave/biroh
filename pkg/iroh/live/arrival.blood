@@ -27,8 +27,9 @@ priv const TOKENS_KEPT: u64 = 256
 /// `peer` is who the relay of link `via` says it is. `shown`: the app knows.
 priv struct Waiting { raw: u64, who: bquic.Caller, peer: Option<iroh.EndpointId>, via: u64, shown: bool = false }
 
-/// What a caller was told, empty for nothing, and where it was.
-priv struct Answered { dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, packet: std.bytes.Bytes, until: u64 }
+/// What a caller was told, empty for nothing, and where it was. `next`: after a Retry through the relay, where its next first packet goes, and the
+/// number that it takes over.
+priv struct Answered { dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, packet: std.bytes.Bytes, until: u64, next: Option<(bquic.wire.ConnectionId, u64)> = .None }
 
 /// From `peer`, which gave it to us at its address `at`.
 priv struct Kept { peer: iroh.EndpointId, at: std.sys.SocketAddr, token: std.bytes.Bytes }
@@ -79,9 +80,12 @@ fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Op
     }
     if !is_first { return false }
     count += 1
-    let (a, b) = if from == .None { (near, far) } else { (made_up(0), made_up(count)) }
+    // A Retry is good for one address, and on the relay that is made of the number. So whoever answers one there keeps its number, once:
+    // with any other its token is stale.
+    let raw = if e.door.answers.find_index({ t => t.awaits(head.dcid, from) }) is .Some(k) && e.door.answers[k].next is .Some((_, old)) { old } else { count }
+    let (a, b) = if from == .None { (near, far) } else { (made_up(0), made_up(raw)) }
     let made = try bquic.Caller.new(packet, .NotEct, a, b, now)
-    if move made is .Ok(who) { e.take_caller(Waiting { raw: count, who: move who, peer: from, via }, now) }
+    if move made is .Ok(who) { e.take_caller(Waiting { raw, who: move who, peer: from, via }, now) }
     true
 }
 
@@ -141,6 +145,8 @@ fn End.take_token(mut e: End, peer: iroh.EndpointId, at: Option<std.sys.SocketAd
     std.bytes.Bytes.new()
 }
 
+priv fn Answered.awaits(t: Answered, dcid: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>) -> bool { from != .None && t.peer == from && t.next is .Some((id, _)) && id == dcid }
+
 priv fn End.held_at_door(e: End) -> u64 {
     let n: u64 = 0
     for w in e.door.waiting { n += w.who.size() }
@@ -165,7 +171,7 @@ priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.nat
     }
     let (alike, same) = (0u64, 0u64)
     for o in e.door.waiting {
-        if o.peer.is_some() != w.peer.is_some() || o.who.is_proven() != w.who.is_proven() { continue }
+        if o.peer.is_some() != w.peer.is_some() || (w.peer == .None && o.who.is_proven() != w.who.is_proven()) { continue }
         alike += 1
         if if w.peer == .None { is_one_host(o.who.remote_addr(), far) } else { o.peer == w.peer } { same += 1 }
     }
@@ -177,6 +183,8 @@ priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.nat
         if (try w.who.retry(e.door.rules, YEAR_2020 + now, mut out)) is .Ok(_) { e.tell_caller(.None, 0, far, out.view_of()) }
         return
     }
+    // From here on the number is taken.
+    if e.door.answers.find_index({ t => t.awaits(w.who.dcid(), w.peer) }) is .Some(k) { e.door.answers[k].next = .None }
     e.door.waiting.push(move w)
     e.show_knock(e.door.waiting.len() - 1)
 }
@@ -240,12 +248,16 @@ fn End.answer_knock(mut e: End, knock: iroh.Knock, answer: iroh.Answer, now: u64
             let _ = e.door.waiting[k].who.refuse(mut out)
         },
         .Retry => {
-            if e.door.waiting[k].peer != .None { fail .Invalid { why: "through the relay there is no address to prove" } }
             if e.door.waiting[k].who.is_proven() { fail .Invalid { why: "it has proved its address already" } }
             let _ = e.door.waiting[k].who.retry(e.door.rules, YEAR_2020 + now, mut out) catch { q => fail of_quic(q) }
         },
     }
+    let relayed = e.door.waiting[k].peer != .None
     e.turn_away(k, move out, now)
+    if relayed && answer is .Retry {
+        let last = e.door.answers.len() - 1
+        if (try bquic.wire.parse_packet_header(e.door.answers[last].packet.view_of(), CID_LEN)) is .Ok(h) { e.door.answers[last].next = .Some((h.scid, knock.raw)) }
+    }
 }
 
 /// Makes a connection of the `k`th caller. Until all is known to be good it goes on waiting.

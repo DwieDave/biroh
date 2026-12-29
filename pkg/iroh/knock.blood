@@ -1,5 +1,5 @@
 /// Callers in memory that wait for `answer_knock`. There is no time here, so none is given up, and one that is ignored hears at once that
-/// nobody answers. After a `Retry` the same caller knocks with the same number; on the network it is a new one with another.
+/// nobody answers. After a `Retry` the same caller knocks with the same number, as on the relay; directly it is a new one with another.
 namespace iroh
 
 /// What a dial asked for. `from` is none through the relay.
@@ -68,7 +68,6 @@ fn Network.answer_knock(mut n: Network, at: Binding, knock: Knock, answer: Answe
             n.meet(conn.other(), ask.alpns, takes, ask.early)
         },
         .Retry => {
-            if ask.from == .None { fail .Invalid { why: "through the relay there is no address to prove" } }
             if ask.proved { fail .Invalid { why: "it has proved its address already" } }
             ask.proved = true
             n.conns[i].ask = .Some(ask)

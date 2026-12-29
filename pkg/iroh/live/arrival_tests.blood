@@ -521,9 +521,26 @@ priv fn knocks_by_relay(url: str) needs { std.sys.Host, bquic.native.Native, std
         let conn = iroh.Endpoint.connect(a, to, NET)?
         let who = next_knock(a, b)?
         assert who.from == .None && who.peer == .Some(id_of(0x33)) && !who.proved
-        assert (try iroh.Endpoint.answer_knock(b, who.knock, .Retry)) is .Err(.Invalid { .. })
         iroh.Endpoint.answer_knock(b, who.knock, yes())?
         assert is_let_in(a, b, conn, who.knock)?
+        // Two more, which have to prove themselves at once.
+        let (two, three) = (iroh.Endpoint.connect(a, to, NET)?, iroh.Endpoint.connect(a, to, NET)?)
+        let (x, y) = (next_knock(a, b)?.knock, next_knock(a, b)?.knock)
+        iroh.Endpoint.answer_knock(b, x, .Retry)?
+        iroh.Endpoint.answer_knock(b, y, .Retry)?
+        for again in [next_knock(a, b)?, next_knock(a, b)?] {
+            assert again.proved && again.from == .None && again.peer == .Some(id_of(0x33)) && (again.knock == x || again.knock == y)
+            assert (try iroh.Endpoint.answer_knock(b, again.knock, .Retry)) is .Err(.Invalid { .. })
+            iroh.Endpoint.answer_knock(b, again.knock, yes())?
+            assert is_let_in(a, b, if again.knock == x { two } else { three }, again.knock)?
+        }
+        // And an early dial.
+        assert times(answering(a, b, 300, "", yes())?, "b> knock") == 0
+        let early = iroh.Endpoint.connect_with(a, to, at_once())?
+        let all = answering(a, b, 5_000, "b> connected", .Retry)?
+        assert times(all, "b> knock") == 1 && times(all, "b> knock, proved") == 1 && times(all, "b> connected") == 1
+        for c in [two, three, early] { iroh.Endpoint.close_conn(c, 0, "")? }
+        let _ = answering(a, b, 100, "", yes())?
         let _ = iroh.Endpoint.connect(a, to, NET)?
         iroh.Endpoint.answer_knock(b, next_knock(a, b)?.knock, .Refuse)?
         assert ending(a, b, 3_000)? == "refused"
@@ -607,6 +624,7 @@ test "iroh knocks through our relay" {
                 let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), ask_first: true })?
                 let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
                 assert iroh_knocks(at, ["--relay", url.clone()], yes())? == ""
+                assert iroh_knocks(at, ["--relay", url.clone()], .Retry)? == ""
                 assert iroh_knocks(at, ["--relay", url.clone()], .Refuse)? == "Error: aborted by peer: the server refused to accept a new connection\n"
                 iroh.Endpoint.close(at)?
             }
@@ -843,5 +861,97 @@ test "of the tokens of others only so many are kept, and each is shown once, to 
         for (peer, at) in [(id_of(2), Option<std.sys.SocketAddr>.None), (id_of(1), .Some(there)), (id_of(1), .Some(here)), (id_of(1), .None)] { shown.push(e.take_token(peer, at).to_str() ?? "?") }
         end_close(move e, std.sys.Clock.now())
         assert kept == 256 && first && shown == ["", "", "255", "254"]
+    }
+}
+
+priv fn shows(mut e: End, all: Vec<std.bytes.Bytes>, id: u8, now: u64) -> u64 needs { std.sys.Host, bquic.native.Native } {
+    hear_from(mut e, all, .Some(id_of(id)), made_up(0), now)
+    e.door.waiting.len()
+}
+
+priv struct Retried { raw: u64, again: Vec<std.bytes.Bytes>, copy: Vec<std.bytes.Bytes> }
+
+/// Peer 1 knocks through the relay and is sent a Retry. `again` is its answer, and `copy` another first message with the same token.
+priv fn asked_again(mut e: End, tls: bquic.ClientTlsCtx, now: u64) -> Retried needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let (near, far) = (std.sys.SocketAddr.localhost(7000), std.sys.SocketAddr.localhost(4000))
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), near, far, now)?
+    defer c.destroy()
+    let packet = std.bytes.Bytes.new()
+    for k in 0..2 {
+        packet.clear()
+        let _ = c.write_packet(mut packet, now + k * MILLI)?
+        hear_from(mut e, [packet.clone()], .Some(id_of(1)), made_up(0), now)
+    }
+    let raw = e.door.waiting[e.door.waiting.len() - 1].raw
+    e.answer_knock(iroh.Knock { raw }, .Retry, now)?
+    let retry = e.door.answers[e.door.answers.len() - 1].packet.clone()
+    let head = bquic.wire.parse_packet_header(retry.view_of(), CID_LEN)?
+    c.read_packet(retry.view_of(), near, far, now + 3 * MILLI)?
+    let again: Vec<std.bytes.Bytes> = []
+    for k in 4..6 {
+        packet.clear()
+        if c.write_packet(mut packet, now + k * MILLI)? > 0 { again.push(packet.clone()) }
+    }
+    // The copy goes to another id.
+    Retried { raw, again: move again, copy: hello_with(tls, retry.view_of()[head.token_at..head.token_at + head.token_len], near, now)? }
+}
+
+/// Peer 1 answers a Retry through the relay, and shows its token in every other way that it can, before and after its second knock got
+/// `answer` or, without one, was given up. Whether only that one knock and what came of it ever had the number.
+priv fn takes_number_once(mut e: End, answer: Option<iroh.Answer>) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let Retried { raw, again, copy } = asked_again(mut e, tls, now)?
+    assert shows(mut e, copy, 1, now) == 0 && shows(mut e, again, 2, now) == 0 && e.events.is_empty()
+    assert shows(mut e, again, 1, now) == 1 && e.door.waiting[0].raw == raw && e.events.len() == 1
+    assert e.events[0] is .Knocking { knock, proved: true, from: .None, .. } && knock.raw == raw
+    assert shows(mut e, copy, 1, now) == 1 && shows(mut e, again, 1, now) == 1 && e.events.len() == 1
+    let later = now + SECOND
+    if answer is .Some(a) { e.answer_knock(iroh.Knock { raw }, a, now)? } else {
+        // The token still counts then.
+        later = now + TRY_NS + SECOND
+        e.end_knocks(later)
+    }
+    let lines = e.lines.view_linear().len()
+    assert shows(mut e, copy, 1, later) == 0 && shows(mut e, again, 1, later) == 0 && e.lines.view_linear().len() == lines
+    if answer is .Some(_) {
+        // Also when what became of it is forgotten first.
+        let _ = e.door.answers.try_remove(e.door.answers.len() - 1)
+        assert shows(mut e, again, 1, later) == 0
+    }
+    // Whoever comes without it is welcome, by another number.
+    shows(mut e, hello_from(tls, made_up(1), later)?, 1, later) == 1 && e.door.waiting[0].raw != raw
+}
+
+test "after a Retry through the relay a caller has its number again, and nobody ever has it twice" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for answer in [Option<iroh.Answer>.Some(yes()), .Some(.Refuse), .Some(.Ignore), .None] {
+            let e = end_with(asking())?
+            let r: Option<bool> = try takes_number_once(mut e, answer)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some(true)
+        }
+    }
+}
+
+priv fn comes_when_there_is_room(mut e: End) -> (u64, u64, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let asked = asked_again(mut e, tls, now)?
+    for _ in 0..70 { let _ = shows(mut e, hello_from(tls, made_up(1), now)?, 1, now) }
+    let full = shows(mut e, asked.again, 1, now)
+    e.answer_knock(iroh.Knock { raw: e.door.waiting[0].raw }, .Ignore, now)?
+    let then = shows(mut e, asked.again, 1, now)
+    (full, then, e.door.waiting[63].raw == asked.raw)
+}
+
+test "whoever answered a Retry through the relay counts among the 64 of its id, and keeps its number until there is room" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<(u64, u64, bool)> = try comes_when_there_is_room(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((64, 64, true))
     }
 }
