@@ -318,7 +318,7 @@ test "a peer on another relay is found if that one is named too" {
         config.listen = []
         config.relay = .Some(Relay { url: "https://one.example/" })
         let c = bound(4, config)?
-        assert finds(c, id)?
+        assert gets(c, id)?
         let _ = Endpoint.connect(c, EndpointAddr { id: there.id, more_relays: ["https://two.example/"] }, ALPN)?
         assert Endpoint.next(c, 0)? is .Some(.Connected { .. })
     }
@@ -347,8 +347,14 @@ test "an app that looks up peers itself is asked, and its answer connects" {
 
         assert Endpoint.lookup_counts(a)? == [LookupCount { url: .None, found: 1 }]
 
-        // Nobody knows it, and a dial that is given up hears nothing more.
+        // It is asked about whoever it was connected to as well, and that dial does not wait for it.
         Endpoint.known(a, EndpointAddr { id: there.id }, "mdns")?
+        let back = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
+        assert Endpoint.next(a, 0)? == .Some(.Seek { peer: there.id })
+        assert Endpoint.next(a, 0)? is .Some(.Connected { conn: c, .. }) && c == back
+
+        // Nobody knows another one, and a dial that is given up hears nothing more.
+        let there = Endpoint.address(bound(4, listening())?)?
         let lost = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
         assert Endpoint.next(a, 0)? is .Some(.Seek { .. })
         Endpoint.known(a, EndpointAddr { id: there.id }, "mdns")?
@@ -381,10 +387,9 @@ test "lookup servers can be changed, and give away a text" {
         let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
         assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
         assert Endpoint.peer(a, id)? is .Some(p) && p.about == .Some("a=b") && p.addresses[0].source == "https://two.example/"
-        // Without one in common nobody is found.
+        // Without one in common only who was connected to it finds it.
         Endpoint.set_lookups(b, [])?
-        let _ = Endpoint.connect(a, EndpointAddr { id }, ALPN)?
-        assert Endpoint.next(a, 0)? is .Some(.Closed { .. })
+        assert !finds(here, id)? && gets(a, id)?
         assert Endpoint.lookup_counts(a)? == [LookupCount { url: .Some(one.url.clone()), failed: 2 }, LookupCount { url: .Some(two.url.clone()), found: 1, failed: 1 }]
         assert (try Endpoint.set_about(b, .Some(std.text.repeat("x", 246)))) is .Err(.Invalid { .. })
         assert (try Endpoint.set_lookups(b, [one.clone(), one.clone()])) is .Err(.Invalid { .. }) && (try Endpoint.set_lookups(b, [Lookup { url: "x" }])) is .Err(.Invalid { .. })
@@ -393,10 +398,32 @@ test "lookup servers can be changed, and give away a text" {
     }
 }
 
-/// Whether `a`, who knows no more than its id, gets to `peer` now.
-priv fn finds(a: Binding, peer: EndpointId) -> bool needs { Endpoint } fails { Error } {
-    let _ = Endpoint.connect(a, EndpointAddr { id: peer }, ALPN)?
-    Endpoint.next(a, 0)? is .Some(.Connected { .. })
+/// Whether `a` gets to `peer` by its id alone.
+priv fn gets(a: Binding, peer: EndpointId) -> bool needs { Endpoint } fails { Error } {
+    let conn = Endpoint.connect(a, EndpointAddr { id: peer }, ALPN)?
+    while Endpoint.next(a, 0)? is .Some(e) { if e is .Connected { conn: c, .. } && c == conn { return true } }
+    false
+}
+
+/// The same for somebody who never was connected to it.
+priv fn finds(config: Config, peer: EndpointId) -> bool needs { Endpoint } fails { Error } { gets(bound(9, config)?, peer)? }
+
+test "in memory, too, whoever was connected is dialled again by its id alone, where it was" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, listening())?)
+        let (here, there) = (Endpoint.address(a)?, Endpoint.address(b)?)
+        let nowhere: Result<bool, Error> = .Err(.Invalid { why: "no address to connect to" })
+        assert (try gets(a, there.id)) == nowhere && (try gets(b, here.id)) == nowhere
+        let conn = Endpoint.connect(a, there, ALPN)?
+        assert gets(a, there.id)? && gets(b, here.id)?
+        Endpoint.close_conn(conn, 0, "")?
+        assert gets(a, there.id)? && gets(b, here.id)?
+        // Nobody else knows it, and it is not found where it went since.
+        assert (try finds(listening(), there.id)) == nowhere
+        Endpoint.close(b)?
+        let _ = bound(2, listening())?
+        assert !gets(a, there.id)?
+    }
 }
 
 test "an app chooses what a lookup server says of it" {
@@ -404,25 +431,26 @@ test "an app chooses what a lookup server says of it" {
         let one: Lookup = Lookup { url: "https://one.example/", direct: true }
         let here = listening()
         here.lookups = [one.clone()]
+        let asker = here.clone()
         let a = bound(1, here)?
         here.lookups = [Lookup { url: one.url.clone(), publish: false }]
         let b = bound(2, here)?
         let there = Endpoint.address(b)?
-        assert !finds(a, there.id)?
+        assert !finds(asker, there.id)?
         Endpoint.set_published(b, one.url, .Some(there.clone()))?
-        assert finds(a, there.id)?
+        assert finds(asker, there.id)?
         // It is kept as long as the server is, and no address takes it back.
         Endpoint.set_lookups(b, [one.clone()])?
         Endpoint.set_published(b, one.url, .Some(EndpointAddr { id: there.id }))?
-        assert !finds(a, there.id)?
+        assert !finds(asker, there.id)?
         Endpoint.set_lookups(b, [Lookup { url: one.url.clone(), publish: false }])?
-        assert !finds(a, there.id)?
+        assert !finds(asker, there.id)?
         Endpoint.set_lookups(b, [])?
         Endpoint.set_lookups(b, [one.clone()])?
-        assert finds(a, there.id)?
+        assert finds(asker, there.id)?
         Endpoint.set_published(b, one.url, .Some(EndpointAddr { id: there.id }))?
         Endpoint.set_published(b, one.url, .None)?
-        assert finds(a, there.id)?
+        assert finds(asker, there.id)?
         for bad in [EndpointAddr { id: Endpoint.address(a)?.id }, EndpointAddr { id: there.id, relay: .Some("nonsense") }, EndpointAddr { id: there.id, more_relays: ["nonsense"] }] {
             assert (try Endpoint.set_published(b, one.url, .Some(bad.clone()))) is .Err(.Invalid { .. })
         }

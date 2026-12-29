@@ -60,6 +60,8 @@ On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_
 
 An `http://` relay gets a token only if it is on this machine with no proxy in between.
 
+**What stands after the `?` in a relay's URL is public.** Your address has the whole URL and carries it to everybody who may find you. A token belongs in `iroh.Relay.token`, which goes to that relay only.
+
 ## Number zero's public servers
 
 `iroh.Config.n0(alpns)` sets what iroh's own preset sets: the nearest of four public relays, a lookup server at `dns.iroh.link` and Mozilla's roots. The relays are also asked for our public address. An id is then all that `connect` needs:
