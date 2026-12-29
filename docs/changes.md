@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-Change the tags of `iroh` and `iroh.live`. bquic is still v0.3.4.
+bquic is v0.3.5 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. What bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.5/docs/changes.md).
 
 **Every app needs one more line in its manifest,** with port mapping or without: `Grant { via: ["iroh.live", "iroh.portmap"], caps: [.Clock, .Net, .Random] }`.
 
