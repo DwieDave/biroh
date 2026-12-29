@@ -22,7 +22,7 @@ fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64,
         settings.qlog = e.transport.qlog.clone()
     } else { iroh.check_alpns(how.alpns)? }
     if to.id == e.key.id() { fail iroh.Error.Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.more_relays.is_empty() && to.direct.is_empty() && e.lookup is .None { fail iroh.Error.Invalid { why: "no address to connect to" } }
+    if to.relay == .None && to.more_relays.is_empty() && to.direct.is_empty() && !e.can_seek(to.id) { fail iroh.Error.Invalid { why: "no address to connect to" } }
     errdefer e.drop_ways(raw)
     e.counts.dialled += 1
     e.plans.push(Plan { raw, alpns: how.alpns.clone(), transport: settings })
@@ -50,6 +50,7 @@ priv fn End.take_ticket(mut e: End, peer: iroh.EndpointId, alpns: Vec<str>) -> O
 
 /// Keeps the tickets that the peer of line `i` gave us. The oldest go when there are too many.
 fn End.keep_tickets(mut e: End, i: u64) needs { bquic.native.Native } {
+    e.keep_tokens(i)
     while move e.lines[i].quic.next_ticket() is .Some(secret) {
         let .Some(peer) = e.lines[i].peer else { return }
         if e.most_tickets == 0 { continue }
@@ -66,7 +67,7 @@ priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) needs { bquic
     let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, plan.alpns, e.exchange), t.peer.to_bytes()) catch { q => fail of_quic(q) }
     defer tls.close()
     let punch = punch_new(false)?
-    let c = bquic.Connection.client_with_ticket(tls, "", plan.transport, made_up(0), made_up(raw), now, t.secret) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_returning(tls, "", plan.transport, made_up(0), made_up(raw), now, t.secret, e.take_token(t.peer, .None)) catch { q => fail of_quic(q) }
     let early = c.can_send_early()
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(t.peer), route: .Relayed, via: 0, near: made_up(0), incoming: false, proven: false, up: false, alpn: t.alpn.clone(),

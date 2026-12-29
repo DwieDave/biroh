@@ -436,3 +436,36 @@ test "a dial tries four relays of a peer at most, each once" {
         assert first.is_ok() && again.is_ok() && more.is_ok() && (two, same, four, links) == (2, 2, 4, 5)
     }
 }
+
+/// How many relays a dial of the endpoint with seed 0x77 tries that hears of `relays` in its address, or in what the one lookup server says,
+/// and how many links are open for that beside our own.
+priv fn tried(relays: Vec<str>, by_record: bool) -> (u64, u64) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let (key, there) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+    defer key.wipe()
+    defer there.wipe()
+    let to = iroh.EndpointAddr { id: there.id(), relay: .Some(relays[0].clone()), more_relays: relays.slice(1, relays.len()) }
+    let record = std.bytes.Bytes.new()
+    if by_record { iroh.push_record(mut record, there, to, 1, .None)? }
+    let config = iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "http://127.0.0.1:9" }) }
+    if by_record { config.lookup = .Some(iroh.Lookup { url: "http://127.0.0.1:10", publish: false }) }
+    let e = end_bind(key, config, 1)?
+    let made = try end_connect_with(mut e, if by_record { iroh.EndpointAddr { id: to.id } } else { to }, iroh.Dial { alpns: ["x"] }, 5, 0)
+    // The question to the lookup server has a link as well.
+    if by_record && !e.seeks.is_empty() { let _ = e.take_page(e.seeks[0].pages[0].0, .Ok(http.Reply { status: 200, headers: "", body: std.bytes.Bytes.into_vec(move record) }), 0) }
+    let got = (e.dials.len(), e.links.len_linear() - (if by_record { 2 } else { 1 }))
+    end_close(move e, std.sys.Clock.now())
+    let _ = made?
+    got
+}
+
+test "of many relays that an address or a stranger's record names four are tried, and one that is named twice counts once" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let many: Vec<str> = []
+        for i in 0..20u64 { for end in ["", "/"] { many.push("http://127.0.0.1:${100 + i}$end") } }
+        assert many.len() == 40 && tried(many, false)? == (4, 4)
+        // As many as fit in a record.
+        assert tried(many.slice(0, 16), true)? == (4, 4)
+        // The first two are one relay, and so are the next.
+        for by_record in [false, true] { assert tried(many.slice(0, 5), by_record)? == (3, 3) }
+    }
+}

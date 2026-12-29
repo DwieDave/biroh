@@ -1,10 +1,10 @@
 namespace iroh
 
-priv fn recorded(addr: EndpointAddr, seed: u8) -> std.bytes.Bytes fails { std.Malformed } {
+priv fn recorded(addr: EndpointAddr, seed: u8, about: Option<str> = .None) -> std.bytes.Bytes fails { std.Malformed } {
     let key = SecretKey.from_bytes([seed; 32])
     defer key.wipe()
     let out = std.bytes.Bytes.new()
-    push_record(mut out, key, addr, 1_790_000_000_000_000)?
+    push_record(mut out, key, addr, 1_790_000_000_000_000, about)?
     out
 }
 
@@ -39,22 +39,43 @@ test "a record says where its signer is, and nobody can change it or pass it off
 test "entries that are not known are left out" {
     let id = someone(0x42)
     let addr = addr_of(id, ["user-data=x", "relay=nonsense", "relay=https://one.example/", "relay=https://two.example/", "addr=x", "addr=127.0.0.1:5", "", "="])
-    assert addr == EndpointAddr { id, relay: .Some("https://one.example/"), direct: [std.sys.SocketAddr.localhost(5)] }
+    assert addr == EndpointAddr { id, relay: .Some("https://one.example/"), more_relays: ["https://two.example/"], direct: [std.sys.SocketAddr.localhost(5)] }
+}
+
+test "a record says its addresses in the order that was given, the relays first" {
+    let id = someone(0x42)
+    let addr = EndpointAddr { id, relay: .Some("https://two.example/"), more_relays: ["https://one.example/"], direct: [std.sys.SocketAddr.localhost(9), std.sys.SocketAddr.localhost(5)] }
+    assert read_record(id, recorded(addr, 0x42)?)? == addr
+}
+
+/// The start of an answer to question 7 for `name`, with `n` entries to follow.
+priv fn answer_head(name: str, kind: DnsKind, flags: u16, n: u64) -> std.bytes.Bytes fails { std.Malformed } {
+    let p = std.bytes.Bytes.new()
+    for x in [7u16, flags, 1, n.to_u16(), 0, 0] { p.push_u16_be(x) }
+    push_name(mut p, name)?
+    p.push_u16_be(kind.code())
+    p.push_u16_be(1)
+    p
+}
+
+/// One entry of the name at `at` in the packet: 12 is that of the question.
+priv fn push_entry(mut p: std.bytes.Bytes, at: u16, kind: u16, data: [u8]) {
+    p.push_u16_be(0xc000 | at)
+    p.push_u16_be(kind)
+    p.push_u16_be(1)
+    p.push_u32_be(30)
+    p.push_u16_be(data.len().to_u16())
+    p.push_bytes(data)
 }
 
 /// An answer to question 7 whose entries point back at the question's name.
 priv fn answer(name: str, flags: u16, texts: Vec<str>) -> std.bytes.Bytes fails { std.Malformed } {
-    let p = std.bytes.Bytes.new()
-    for x in [7u16, flags, 1, texts.len().to_u16(), 0, 0] { p.push_u16_be(x) }
-    push_name(mut p, name)?
-    p.push_u32_be(0x0010_0001)
+    let p = answer_head(name, .Text, flags, texts.len())?
     for t in texts {
-        p.push_u16_be(0xc00c)
-        p.push_u32_be(0x0010_0001)
-        p.push_u32_be(30)
-        p.push_u16_be(t.len().to_u16() + 1)
-        p.push_byte(t.len().to_u8())
-        p.push_str(t)
+        let data = std.bytes.Bytes.new()
+        data.push_byte(t.len().to_u8())
+        data.push_str(t)
+        push_entry(mut p, 12, 16, data)
     }
     p
 }
@@ -62,22 +83,206 @@ priv fn answer(name: str, flags: u16, texts: Vec<str>) -> std.bytes.Bytes fails 
 test "a name server's answer is read, and any other packet is not one" {
     let name = "_iroh.abc.dns.example"
     let question = std.bytes.Bytes.new()
-    push_question(mut question, 7, name)?
-    assert read_answer(question, 7, name) == .None
+    push_question(mut question, 7, name, .Text)?
+    assert read_answer(question, 7, name, .Text) == .Other
 
     let good = answer("_IROH.abc.DNS.example", 0x8180, ["relay=https://one.example/", "x"])?
-    assert read_answer(good, 7, name) == .Some(["relay=https://one.example/", "x"])
-    assert read_answer(good, 8, name) == .None && read_answer(good, 7, "_iroh.abd.dns.example") == .Some([])
-    // Cut, not known, no such name.
-    assert read_answer(answer(name, 0x8380, ["x"])?, 7, name) == .None && read_answer(answer(name, 0x8182, [])?, 7, name) == .None
-    assert read_answer(answer(name, 0x8183, [])?, 7, name) == .Some([])
-    for n in 0..good.len() { assert read_answer(good.view_range(0, n), 7, name) == .None }
+    assert read_answer(good, 7, name, .Text) == .Found(["relay=https://one.example/", "x"])
+    assert read_answer(good, 7, "$name.", .Text) == .Found(["relay=https://one.example/", "x"])
+    // Another number, another name, another kind.
+    assert read_answer(good, 8, name, .Text) == .Other && read_answer(good, 7, "_iroh.abd.dns.example", .Text) == .Other && read_answer(good, 7, name, .V4) == .Other
+    assert read_answer(answer(name, 0x8380, ["x"])?, 7, name, .Text) == .Cut && read_answer(answer(name, 0x8182, [])?, 7, name, .Text) == .Failed { code: 2 }
+    // No such name, and nothing of that kind.
+    assert read_answer(answer(name, 0x8183, [])?, 7, name, .Text) == .Found([]) && read_answer(answer(name, 0x8180, [])?, 7, name, .Text) == .Found([])
+    for n in 0..good.len() { assert read_answer(good.view_range(0, n), 7, name, .Text) == .Other }
+    // An old server that does not know what follows the question gives none of it back.
+    let bare = std.bytes.Bytes.new()
+    for x in [7u16, 0x8181, 0, 0, 0, 0] { bare.push_u16_be(x) }
+    assert read_answer(bare, 7, name, .Text) == .Failed { code: 1 }
+    bare.clear()
+    for x in [7u16, 0x8183, 0, 0, 0, 0] { bare.push_u16_be(x) }
+    assert read_answer(bare, 7, name, .Text) == .Other
     // A name that points at itself.
     let loop_ = std.bytes.Bytes.new()
-    for x in [7u16, 0x8180, 0, 1, 0, 0, 0xc00c, 16, 1, 0, 30, 1, 0] { loop_.push_u16_be(x) }
-    assert read_answer(loop_, 7, name) == .None
+    for x in [7u16, 0x8180, 1, 0, 0, 0, 0xc00c, 16, 1] { loop_.push_u16_be(x) }
+    assert read_answer(loop_, 7, name, .Text) == .Other
+    // A name of 255 letters and dots. There are none with more than 253.
+    let long = std.bytes.Bytes.new()
+    for x in [7u16, 0x8180, 1, 0, 0, 0] { long.push_u16_be(x) }
+    for _ in 0..4 {
+        long.push_byte(63)
+        long.push_str(std.text.repeat("a", 63))
+    }
+    long.push_byte(0)
+    long.push_u16_be(16)
+    long.push_u16_be(1)
+    let start: u64 = 12
+    assert (try read_name(long, mut start)) is .Err(_)
+}
+
+test "a host's addresses are found, also under the name it really has" {
+    let name = "relay.example"
+    let four = answer_head(name, .V4, 0x8180, 3)?
+    push_entry(mut four, 12, 1, [192u8, 0, 2, 1])
+    push_entry(mut four, 12, 28, [0u8; 16])
+    push_entry(mut four, 12, 1, [192u8, 0, 2, 2])
+    assert read_answer(four, 7, name, .V4) == .Found(["192.0.2.1", "192.0.2.2"])
+    let six = answer_head(name, .V6, 0x8180, 1)?
+    push_entry(mut six, 12, 28, std.sys.Ipv6Addr.parse("2001:db8::1")?.octets())
+    assert read_answer(six, 7, name, .V6) == .Found(["2001:db8::1"])
+    // An address of three bytes.
+    let short = answer_head(name, .V4, 0x8180, 1)?
+    push_entry(mut short, 12, 1, [192u8, 0, 2])
+    assert read_answer(short, 7, name, .V4) == .Other
+
+    // The address is that of another name, which comes first here.
+    let real = std.bytes.Bytes.new()
+    push_name(mut real, "a.host.example")?
+    let alias = answer_head(name, .V4, 0x8180, 2)?
+    let at = alias.len()
+    alias.push_bytes(real.view_of())
+    alias.push_u16_be(1)
+    alias.push_u16_be(1)
+    alias.push_u32_be(30)
+    alias.push_u16_be(4)
+    alias.push_bytes([192u8, 0, 2, 7])
+    push_entry(mut alias, 12, 5, [0xc0u8, at.to_u8()])
+    assert read_answer(alias, 7, name, .V4) == .Found(["192.0.2.7"])
+    // One that is its own alias.
+    let round = answer_head(name, .V4, 0x8180, 1)?
+    push_entry(mut round, 12, 5, [0xc0u8, 12])
+    assert read_answer(round, 7, name, .V4) == .Found([])
+}
+
+test "a question may be asked for the longest name, and for no longer one" {
+    let label = std.text.repeat("a", 63)
+    let longest = "$label.$label.$label.${std.text.repeat("b", 61)}"
+    let out = std.bytes.Bytes.new()
+    push_question(mut out, 7, longest, .V6)?
+    assert longest.len() == 253
+    for bad in ["${longest}b", "a$label.example", "", "a..b", "."] { assert (try push_question(mut out, 7, bad, .V6)).is_err() }
+    // Without the room for the answer it is shorter by that entry.
+    let (with, without) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    push_question(mut with, 7, "a.example", .V4)?
+    push_question(mut without, 7, "a.example", .V4, false)?
+    assert with.len() == without.len() + 11
+}
+
+/// Numbers that look random and are the same each time.
+@overflow(wrap)
+priv fn dice(mut seed: u64) -> u64 {
+    seed = seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    seed >> 33
+}
+
+test "no packet makes the reader trap" {
+    let name = "_iroh.abc.dns.example"
+    let id = someone(0x42)
+    let seed: u64 = 7
+    let good: Vec<std.bytes.Bytes> = [answer(name, 0x8180, ["relay=https://one.example/", "user-data=x"])?]
+    let alias = answer_head(name, .V4, 0x8180, 2)?
+    push_entry(mut alias, 12, 5, [1u8, 'a', 0])
+    push_entry(mut alias, 12, 1, [192u8, 0, 2, 7])
+    good.push(move alias)
+    for round in 0..6_000u64 {
+        let p = std.bytes.Bytes.new()
+        if round % 3 == 0 { for _ in 0..dice(mut seed) % 80 { p.push_byte((dice(mut seed) & 255).to_u8()) } } else {
+            let from = good[round % 2]
+            for k in 0..from.len() { if dice(mut seed) % 40 == 0 { p.push_byte((dice(mut seed) & 255).to_u8()) } else { p.push_byte(from.byte(k)) } }
+            if round % 5 == 0 { p.push_bytes(from.view_of()) }
+            if round % 7 == 0 { p.truncate(dice(mut seed) % p.len()) }
+        }
+        for kind in [DnsKind.Text, .V4, .V6] { let _ = read_answer(p, 7, name, kind) }
+        let _ = try read_entries(p, name, .Text)
+        let _ = try read_signed(id, p)
+    }
 }
 
 test "name servers are found among the rest" {
     assert name_servers("# nameserver 9.9.9.9\ndomain x\nnameserver 192.0.2.1\n\tnameserver\t2001:db8::1  # y\nnameserver fe80::1%en0\nnameserver\n") == [std.sys.SocketAddr.parse("192.0.2.1:53")?, std.sys.SocketAddr.parse("[2001:db8::1]:53")?]
+}
+
+test "a record carries a text, which nobody else can change" {
+    let id = someone(0x42)
+    let addr = EndpointAddr { id, relay: .Some("https://relay.example./") }
+    for text in ["", "x", "a=b=c", "Zoë's ☎", std.text.repeat("t", 245)] {
+        let r = read_signed(id, recorded(addr, 0x42, .Some(text.clone()))?)?
+        assert r == Record { addr: addr.clone(), about: .Some(text.clone()), micros: 1_790_000_000_000_000 }
+    }
+    assert read_signed(id, recorded(addr, 0x42)?)?.about == .None
+    let record = recorded(addr, 0x42, .Some("hello"))?
+    for i in 0..record.len() {
+        let other = std.bytes.Bytes.new()
+        for k in 0..record.len() { other.push_byte(if k == i { record.byte(k) ^ 1 } else { record.byte(k) }) }
+        assert (try read_signed(id, other)).is_err()
+    }
+    check_about(.None)?
+    check_about(.Some(std.text.repeat("t", 245)))?
+    assert (try check_about(.Some(std.text.repeat("t", 246)))).is_err()
+    // By a peer that has another limit than iroh and we.
+    assert about_of(["x", "user-data=${std.text.repeat("t", 246)}"]) == .None && about_of(["user-data=a", "user-data=b"]) == .Some("a")
+}
+
+priv fn port(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(n.to_u16()) }
+
+test "a book adds what it is told, and forgets by who said it" {
+    let (id, book) = (someone(0x42), Book {})
+    let relay = "https://relay.example/"
+    book.add(EndpointAddr { id, direct: [port(1), port(2)] }, "mdns")
+    book.add(EndpointAddr { id, relay: .Some(relay.clone()), direct: [port(2)] }, "gossip")
+    // The newest first, each once.
+    assert book.addr(id) == .Some(EndpointAddr { id, relay: .Some(relay.clone()), direct: [port(2), port(1)] })
+    assert book.source_of(id, .Some(port(2)), .None) == "gossip" && book.source_of(id, .Some(port(1)), .None) == "mdns" && book.source_of(id, .None, .Some(relay)) == "gossip"
+    assert book.source_of(id, .Some(port(3)), .None) == "" && book.addr(someone(0x77)) == .None
+    book.forget(id, "gossip")
+    assert book.addr(id) == .Some(EndpointAddr { id, direct: [port(1), port(2)] }) && book.source_of(id, .Some(port(2)), .None) == "mdns"
+    book.forget(id, "mdns")
+    assert book.addr(id) == .None && book.len() == 0
+}
+
+test "a book has room for so much, and the oldest goes first" {
+    let id = someone(0x42)
+    let book = Book {}
+    for n in 1..=20 { book.add(EndpointAddr { id, direct: [port(n)] }, "x") }
+    let addr = book.addr(id) ?? EndpointAddr { id }
+    assert addr.direct.len() == 16 && addr.direct[0] == port(20) && addr.direct[15] == port(5)
+    // Named again it is new again.
+    book.add(EndpointAddr { id, direct: [port(5)] }, "x")
+    book.add(EndpointAddr { id, direct: [port(21)] }, "x")
+    assert book.addr(id) is .Some(a) && a.direct.contains(port(5)) && !a.direct.contains(port(6))
+
+    let ids: Vec<EndpointId> = []
+    for n in 0..1_025u64 {
+        let seed: [u8; 32] = [9u8; 32]
+        std.bytes.store_u64_le_slice(mut seed, 0, n)
+        let key = SecretKey.from_bytes(seed)
+        ids.push(key.id())
+        key.wipe()
+    }
+    let full = Book {}
+    for n in 0..1_024 { full.add(EndpointAddr { id: ids[n], direct: [port(1)] }, "x") }
+    full.add(EndpointAddr { id: ids[0], direct: [port(2)] }, "x")
+    full.add(EndpointAddr { id: ids[1_024], direct: [port(1)] }, "x")
+    assert full.len() == 1_024 && full.addr(ids[0]) is .Some(_) && full.addr(ids[1]) == .None && full.addr(ids[1_024]) is .Some(_)
+}
+
+test "of what a server said the last record counts, and of the texts the newest" {
+    let (id, book) = (someone(0x42), Book {})
+    book.hear(Record { addr: EndpointAddr { id, direct: [port(1)] }, about: .Some("new"), micros: 20 }, "a")
+    book.hear(Record { addr: EndpointAddr { id, direct: [port(2)] }, about: .Some("old"), micros: 10 }, "b")
+    assert book.about(id) == .Some("new") && book.addr(id) == .Some(EndpointAddr { id, direct: [port(1), port(2)] })
+    book.hear(Record { addr: EndpointAddr { id, direct: [port(3)] }, about: .None, micros: 30 }, "a")
+    assert book.about(id) == .None && book.addr(id) == .Some(EndpointAddr { id, direct: [port(3), port(2)] })
+    // An old one with many addresses takes no newer one's place.
+    let many = EndpointAddr { id }
+    for n in 100..116 { many.direct.push(port(n)) }
+    book.hear(Record { addr: many, micros: 5 }, "c")
+    assert book.places(id).len() == 16 && book.source_of(id, .Some(port(3)), .None) == "a"
+}
+
+test "a record has room for 14 addresses beside a relay and the longest text" {
+    let id = someone(0x42)
+    let addr = EndpointAddr { id, relay: .Some("https://relay.example/") }
+    for n in 0..14 { addr.direct.push(std.sys.SocketAddr.parse("255.255.255.255:${65_000 + n}")?) }
+    assert read_signed(id, recorded(addr, 0x42, .Some(std.text.repeat("t", 245)))?)?.addr == addr
 }

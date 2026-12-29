@@ -112,7 +112,7 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
     let punch = punch_new(false)?
     let how = if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }
     let mail_most = how.datagram_receive_buffer
-    let c = bquic.Connection.client_with_tls(tls, "", how, near, far, now) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, b"", e.take_token(peer, .Some(far))) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,
@@ -208,7 +208,7 @@ fn End.drop_links(mut e: End, now: u64) {
     let k: u64 = 0
     while k < e.links.len_linear() {
         let raw = e.links[k].raw
-        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) || e.told.via == raw || e.survey.portal.via == raw || e.seeks.any({ s => s.via == raw }) { e.links[k].needed = now }
+        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) || e.is_lookup_page(raw) || e.survey.portal.via == raw { e.links[k].needed = now }
         if now >= e.links[k].needed + KEEP_NS || (e.links[k].needed < now && e.links[k].stage != .Ready && !(e.links[k].pausing && now < e.links[k].due)) { e.leave(k) } else { k += 1 }
     }
 }
