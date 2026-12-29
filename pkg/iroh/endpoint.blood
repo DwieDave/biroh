@@ -167,7 +167,8 @@ pub struct Knock { pub raw: u64 }
 pub enum Answer {
     /// Without settings those of the endpoint, and without `alpns` its protocols.
     Accept { settings: Option<LineSettings>, alpns: Option<Vec<str>> },
-    /// Has it prove first that it is where it says. It knocks again, with `proved`.
+    /// Has it prove first that it is where it says. It knocks again, with `proved`. Through the relay that costs it one more round trip and
+    /// shows only that it answers: the relay knows already who it is.
     Retry,
     /// Tells it no.
     Refuse,
@@ -236,7 +237,9 @@ pub struct Config {
     pub ask_first: bool = false
     /// Gives a caller that has proved its address a token, with which it need not do so again next time.
     pub give_tokens: bool = false
-    /// How many may wait to be let in, handshakes included. Who comes then is refused.
+    /// With `ask_first`: how many may wait to be let in, handshakes included. Who comes then is refused, with 0 everybody. All that wait
+    /// hold 16 MiB at most, however many this allows. Up to 64 may be at addresses that nobody proved, so with 64 or fewer strangers can
+    /// take every place.
     pub max_waiting: u64 = 1_024
     /// More lookup servers, asked and told beside `lookup`.
     pub lookups: Vec<Lookup> = []
@@ -369,6 +372,7 @@ pub enum Event {
     LookUp { host: str },
     /// With `ask_first`: somebody wants to connect. `from` is none through the relay, and `peer` is set there: the relay vouches for it,
     /// it has not proved it to us yet. `proved`: it is at `from`, by an answer to `Retry` or a token from before.
+    /// After `Retry` through the relay it knocks with the same number, and directly with a new one.
     /// One dial of a biroh peer may knock several times, once for each address and once through its relay. To accept one is enough, and
     /// `Refuse` ends only that way. A dial that sends early has one connection, so there it ends the dial. Once accepted, the connection is
     /// `Conn { raw: knock.raw }`, and nothing may come of it.

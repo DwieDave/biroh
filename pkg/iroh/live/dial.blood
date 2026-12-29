@@ -77,7 +77,7 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
     let punch = punch_new(false)?
     let how = if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }
     let mail_most = how.datagram_receive_buffer
-    let c = bquic.Connection.client_with_tls(tls, "", how, near, far, now) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, b"", e.take_token(peer, .Some(far))) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,

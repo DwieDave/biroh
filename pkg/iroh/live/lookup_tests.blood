@@ -208,11 +208,11 @@ test "a dial by id ends when nobody knows the peer, and believes only what the p
 }
 
 /// Finds others by what the app says.
-priv fn asking() -> iroh.Config { iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], own_lookup: true } }
+priv fn seeking() -> iroh.Config { iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], own_lookup: true } }
 
 test "an app that looks up peers itself is asked, and its answer connects" {
     provide { std.sys.Host, bquic.native.Native, Live } {
-        let (a, b) = (bind_as(0x33, asking())?, bind_as(0x77, asking())?)
+        let (a, b) = (bind_as(0x33, seeking())?, bind_as(0x77, seeking())?)
         let there = iroh.Endpoint.address(b)?
         let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: there.id }, "x")?
         assert wait_for(a, { e => e is .Seek { .. } })? == .Seek { peer: there.id }
@@ -236,13 +236,13 @@ test "an app that looks up peers itself is asked, and its answer connects" {
 
 test "lookup servers and the text can be changed while it runs" {
     provide { std.sys.Host, bquic.native.Native, Live } {
-        let a = bind_as(0x33, asking())?
+        let a = bind_as(0x33, seeking())?
         let l: iroh.Lookup = iroh.Lookup { url: "http://127.0.0.1:1/pkarr" }
         iroh.Endpoint.set_lookups(a, [l.clone()])?
         iroh.Endpoint.set_about(a, .Some("hello"))?
         assert (try iroh.Endpoint.set_about(a, .Some(std.text.repeat("x", 246)))) is .Err(.Invalid { .. })
         assert (try iroh.Endpoint.set_lookups(a, [l.clone(), l.clone()])) is .Err(.Invalid { .. }) && (try iroh.Endpoint.set_lookups(a, [iroh.Lookup { url: "x" }])) is .Err(.Invalid { .. })
-        let long = asking()
+        let long = seeking()
         long.about = .Some(std.text.repeat("x", 246))
         assert (try bind_as(0x34, long)) is .Err(.Invalid { .. })
     }

@@ -1,0 +1,957 @@
+/// Who may come in is the app's to say, before there is a connection.
+namespace iroh.live
+
+priv fn asking() -> iroh.Config { iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], ask_first: true } }
+
+priv fn calling() -> iroh.Config { iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] } }
+
+priv struct Knocked { knock: iroh.Knock, from: Option<std.sys.SocketAddr>, peer: Option<iroh.EndpointId>, alpns: Vec<str>, proved: bool }
+
+/// Whoever knocks at `b` next.
+priv fn next_knock(a: iroh.Binding, b: iroh.Binding) -> Knocked needs { iroh.Endpoint } fails { iroh.Error, Missing } {
+    let .Some(.Knocking { knock, from, peer, alpns, proved }) = both(a, b, 5_000, { at, e => at == b && e is .Knocking { .. } })? else { fail Missing { what: "a knock", instead: "" } }
+    Knocked { knock, from, peer, alpns: alpns.clone(), proved }
+}
+
+priv fn yes() -> iroh.Answer { .Accept { settings: .None, alpns: .None } }
+
+/// Both ends are up, and `b`'s is the knock's. What the dialler says comes through.
+priv fn is_let_in(a: iroh.Binding, b: iroh.Binding, conn: iroh.Conn, knock: iroh.Knock) -> bool needs { iroh.Endpoint } fails { iroh.Error } {
+    let (ours, theirs) = (false, false)
+    let _ = both(a, b, 5_000) { at, e =>
+        if e is .Connected { conn: c, incoming, .. } { if at == a { ours = c == conn && !incoming } else { theirs = c.raw == knock.raw && incoming } }
+        ours && theirs
+    }?
+    if !ours || !theirs { return false }
+    let s = iroh.Endpoint.open(conn)?
+    let _ = iroh.Endpoint.write(s, "hello")?
+    both(a, b, 5_000, { at, e => at == b && e is .Readable { .. } })? is .Some(_)
+}
+
+/// How a dial of `a` ends, within `ms`.
+priv fn ending(a: iroh.Binding, b: iroh.Binding, ms: u64) -> str needs { iroh.Endpoint } fails { iroh.Error } {
+    match both(a, b, ms, { at, e => at == a && (e is .Closed { .. } || e is .Connected { .. }) })? {
+        .Some(.Closed { why: .Lost { why }, .. }) => why.clone(),
+        .Some(.Closed { why: .NoProtocol, .. }) => "no protocol",
+        .Some(_) => "something else",
+        .None => "nothing",
+    }
+}
+
+test "nobody waits under a number that no knock had" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let b = bind_as(0x77, asking())?
+        assert (try iroh.Endpoint.answer_knock(b, iroh.Knock { raw: 5 }, .Refuse)) is .Err(.NotOpen)
+        iroh.Endpoint.close(b)?
+        assert (try iroh.Endpoint.answer_knock(b, iroh.Knock { raw: 5 }, .Refuse)) is .Err(.NotOpen)
+    }
+}
+
+test "a caller waits until it is let in, and has the number of its knock then" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, asking())?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let who = next_knock(a, b)?
+        assert who.from is .Some(_) && who.peer == .None && who.alpns == [NET.clone()] && !who.proved
+        assert both(a, b, 300, { _, _ => true })? == .None
+        iroh.Endpoint.answer_knock(b, who.knock, yes())?
+        assert is_let_in(a, b, conn, who.knock)?
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, yes())) is .Err(.NotOpen)
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "a refused caller hears so at once, and an ignored one hears nothing" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, asking())?)
+        let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let who = next_knock(a, b)?
+        iroh.Endpoint.answer_knock(b, who.knock, .Refuse)?
+        assert ending(a, b, 2_000)? == "refused"
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, .Refuse)) is .Err(.NotOpen)
+        let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let next = next_knock(a, b)?
+        iroh.Endpoint.answer_knock(b, next.knock, .Ignore)?
+        // It sends its first packets again meanwhile, and that is no second knock.
+        assert both(a, b, 2_500, { _, _ => true })? == .None
+        assert (try iroh.Endpoint.answer_knock(b, next.knock, .Ignore)) is .Err(.NotOpen)
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "a caller that has to prove its address knocks again, and only once" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, asking())?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let who = next_knock(a, b)?
+        iroh.Endpoint.answer_knock(b, who.knock, .Retry)?
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, yes())) is .Err(.NotOpen)
+        let again = next_knock(a, b)?
+        assert again.proved && again.knock != who.knock && again.from == who.from
+        assert (try iroh.Endpoint.answer_knock(b, again.knock, .Retry)) is .Err(.Invalid { .. })
+        iroh.Endpoint.answer_knock(b, again.knock, yes())?
+        assert is_let_in(a, b, conn, again.knock)?
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "one caller gets settings and protocols of its own, and the next one not" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, asking())?)
+        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, "other/1")?
+        let who = next_knock(a, b)?
+        assert who.alpns == ["other/1"]
+        // What cannot be fails, and the caller still waits.
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, .Accept { settings: .Some(iroh.LineSettings { idle_ms: 1 }), alpns: .None })) is .Err(.Invalid { .. })
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, .Accept { settings: .None, alpns: .Some([]) })) is .Err(.Invalid { .. })
+        iroh.Endpoint.answer_knock(b, who.knock, .Accept { settings: .Some(iroh.LineSettings { max_streams: 1 }), alpns: .Some(["other/1"]) })?
+        assert is_let_in(a, b, conn, who.knock)?
+        assert (try iroh.Endpoint.open(conn)) is .Err(.StreamLimit)
+        let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, "other/1")?
+        iroh.Endpoint.answer_knock(b, next_knock(a, b)?.knock, yes())?
+        assert ending(a, b, 2_000)? == "no protocol"
+        let third = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let last = next_knock(a, b)?
+        iroh.Endpoint.answer_knock(b, last.knock, yes())?
+        assert is_let_in(a, b, third, last.knock)?
+        assert (try iroh.Endpoint.open(third)) is .Ok(_)
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "who still waits when an endpoint closes is refused, and nobody waits for them" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for politely in [false, true] {
+            let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, asking())?)
+            let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+            let who = next_knock(a, b)?
+            let began = std.perf.now_ns()
+            if politely { iroh.Endpoint.close_within(b, 3_000)? } else { iroh.Endpoint.close(b)? }
+            assert std.perf.now_ns() < began + SECOND
+            assert (try iroh.Endpoint.answer_knock(b, who.knock, yes())) is .Err(.NotOpen)
+            assert ending(a, a, 2_000)? == "refused"
+            iroh.Endpoint.close(a)?
+        }
+    }
+}
+
+test "without ask_first nobody knocks" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, calling())?)
+        let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        assert both(a, b, 5_000, { at, e => at == b && (e is .Knocking { .. } || e is .Connected { .. }) })? is .Some(.Connected { .. })
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+/// The first message of a caller at `far`, in as many packets as it takes.
+priv fn hello_from(tls: bquic.ClientTlsCtx, far: std.sys.SocketAddr, now: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } {
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, std.sys.SocketAddr.localhost(4000), now)?
+    defer c.destroy()
+    let all: Vec<std.bytes.Bytes> = []
+    loop {
+        let packet = std.bytes.Bytes.new()
+        if c.write_packet(mut packet, now + all.len() * MILLI)? == 0 { return all }
+        all.push(move packet)
+    }
+}
+
+/// Somewhere on this machine's own network, another host for each `n`. Nothing sent there leaves the machine.
+priv fn made_up_host(n: u64) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse("127.${1 + n / 62_500}.${n / 250 % 250}.${1 + n % 250}:7000")? }
+
+/// An endpoint that nobody drives but the test.
+priv fn end_with(config: iroh.Config) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x77u8; 32])
+    defer key.wipe()
+    end_bind(key, config, 1)?
+}
+
+priv fn caller_tls(e: End) -> bquic.ClientTlsCtx needs { bquic.native.Native } fails { bquic.Error } {
+    bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], ["second/1", NET.clone()]), e.key.id().to_bytes())?
+}
+
+priv fn hear_from(mut e: End, packets: Vec<std.bytes.Bytes>, from: Option<iroh.EndpointId>, far: std.sys.SocketAddr, now: u64) needs { std.sys.Host, bquic.native.Native } {
+    // Nothing here dials, so that is where the numbers go on.
+    let (count, near) = (e.counts.dialled, if from == .None { e.socks.view_linear()[0].near } else { made_up(0) })
+    for p in packets { End.receive(mut e, p.view_of(), from, 0, near, far, mut count, now) }
+    e.counts.dialled = count
+}
+
+priv fn told_whole(mut e: End) -> (u64, u64, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (far, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let all = hello_from(tls, far, now)?
+    hear_from(mut e, [all[0].clone()], .None, far, now)
+    let before = (all.len(), e.door.waiting.len(), e.events.len())
+    // Neither from elsewhere nor in the name of a peer.
+    hear_from(mut e, [all[1].clone()], .None, std.sys.SocketAddr.localhost(7001), now)
+    hear_from(mut e, [all[1].clone()], .Some(id_of(5)), made_up(0), now)
+    assert e.door.waiting.len() == 1 && e.events.is_empty() && e.door.waiting[0].who.size() == all[0].len() + 64
+    hear_from(mut e, all, .None, far, now)
+    assert e.events.len() == 1 && e.events[0] is .Knocking { alpns, .. } && alpns == ["second/1", NET.clone()]
+    before
+}
+
+test "a knock is told once its first message is whole, with the caller's protocols in its order" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<(u64, u64, u64)> = try told_whole(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some((2, 1, 0))
+    }
+}
+
+priv fn gives_up_in_time(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (far, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let first = hello_from(tls, far, now)?
+    hear_from(mut e, first, .None, far, now)
+    hear_from(mut e, hello_from(tls, far, now)?, .None, far, now + SECOND)
+    assert e.door.due() == now + TRY_NS && e.events.len() == 2
+    e.end_knocks(now + TRY_NS - 1)
+    assert e.door.waiting.len() == 2
+    let raw = e.door.waiting[0].raw
+    e.end_knocks(now + TRY_NS)
+    assert e.door.waiting.len() == 1 && e.events.len() == 1 && e.door.due() == now + TRY_NS + SECOND
+    (try e.answer_knock(iroh.Knock { raw }, .Refuse, now + TRY_NS)) == .Err(iroh.Error.NotOpen)
+}
+
+test "nobody waits longer than a handshake may take" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<bool> = try gives_up_in_time(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(true)
+    }
+}
+
+priv fn takes_real_one(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed, std.sys.IoError } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for n in 0..20 { hear_from(mut e, hello_from(tls, made_up_host(0)?, now)?, .None, made_up_host(0)?, now) }
+    assert e.door.waiting.len() == MAX_OF_ONE
+    for n in 1..10_000 { hear_from(mut e, hello_from(tls, made_up_host(n)?, now)?, .None, made_up_host(n)?, now) }
+    assert e.door.waiting.len() == MAX_UNPROVEN && e.events.len() == MAX_UNPROVEN && e.door.answers.is_empty()
+    // One that can answer: it is asked where it is, and then knocks.
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let far = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, e.socks.view_linear()[0].near, std.sys.Clock.now())?
+    defer c.destroy()
+    let packet = std.bytes.Bytes.new()
+    for _ in 0..500 {
+        packet.clear()
+        if (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { c.read_packet(packet.view_of(), far, e.socks.view_linear()[0].near, std.sys.Clock.now())? }
+        packet.clear()
+        if c.write_packet(mut packet, std.sys.Clock.now())? > 0 { hear_from(mut e, [packet.clone()], .None, far, now) } else { std.sys.Clock.sleep(std.time.nanos(MILLI)) }
+        if e.events.len() > MAX_UNPROVEN { break }
+    }
+    e.events.len() == MAX_UNPROVEN + 1 && e.events[MAX_UNPROVEN] is .Knocking { proved: true, from, .. } && from == .Some(far)
+}
+
+test "made-up addresses take few places, and whoever is where it says still gets one" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<bool> = try takes_real_one(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(true)
+    }
+}
+
+priv fn fills_places(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for n in 0..12u8 { hear_from(mut e, hello_from(tls, made_up(1), now)?, .Some(id_of(n)), made_up(0), now) }
+    e.door.waiting.len()
+}
+
+priv fn fills_bytes(mut e: End) -> (bool, bool, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let most: u64 = 0
+    for n in 0..320 {
+        let all = hello_from(tls, made_up(1), now)?
+        hear_from(mut e, all, .Some(id_of((n / 64).to_u8())), made_up(0), now)
+        // A first packet can come any number of times.
+        for _ in 0..60 { hear_from(mut e, [all[0].clone()], .Some(id_of((n / 64).to_u8())), made_up(0), now) }
+        if n == 0 { most = e.door.waiting[0].who.size() }
+    }
+    let sum: u64 = 0
+    for w in e.door.waiting { sum += w.who.size() }
+    (most <= 65_536 && most > 60_000, sum <= 16_777_216 && sum > 16_000_000, e.door.waiting.len() < 320)
+}
+
+test "no more wait than max_waiting, and no more is held than fits" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let few = asking()
+        few.max_waiting = 10
+        let r_of = end_with(few)?
+        let r: Option<u64> = try fills_places(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(10)
+        let held_of = end_with(asking())?
+        let held: Option<(bool, bool, bool)> = try fills_bytes(mut held_of)
+        end_close(move held_of, std.sys.Clock.now())
+        assert held == .Some((true, true, true))
+    }
+}
+
+priv fn fills_one_id(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for _ in 0..70 { hear_from(mut e, hello_from(tls, made_up(1), now)?, .Some(id_of(1)), made_up(0), now) }
+    hear_from(mut e, hello_from(tls, made_up(1), now)?, .Some(id_of(2)), made_up(0), now)
+    e.door.waiting.len()
+}
+
+test "of one peer on the relay only so many wait" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<u64> = try fills_one_id(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(65)
+    }
+}
+
+priv fn says_again(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, iroh.Error, std.sys.IoError } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let (far, now) = (std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?), std.sys.Clock.now())
+    let first = hello_from(tls, far, now)?
+    hear_from(mut e, first, .None, far, now)
+    e.answer_knock(iroh.Knock { raw: e.door.waiting[0].raw }, .Refuse, now)?
+    let (told, again) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let _ = std.sys.Net.recv_from(fd, mut told, 2_048)?
+    hear_from(mut e, [first[0].clone()], .None, far, now)
+    let _ = std.sys.Net.recv_from(fd, mut again, 2_048)?
+    assert told.view_of() == again.view_of() && e.door.waiting.is_empty() && e.events.is_empty()
+    for _ in 0..1_024 {
+        hear_from(mut e, hello_from(tls, made_up(1), now)?, .Some(id_of(1)), made_up(0), now)
+        e.answer_knock(iroh.Knock { raw: e.door.waiting[0].raw }, .Ignore, now)?
+    }
+    assert e.door.answers.len() == 1_024
+    hear_from(mut e, first, .None, far, now)
+    e.door.waiting.len()
+}
+
+test "an answer is said again to whoever did not hear it, until 1,024 newer ones" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<u64> = try says_again(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(1)
+    }
+}
+
+priv fn takes_noise(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (far, now, x) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now(), 0x9e37_79b9_7f4a_7c15u64)
+    for round in 0..20_000 {
+        if round % 500 == 0 { e.end_knocks(now + round * SECOND) }
+        let all = if round % 50 == 0 { hello_from(tls, far, now)? } else { [] }
+        if !all.is_empty() { hear_from(mut e, all, .None, far, now + round * SECOND) }
+        let bytes = if all.is_empty() { Vec.filled(x % 1_400, (x >> 32 & 255).to_u8()) } else { all[0].view_of().to_vec() }
+        for _ in 0..1 + x % 4 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            if !bytes.is_empty() { bytes[x % std.num.min(bytes.len(), 60)] = (x >> 40 & 255).to_u8() }
+        }
+        hear_from(mut e, [std.bytes.Bytes.from_vec(bytes)], if round % 3 == 0 { .Some(id_of(1)) } else { .None }, far, now + round * SECOND)
+    }
+    e.door.waiting.len() <= 1_024
+}
+
+test "nothing that anyone sends to an endpoint that asks first breaks it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let r_of = end_with(asking())?
+        let r: Option<bool> = try takes_noise(mut r_of)
+        end_close(move r_of, std.sys.Clock.now())
+        assert r == .Some(true)
+    }
+}
+
+/// A caller answers our Retry, and its packets come from an address that the token is not for, and then from its own. How many wait after
+/// each, and whether the last has proved its address.
+priv fn shows_token_elsewhere(mut e: End) -> (u64, u64, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, iroh.Error, std.sys.IoError } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let (near, far, now) = (e.socks.view_linear()[0].near, std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?), std.sys.Clock.now())
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+    defer c.destroy()
+    let packet = std.bytes.Bytes.new()
+    for k in 0..2 {
+        packet.clear()
+        let _ = c.write_packet(mut packet, now + k * MILLI)?
+        hear_from(mut e, [packet.clone()], .None, far, now)
+    }
+    e.answer_knock(iroh.Knock { raw: e.door.waiting[0].raw }, .Retry, now)?
+    packet.clear()
+    let _ = std.sys.Net.recv_from(fd, mut packet, 2_048)?
+    c.read_packet(packet.view_of(), far, near, now + 3 * MILLI)?
+    let again: Vec<std.bytes.Bytes> = []
+    for k in 4..6 {
+        packet.clear()
+        if c.write_packet(mut packet, now + k * MILLI)? > 0 { again.push(packet.clone()) }
+    }
+    hear_from(mut e, again, .None, std.sys.SocketAddr.localhost(7001), now)
+    let elsewhere = e.door.waiting.len()
+    hear_from(mut e, again, .None, far, now)
+    (elsewhere, e.door.waiting.len(), e.door.waiting.any({ w => w.shown && w.who.is_proven() }))
+}
+
+test "a token shown from an address it is not for is no knock, and does no harm at the right one" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<(u64, u64, bool)> = try shows_token_elsewhere(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((0, 1, true))
+    }
+}
+
+/// Runs both for `ms`, or until `enough` was said, and answers whoever knocks: with `first`, and once it has proved its address with yes.
+priv fn answering(a: iroh.Binding, b: iroh.Binding, ms: u64, enough: str, first: iroh.Answer) -> Vec<str> needs { iroh.Endpoint } fails { iroh.Error } {
+    let all: Vec<str> = []
+    for _ in 0..ms / 10 + 1 {
+        for at in [a, b] {
+            let .Some(e) = iroh.Endpoint.next(at, 5)? else { continue }
+            let what = match e {
+                .Knocking { knock, proved, .. } => {
+                    iroh.Endpoint.answer_knock(at, knock, if proved { yes() } else { first })?
+                    if proved { "knock, proved" } else { "knock" }
+                },
+                .Early { .. } => "early",
+                .Connected { .. } => "connected",
+                .Closed { why: .Lost { why }, .. } => "closed, $why",
+                .Closed { .. } => "closed",
+                _ => continue,
+            }
+            all.push("${if at == a { "a" } else { "b" }}> $what")
+        }
+        if all.contains(enough) { break }
+    }
+    all
+}
+
+/// Reachable by IPv4 and IPv6, so that a dial from one to another has two ways.
+priv fn both_families(ask_first: bool) -> iroh.Config fails { std.Malformed } {
+    iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.parse("[::1]:0")?], ask_first }
+}
+
+priv fn times(all: Vec<str>, what: str) -> u64 { all.filter({ x => x == what }).len() }
+
+/// What a dial with two ways comes to when its knocks get these answers. With `late` the second answer comes once the dial is up.
+priv fn two_answers(first: iroh.Answer, second: iroh.Answer, late: bool) -> (u64, u64, u64) needs { iroh.Endpoint } fails { iroh.Error, Missing, std.Malformed } {
+    let (a, b) = (bind_as(0x33, both_families(false)?)?, bind_as(0x77, both_families(true)?)?)
+    let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    let (one, two) = (next_knock(a, b)?, next_knock(a, b)?)
+    if one.from == two.from || one.knock == two.knock { fail Missing { what: "two ways", instead: "the same one twice" } }
+    iroh.Endpoint.answer_knock(b, one.knock, first)?
+    let all = if late { answering(a, b, 5_000, "a> connected", .Ignore)? } else { [] }
+    iroh.Endpoint.answer_knock(b, two.knock, second)?
+    for x in answering(a, b, 1_000, "", .Ignore)? { all.push(x.clone()) }
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    let closed = all.filter({ x => x.contains("closed") }).len()
+    (times(all, "a> connected"), times(all, "b> connected"), closed)
+}
+
+test "each way of a dial knocks, one that is let in is enough, and only the last refusal ends it" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        assert two_answers(yes(), yes(), false)? == (1, 1, 0)
+        assert two_answers(.Refuse, yes(), false)? == (1, 1, 0)
+        assert two_answers(yes(), .Refuse, false)? == (1, 1, 0)
+        assert two_answers(yes(), .Refuse, true)? == (1, 1, 0)
+        assert two_answers(.Refuse, .Refuse, false)? == (0, 0, 1)
+    }
+}
+
+test "an early dial gets in too, also with settings of its own and after a Retry" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = both_families(true)?
+        config.take_early = true
+        let (a, b) = (bind_as(0x33, both_families(false)?)?, bind_as(0x77, config)?)
+        let to = iroh.Endpoint.address(b)?
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert answering(a, b, 5_000, "a> connected", yes())?.contains("a> connected")
+        // An old ticket counts only while all we allow is as it was. Otherwise what was sent early goes again, later.
+        for (first, knocks, early) in [(iroh.Answer.Accept { settings: .Some(iroh.LineSettings {}), alpns: .None }, 0u64, 1u64), (iroh.Answer.Accept { settings: .Some(iroh.LineSettings { max_streams: 200 }), alpns: .None }, 0, 0), (iroh.Answer.Retry, 1, 0), (iroh.Answer.Retry, 1, 1)] {
+            // Tickets come a moment after the handshake.
+            let _ = answering(a, b, 300, "", yes())?
+            iroh.Endpoint.close_conn(conn, 0, "")?
+            let _ = answering(a, b, 100, "", yes())?
+            conn = iroh.Endpoint.connect_with(a, to, at_once())?
+            say(iroh.Endpoint.open(conn)?, "early")?
+            let all = answering(a, b, 5_000, "b> connected", first)?
+            // One connection goes to both addresses, so it knocks once.
+            assert times(all, "b> knock") == 1 && times(all, "b> knock, proved") == knocks && times(all, "b> connected") == 1
+            assert times(all, "b> early") == early && !all.any({ x => x.contains("closed") })
+        }
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+/// Whether knocks through the relay at `url` say who it is and get their answers.
+priv fn knocks_by_relay(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing } {
+    provide { Live } {
+        let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) }
+        let a = bind_as(0x33, config)?
+        config.ask_first = true
+        let b = bind_as(0x77, config)?
+        for x in [a, b] { let _ = wait_for(x, { e => e is .Address(y) && y.relay != .None })? }
+        let to = iroh.Endpoint.address(b)?
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        let who = next_knock(a, b)?
+        assert who.from == .None && who.peer == .Some(id_of(0x33)) && !who.proved
+        iroh.Endpoint.answer_knock(b, who.knock, yes())?
+        assert is_let_in(a, b, conn, who.knock)?
+        // Two more, which have to prove themselves at once.
+        let (two, three) = (iroh.Endpoint.connect(a, to, NET)?, iroh.Endpoint.connect(a, to, NET)?)
+        let (x, y) = (next_knock(a, b)?.knock, next_knock(a, b)?.knock)
+        iroh.Endpoint.answer_knock(b, x, .Retry)?
+        iroh.Endpoint.answer_knock(b, y, .Retry)?
+        for again in [next_knock(a, b)?, next_knock(a, b)?] {
+            assert again.proved && again.from == .None && again.peer == .Some(id_of(0x33)) && (again.knock == x || again.knock == y)
+            assert (try iroh.Endpoint.answer_knock(b, again.knock, .Retry)) is .Err(.Invalid { .. })
+            iroh.Endpoint.answer_knock(b, again.knock, yes())?
+            assert is_let_in(a, b, if again.knock == x { two } else { three }, again.knock)?
+        }
+        // And an early dial.
+        assert times(answering(a, b, 300, "", yes())?, "b> knock") == 0
+        let early = iroh.Endpoint.connect_with(a, to, at_once())?
+        let all = answering(a, b, 5_000, "b> connected", .Retry)?
+        assert times(all, "b> knock") == 1 && times(all, "b> knock, proved") == 1 && times(all, "b> connected") == 1
+        for c in [two, three, early] { iroh.Endpoint.close_conn(c, 0, "")? }
+        let _ = answering(a, b, 100, "", yes())?
+        let _ = iroh.Endpoint.connect(a, to, NET)?
+        iroh.Endpoint.answer_knock(b, next_knock(a, b)?.knock, .Refuse)?
+        assert ending(a, b, 3_000)? == "refused"
+        let _ = iroh.Endpoint.connect(a, to, NET)?
+        let _ = next_knock(a, b)?
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        iroh.Endpoint.close(b)?
+        assert ending(a, a, 3_000)? == "refused"
+        iroh.Endpoint.close(a)?
+    }
+}
+
+test "whoever knocks through the relay is named, and gets the same answers" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            knocks_by_relay("http://${at.relay.text()}")?
+        }
+    }
+}
+
+/// Has iroh dial `at`, answers its first knock with `first` and one that is proved with yes. "" when both spoke then, or how its program ended,
+/// or that it did not within two seconds.
+priv fn iroh_knocks(at: iroh.Binding, how: Vec<str>, first: iroh.Answer) -> str needs { std.sys.Host, iroh.Endpoint } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let args: Vec<str> = ["connect", std.text.show(iroh.Endpoint.address(at)?.id)]
+    for word in how { args.push(word.clone()) }
+    let caller = spawn(peer_path()?, args)?
+    defer caller.abort()
+    let .Knocking { knock, alpns, proved, peer, .. } = wait_for(at, { e => e is .Knocking { .. } })? else { return "" }
+    if alpns != [NET.clone()] || proved || (peer == .Some(id_of(0x19))) != how.contains("--relay") { return "a knock that is not iroh's" }
+    iroh.Endpoint.answer_knock(at, knock, first)?
+    if first is .Refuse || first is .Ignore {
+        for _ in 0..20 { if iroh.Endpoint.next(at, 100)? is .Some(_) { return "something else came" } }
+        let .Some(_) = caller.wait_within(1_000_000)? else { return "it still tries" }
+        let why = std.bytes.Bytes.new()
+        let _ = caller.read_stderr_within(mut why, SECOND)?
+        return why.to_str()?
+    }
+    if first is .Retry {
+        let .Knocking { knock: again, proved: now, .. } = wait_for(at, { e => e is .Knocking { .. } })? else { return "" }
+        if !now { return "it proved nothing" }
+        iroh.Endpoint.answer_knock(at, again, yes())?
+    }
+    let _ = wait_for(at, { e => e is .Connected { incoming: true, .. } })?
+    let heard = say_back(at)?
+    let _ = wait_for(at, { e => e is .Closed { .. } })?
+    if heard == "hello from rust" { "" } else { heard }
+}
+
+@tag("iroh")
+test "iroh knocks, and gets each answer" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let at = bind_as(0x33, asking())?
+        let how: Vec<str> = ["--addr", iroh.Endpoint.address(at)?.direct[0].text()]
+        assert iroh_knocks(at, how, yes())? == ""
+        assert iroh_knocks(at, how, .Retry)? == ""
+        assert iroh_knocks(at, how, .Refuse)? == "Error: aborted by peer: the server refused to accept a new connection\n"
+        assert iroh_knocks(at, how, .Ignore)? == "it still tries"
+        iroh.Endpoint.close(at)?
+    }
+}
+
+@tag("iroh")
+test "iroh knocks through our relay" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x19)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let url = "http://${up.recv()?.relay.text()}"
+            provide { Live } {
+                let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), ask_first: true })?
+                let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+                assert iroh_knocks(at, ["--relay", url.clone()], yes())? == ""
+                assert iroh_knocks(at, ["--relay", url.clone()], .Retry)? == ""
+                assert iroh_knocks(at, ["--relay", url.clone()], .Refuse)? == "Error: aborted by peer: the server refused to accept a new connection\n"
+                iroh.Endpoint.close(at)?
+            }
+        }
+    }
+}
+
+/// The next event of `e`, or none after a millisecond.
+priv fn turn_of(mut e: End, mut count: u64) -> Option<iroh.Event> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let (end, ready): (u64, Vec<std.sys.PollEvent>) = (std.sys.Clock.now() + MILLI, [])
+    loop {
+        let turn = end_turn(mut e, end, ready, mut count)
+        match move turn {
+            .Done(event) => { return event },
+            .Pause | .LookUp { .. } => (),
+            .Wait { poller, ns } => ready = wait_on(move poller, ns)?,
+        }
+    }
+}
+
+/// `a` dials `b` at 16 addresses, each a socket that only passes packets on, and through the relay at `url`, while strangers hold every place
+/// that is for made-up addresses. How many knocks came of it, how often each end got a connection, and how many ways failed for the app.
+priv fn by_17_ways(mut a: End, mut b: End, url: str) -> (u64, u64, u64, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, iroh.Error, std.Malformed, std.sys.IoError } {
+    let tls = caller_tls(b)?
+    defer tls.close()
+    let (of_a, of_b, end) = (1_000u64, 1_000_000u64, std.sys.Clock.now() + 9 * SECOND)
+    while !(a.relay_up && b.relay_up) && std.sys.Clock.now() < end {
+        let _ = turn_of(mut a, mut of_a)?
+        let _ = turn_of(mut b, mut of_b)?
+    }
+    let now = std.sys.Clock.now()
+    for n in 0..100 { hear_from(mut b, hello_from(tls, made_up_host(n)?, now)?, .None, made_up_host(n)?, now) }
+    assert b.door.waiting.len() == MAX_UNPROVEN
+    b.events.clear()
+    let doors: Vec<std.os.Fd> = Vec.new_linear()
+    defer std.Vec.drain_with(move doors) { move d => std.sys.Net.close_quiet(move d) }
+    let to = iroh.EndpointAddr { id: b.key.id(), relay: .Some(url.clone()), direct: [] }
+    for _ in 0..16 {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        to.direct.push(std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd) ?? 0))
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        doors.push_linear(move fd)
+    }
+    let (here, there) = (a.socks.view_linear()[0].near, b.socks.view_linear()[0].near)
+    let _ = end_connect(mut a, to, NET, 7, now)?
+    let (knocks, up_a, up_b, closed): (Vec<iroh.Knock>, u64, u64, u64) = ([], 0, 0, 0)
+    let packet = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < end {
+        for d in doors.view_linear() {
+            for _ in 0..64 {
+                packet.clear()
+                let .Ok(info) = try std.sys.Net.recv_from(d, mut packet, 2_048) else { break }
+                let _ = try std.sys.Net.send_to(d, if info.addr == there { here } else { there }, packet.view_of())
+            }
+        }
+        if turn_of(mut a, mut of_a)? is .Some(e) {
+            if e is .Connected { .. } { up_a += 1 }
+            if e is .Closed { .. } { closed += 1 }
+        }
+        if turn_of(mut b, mut of_b)? is .Some(e) {
+            if e is .Connected { .. } { up_b += 1 }
+            if e is .Closed { .. } { closed += 1 }
+            if e is .Knocking { knock, proved, peer, .. } {
+                assert proved || peer == .Some(a.key.id())
+                knocks.push(knock)
+                // Nobody is let in before all are there.
+                if knocks.len() == 17 { for k in knocks { b.answer_knock(k, yes(), std.sys.Clock.now())? } }
+            }
+        }
+        if up_a > 0 && up_b > 0 && end > std.sys.Clock.now() + SECOND { end = std.sys.Clock.now() + SECOND }
+    }
+    (knocks.len(), up_a, up_b, closed)
+}
+
+test "a dial with 17 ways gets in while strangers hold the places for made-up addresses" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let url = "http://${up.recv()?.relay.text()}"
+            let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], relay: .Some(iroh.Relay { url: url.clone() }) }
+            let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+            defer key.wipe()
+            let a = end_bind(key, config, 1)?
+            config.ask_first = true
+            let b = end_with(config) catch { q => {
+                end_close(move a, std.sys.Clock.now())
+                fail q
+            } }
+            let r: Option<(u64, u64, u64, u64)> = try by_17_ways(mut a, mut b, url)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            assert r == .Some((17, 1, 1, 0))
+        }
+    }
+}
+
+/// The next knock of `a` at `b`, which is let in and closed again. Whether it had proved its address, and how many knocks that took.
+priv fn comes_and_goes(a: iroh.Binding, b: iroh.Binding, how: iroh.Dial) -> (bool, u64) needs { iroh.Endpoint } fails { iroh.Error, Missing } {
+    let conn = iroh.Endpoint.connect_with(a, iroh.Endpoint.address(b)?, how)?
+    let who = next_knock(a, b)?
+    iroh.Endpoint.answer_knock(b, who.knock, yes())?
+    // Tickets and tokens come a moment after the handshake.
+    let more = answering(a, b, 300, "", yes())?
+    iroh.Endpoint.close_conn(conn, 0, "")?
+    let _ = answering(a, b, 100, "", yes())?
+    if times(more, "a> connected") != 1 { fail Missing { what: "a connection", instead: std.text.join(more, " ") } }
+    (who.proved, 1 + times(more, "b> knock") + times(more, "b> knock, proved"))
+}
+
+test "whoever was here before need not prove its address again, if we give tokens" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for give in [false, true] {
+            let config = asking()
+            config.give_tokens = give
+            config.take_early = true
+            let (a, b) = (bind_as(0x33, calling())?, bind_as(0x77, config)?)
+            assert comes_and_goes(a, b, iroh.Dial { alpns: [NET.clone()] })? == (false, 1)
+            for _ in 0..4 { assert comes_and_goes(a, b, iroh.Dial { alpns: [NET.clone()] })? == (give, 1) }
+            assert comes_and_goes(a, b, at_once())? == (give, 1)
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+        }
+    }
+}
+
+@tag("iroh")
+test "iroh shows the token we gave it" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = asking()
+        config.give_tokens = true
+        let at = bind_as(0x33, config)?
+        // It connects twice.
+        let caller = spawn(peer_path()?, ["connect", std.text.show(id_of(0x33)), "--addr", iroh.Endpoint.address(at)?.direct[0].text(), "--early"])?
+        defer caller.abort()
+        for again in [false, true] {
+            let .Knocking { knock, proved, .. } = wait_for(at, { e => e is .Knocking { .. } })? else { fail Missing { what: "a knock", instead: "" } }
+            assert proved == again
+            iroh.Endpoint.answer_knock(at, knock, yes())?
+            assert say_back(at)? == (if again { "early from rust" } else { "hello from rust" })
+        }
+        iroh.Endpoint.close(at)?
+    }
+}
+
+priv fn hello_with(tls: bquic.ClientTlsCtx, token: [u8], far: std.sys.SocketAddr, now: u64) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } fails { bquic.Error } {
+    let c = bquic.Connection.client_returning(tls, "", transport(iroh.Config { alpns: [] }), far, std.sys.SocketAddr.localhost(4000), now, b"", token)?
+    defer c.destroy()
+    let all: Vec<std.bytes.Bytes> = []
+    loop {
+        let packet = std.bytes.Bytes.new()
+        if c.write_packet(mut packet, now + all.len() * MILLI)? == 0 { return all }
+        all.push(move packet)
+    }
+}
+
+/// Who of those that show a token counts as being where it says.
+priv fn shows_tokens(mut e: End) -> Vec<bool> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (home, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let one = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    let two = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    let old = bquic.address_token(e.door.rules, home, YEAR_2020)?
+    let foreign = bquic.address_token(bquic.TokenRules { secret: [3; 32] }, home, YEAR_2020 + now)?
+    // Another port is no other host, and whoever shows it elsewhere does not use it up.
+    for (token, far) in [(one.clone(), std.sys.SocketAddr.localhost(7001)), (one.clone(), home), (two.clone(), made_up_host(1)?), (two.clone(), home), (foreign.clone(), home)] {
+        hear_from(mut e, hello_with(tls, token.view_of(), far, now)?, .None, far, now)
+    }
+    // Two weeks later, by the clock that they are made with.
+    let later = now + 15 * 86_400 * SECOND
+    let proven = e.door.waiting.map() { w => w.who.is_proven() }
+    e.end_knocks(later)
+    hear_from(mut e, hello_with(tls, old.view_of(), home, later)?, .None, home, later)
+    proven.push(e.door.waiting[0].who.is_proven())
+    proven
+}
+
+test "a token counts once, for one host, for two weeks, and only if it is ours" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<Vec<bool>> = try shows_tokens(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some([true, false, false, true, false, false])
+    }
+}
+
+/// How many lines there are once strangers took all places they can have, after another one, after one with a token, and after that token again.
+priv fn passes_strangers(mut e: End) -> Vec<u64> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (home, now) = (std.sys.SocketAddr.localhost(7000), std.sys.Clock.now())
+    let token = bquic.address_token(e.door.rules, home, YEAR_2020 + now)?
+    for n in 0..64 {
+        let far = made_up_host(n)?
+        hear_from(mut e, hello_from(tls, far, now)?, .None, far, now)
+    }
+    let seen = [e.lines.view_linear().len()]
+    for shown in [std.bytes.Bytes.new(), token.clone(), token.clone()] {
+        hear_from(mut e, hello_with(tls, shown.view_of(), home, now)?, .None, home, now)
+        seen.push(e.lines.view_linear().len())
+    }
+    seen
+}
+
+test "without ask_first a token gets its caller in while strangers hold their places" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for give in [true, false] {
+            let e = end_with(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], give_tokens: give })?
+            let r: Option<Vec<u64>> = try passes_strangers(mut e)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some(if give { [64, 64, 65, 65] } else { [64, 64, 64, 64] })
+        }
+    }
+}
+
+test "of the tokens of others only so many are kept, and each is shown once, to whoever gave it, where it did" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let (here, there) = (std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2))
+        e.door.keep(id_of(2), here, std.bytes.Bytes.new())
+        for n in 0..256u64 {
+            let token = std.bytes.Bytes.new()
+            token.push_u64(n)
+            e.door.keep(id_of(1), here, move token)
+        }
+        let kept = e.door.tokens.len()
+        let first = e.door.tokens[0].peer == id_of(1)
+        let shown: Vec<str> = []
+        for (peer, at) in [(id_of(2), Option<std.sys.SocketAddr>.None), (id_of(1), .Some(there)), (id_of(1), .Some(here)), (id_of(1), .None)] { shown.push(e.take_token(peer, at).to_str() ?? "?") }
+        end_close(move e, std.sys.Clock.now())
+        assert kept == 256 && first && shown == ["", "", "255", "254"]
+    }
+}
+
+priv fn shows(mut e: End, all: Vec<std.bytes.Bytes>, id: u8, now: u64) -> u64 needs { std.sys.Host, bquic.native.Native } {
+    hear_from(mut e, all, .Some(id_of(id)), made_up(0), now)
+    e.door.waiting.len()
+}
+
+priv struct Retried { raw: u64, again: Vec<std.bytes.Bytes>, copy: Vec<std.bytes.Bytes> }
+
+/// Peer 1 knocks through the relay and is sent a Retry. `again` is its answer, and `copy` another first message with the same token.
+priv fn asked_again(mut e: End, tls: bquic.ClientTlsCtx, now: u64) -> Retried needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let (near, far) = (std.sys.SocketAddr.localhost(7000), std.sys.SocketAddr.localhost(4000))
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), near, far, now)?
+    defer c.destroy()
+    let packet = std.bytes.Bytes.new()
+    for k in 0..2 {
+        packet.clear()
+        let _ = c.write_packet(mut packet, now + k * MILLI)?
+        hear_from(mut e, [packet.clone()], .Some(id_of(1)), made_up(0), now)
+    }
+    let raw = e.door.waiting[e.door.waiting.len() - 1].raw
+    e.answer_knock(iroh.Knock { raw }, .Retry, now)?
+    let retry = e.door.answers[e.door.answers.len() - 1].packet.clone()
+    let head = bquic.wire.parse_packet_header(retry.view_of(), CID_LEN)?
+    c.read_packet(retry.view_of(), near, far, now + 3 * MILLI)?
+    let again: Vec<std.bytes.Bytes> = []
+    for k in 4..6 {
+        packet.clear()
+        if c.write_packet(mut packet, now + k * MILLI)? > 0 { again.push(packet.clone()) }
+    }
+    // The copy goes to another id.
+    Retried { raw, again: move again, copy: hello_with(tls, retry.view_of()[head.token_at..head.token_at + head.token_len], near, now)? }
+}
+
+/// Peer 1 answers a Retry through the relay, and shows its token in every other way that it can, before and after its second knock got
+/// `answer` or, without one, was given up. Whether only that one knock and what came of it ever had the number.
+priv fn takes_number_once(mut e: End, answer: Option<iroh.Answer>) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let Retried { raw, again, copy } = asked_again(mut e, tls, now)?
+    assert shows(mut e, copy, 1, now) == 0 && shows(mut e, again, 2, now) == 0 && e.events.is_empty()
+    assert shows(mut e, again, 1, now) == 1 && e.door.waiting[0].raw == raw && e.events.len() == 1
+    assert e.events[0] is .Knocking { knock, proved: true, from: .None, .. } && knock.raw == raw
+    assert shows(mut e, copy, 1, now) == 1 && shows(mut e, again, 1, now) == 1 && e.events.len() == 1
+    let later = now + SECOND
+    if answer is .Some(a) { e.answer_knock(iroh.Knock { raw }, a, now)? } else {
+        // The token still counts then.
+        later = now + TRY_NS + SECOND
+        e.end_knocks(later)
+    }
+    let lines = e.lines.view_linear().len()
+    assert shows(mut e, copy, 1, later) == 0 && shows(mut e, again, 1, later) == 0 && e.lines.view_linear().len() == lines
+    if answer is .Some(_) {
+        // Also when what became of it is forgotten first.
+        let _ = e.door.answers.try_remove(e.door.answers.len() - 1)
+        assert shows(mut e, again, 1, later) == 0
+    }
+    // Whoever comes without it is welcome, by another number.
+    shows(mut e, hello_from(tls, made_up(1), later)?, 1, later) == 1 && e.door.waiting[0].raw != raw
+}
+
+test "after a Retry through the relay a caller has its number again, and nobody ever has it twice" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for answer in [Option<iroh.Answer>.Some(yes()), .Some(.Refuse), .Some(.Ignore), .None] {
+            let e = end_with(asking())?
+            let r: Option<bool> = try takes_number_once(mut e, answer)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some(true)
+        }
+    }
+}
+
+priv fn comes_when_there_is_room(mut e: End) -> (u64, u64, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, bquic.wire.Error, iroh.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let asked = asked_again(mut e, tls, now)?
+    for _ in 0..70 { let _ = shows(mut e, hello_from(tls, made_up(1), now)?, 1, now) }
+    let full = shows(mut e, asked.again, 1, now)
+    e.answer_knock(iroh.Knock { raw: e.door.waiting[0].raw }, .Ignore, now)?
+    let then = shows(mut e, asked.again, 1, now)
+    (full, then, e.door.waiting[63].raw == asked.raw)
+}
+
+test "whoever answered a Retry through the relay counts among the 64 of its id, and keeps its number until there is room" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<(u64, u64, bool)> = try comes_when_there_is_room(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((64, 64, true))
+    }
+}

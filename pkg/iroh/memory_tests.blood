@@ -273,7 +273,7 @@ test "an app hears once that a stream has something, until it has heard it" {
 }
 
 /// Finds others by what the app says.
-priv fn asking() -> Config {
+priv fn seeking() -> Config {
     let c = listening()
     c.own_lookup = true
     c
@@ -281,7 +281,7 @@ priv fn asking() -> Config {
 
 test "an app that looks up peers itself is asked, and its answer connects" {
     provide { std.sys.Poll.Live, Endpoint.Test } {
-        let (a, b) = (bound(1, asking())?, bound(2, listening())?)
+        let (a, b) = (bound(1, seeking())?, bound(2, listening())?)
         let there = Endpoint.address(b)?
         let conn = Endpoint.connect(a, EndpointAddr { id: there.id }, ALPN)?
         assert Endpoint.next(a, 0)? == .Some(.Seek { peer: there.id }) && Endpoint.next(a, 0)? == .None
