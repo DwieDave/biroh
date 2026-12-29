@@ -87,12 +87,11 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 ## iPhone
 
-For iOS 17.4 or later, on arm64, and for its simulator. We have run it in the simulator only.
+For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an example](../examples/ios/build.sh) for both. It is not run there.
 
-- `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL that bquic brings, as [bquic's guide](https://github.com/DwieDave/bquic/blob/v0.3.2/docs/building.md#ios) says.
+- `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL in `ios/lib` (or `ios-sim/lib`) of the folder that `blood pkg info bquic.native` names.
 - There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
-- `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, and `bquic.native.Native` with them.
-- The system stops an app in the background. When it comes back, close the endpoint and bind a new one with the same key.
+- `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
 
 ## Other limits
 

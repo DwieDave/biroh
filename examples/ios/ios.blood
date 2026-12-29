@@ -1,0 +1,42 @@
+/// What an app would call: two endpoints on 127.0.0.1, one says hello and the other sends it back.
+namespace ios
+
+/// What came back, or nothing after ten seconds.
+fn echo() -> str needs { iroh.Endpoint, std.sys.Random, std.sys.Clock } fails { iroh.Error, std.os.Errno, std.Malformed } {
+    let config = iroh.Config { alpns: ["echo/1"], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (near_key, far_key) = (iroh.SecretKey.generate()?, iroh.SecretKey.generate()?)
+    defer near_key.wipe()
+    defer far_key.wipe()
+    let near = iroh.Endpoint.bind(near_key, config)?
+    let far = iroh.Endpoint.bind(far_key, config)?
+    let conn = iroh.Endpoint.connect(near, iroh.Endpoint.address(far)?, "echo/1")?
+    let (heard, until) = (std.bytes.Bytes.new(), std.sys.Clock.now() + 10_000_000_000)
+    while std.sys.Clock.now() < until {
+        if iroh.Endpoint.next(far, 10)? is .Some(.Readable { stream }) {
+            let part = std.bytes.Bytes.new()
+            let end = iroh.Endpoint.read(stream, mut part, 1_024)?.fin
+            let _ = iroh.Endpoint.write(stream, part.view_of())?
+            if end { iroh.Endpoint.finish(stream)? }
+        }
+        match iroh.Endpoint.next(near, 10)? {
+            .Some(.Connected { .. }) => {
+                let stream = iroh.Endpoint.open(conn)?
+                let _ = iroh.Endpoint.write(stream, "hello")?
+                iroh.Endpoint.finish(stream)?
+            },
+            .Some(.Readable { stream }) => if iroh.Endpoint.read(stream, mut heard, 1_024)?.fin { return heard.to_str()? },
+            .Some(.Closed { .. }) => return "",
+            _ => {},
+        }
+    }
+    ""
+}
+
+/// 0: it came back. 1: something else or nothing did. 2: an error.
+@export("biroh_on_ios") pub fn on_ios() -> i32 {
+    // There is no `std.sys.Host` on iOS.
+    provide { bquic.native.Native, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.SystemFs, iroh.live.Live } {
+        let heard: Option<str> = try echo()
+        if heard is .Some(text) { if text == "hello" { 0 } else { 1 } } else { 2 }
+    }
+}

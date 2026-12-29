@@ -4,7 +4,7 @@
 
 bquic is v0.3.2 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
 
-- **biroh can be built into an iPhone app,** from iOS 17.4 on. [What is different there](connections.md#iphone).
+- **biroh builds and links for iOS,** from 17.4 on, for the iPhone and its simulator. CI builds and links an example for both, but does not run it there. [What is different on iOS](connections.md#iphone).
 - **`.Bbr` no longer falls nearly silent** after some round trips in which almost everything was lost. In bquic's simulation what came next waited for up to 1.7 seconds, and now for 64 ms. We have not seen the fault on a real line. The default, `.Cubic`, never had it.
 - For whoever measures: every round of `iroh_speed` takes `port=N` and `key=BYTE`, so that several can run side by side. `leave` shows whether a peer on a relay that was busy hears the goodbye.
 
