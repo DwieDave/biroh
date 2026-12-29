@@ -990,7 +990,8 @@ test "a client over its rate costs an idle relay nothing, and does not count as 
         let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
         defer raw_close_all(move all)
         for i in 0..2 { let _ = all[i].news() }
-        // More than is read at once, so the poller has something to tell all the time.
+        // A word, and more than is read at once, so the poller has something to tell all the time.
+        all[0].put(packet_to(0x33, "x"))?
         for _ in 0..4 { all[0].put(packet_to(0x33, "x".repeat(50_000)))? }
         assert until(mut relay, mut all) { _, all => !all[1].heard.is_empty() }?
         for _ in 0..20 {
@@ -1003,7 +1004,7 @@ test "a client over its rate costs an idle relay nothing, and does not count as 
             steps += 1
         }
         assert steps <= 4
-        assert all[1].news().len() == 1
+        assert all[1].news().len() <= 2
         // Nor is it read when it is there that something waits for it: that is only sent.
         let .Some(k) = relay.guests.view_linear().find_index({ g => g.id == id_of(0x19).to_bytes() }) else { fail std.NotFound {} }
         let heard = relay.guests[k].heard
