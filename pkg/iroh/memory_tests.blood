@@ -82,17 +82,22 @@ test "reset and stop reach the other side with their codes" {
     }
 }
 
-test "closing tells the peer why and kills both handles" {
+test "closing tells the peer why, and what had arrived is all that its handle is still good for" {
     provide { std.sys.Poll.Live, Endpoint.Test } {
         let (a, ours, b, theirs) = pair()?
         let s = Endpoint.open(ours)?
-        let _ = Endpoint.write(s, "lost")?
+        let _ = Endpoint.write(s, "last")?
         Endpoint.close_conn(ours, 2, "enough")?
+        let .Some(.Opened { stream: t }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert Endpoint.next(b, 0)? == .Some(Event.Readable { stream: t })
         assert Endpoint.next(b, 0)? == .Some(Event.Closed { conn: theirs, why: .ByPeer { code: 2, reason: "enough" } })
         assert Endpoint.next(b, 0)? == .None && Endpoint.next(a, 0)? == .None
         assert (try Endpoint.open(ours)) == .Err(Error.NotOpen)
         assert (try Endpoint.open(theirs)) == .Err(Error.NotOpen)
-        assert (try Endpoint.write(s, "x")) == .Err(Error.NotOpen)
+        assert (try Endpoint.write(s, "x")) == .Err(Error.NotOpen) && (try Endpoint.write(t, "x")) == .Err(Error.NotOpen)
+        let got = std.bytes.Bytes.new()
+        assert Endpoint.read(t, mut got, 9)? == Read { len: 4, fin: false } && got.to_str()? == "last"
+        assert (try Endpoint.read(t, mut got, 9)) == .Err(Error.NotOpen)
         assert (try Endpoint.close_conn(theirs, 0, "")) is .Err(.NotOpen)
     }
 }

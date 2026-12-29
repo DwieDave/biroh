@@ -77,7 +77,12 @@ pub layer Board.Live: Board {
     defer drop_desk(move desk)
     fn tell(at: iroh.Binding, event: iroh.Event) { change(desk) { mut b => b.tell(at, event) } }
     fn end(at: iroh.Binding) { change(desk) { mut b => b.shut(at) } }
-    fn forget(conn: iroh.Conn, why: iroh.Close) { change(desk) { mut b => b.end(conn, why) } }
+    fn forget(conn: iroh.Conn, why: iroh.Close) {
+        change(desk) { mut b =>
+            b.end(conn, why)
+            b.opened.retain() { s => s.conn != conn }
+        }
+    }
     fn news(at: iroh.Binding) -> (std.sync.Shared<std.sync.WaitFlag>, bool) { std.sync.Shared.with_mutex(desk) { mut d => (d.news.share(), d.book.ended.contains(at.raw)) } }
     fn peer(conn: iroh.Conn) -> Option<Peer> { std.sync.Shared.with_mutex(desk) { mut d => d.book.up.get_cloned(conn.raw) } }
     fn why(conn: iroh.Conn) -> Option<iroh.Close> { std.sync.Shared.with_mutex(desk) { mut d => d.book.why(conn) } }
@@ -129,9 +134,14 @@ priv fn Book.end(mut b: Book, conn: iroh.Conn, why: iroh.Close) {
     if b.why(conn) is .Some(_) { return }
     let _ = b.up.remove(conn.raw)
     let _ = b.of.remove(conn.raw)
-    b.opened.retain() { s => s.conn != conn }
-    b.waiting.retain() { w => w.1.conn != conn }
-    if b.over.len() == REMEMBERED { let _ = b.over.try_remove(0) }
+    // What the peer sent before it went can still be accepted and read.
+    b.waiting.retain() { w => w.1.conn != conn || b.opened.any({ s => s.conn == conn }) }
+    if b.over.len() == REMEMBERED {
+        if b.over.try_remove(0) is .Some(old) {
+            b.opened.retain() { s => s.conn.raw != old.0 }
+            b.waiting.retain() { w => w.1.conn.raw != old.0 }
+        }
+    }
     b.over.push((conn.raw, why.clone()))
 }
 
