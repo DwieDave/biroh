@@ -362,7 +362,6 @@ fn End.look_again(mut e: End) {
     }
 }
 
-/// False when no rounds are left.
 /// Whether the rounds of line `i` are to begin later. `punch_tick` comes back then.
 priv fn End.waits_for_round(mut e: End, i: u64, now: u64) -> bool {
     let .Some(from) = e.lines[i].punch.begun else { return false }
@@ -371,6 +370,7 @@ priv fn End.waits_for_round(mut e: End, i: u64, now: u64) -> bool {
     true
 }
 
+/// False when no rounds are left.
 priv fn next_round(mut e: End, i: u64) -> bool needs { std.sys.Net } {
     if e.lines[i].punch.rounds == 0 { return false }
     e.lines[i].punch.rounds -= 1

@@ -39,7 +39,7 @@ pub shareable service Admission {
     /// `id` is proven, `token` is what the client's Authorization header bears. Fails with what the client
     /// is told.
     fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused };
-    /// Whether one that was admitted may still be here. Asked every second, and after every `answer`.
+    /// Whether one that was admitted may still be here. Asked every second.
     fn stays(id: iroh.EndpointId) -> bool { true }
     /// Answers an HTTP request that is not about relaying. `None`: there is no such page.
     fn answer(ask: Ask) -> Option<Reply> { .None }

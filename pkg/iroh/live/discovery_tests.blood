@@ -63,8 +63,12 @@ test "whoever tells us our address does not set the pace at which everybody hear
         // Another one every 10 ms.
         for k in 0..601u64 { e.saw(0, std.sys.SocketAddr.localhost((20_000 + k).to_u16()), now + k * 10_000_000) }
         let told = e.events.filter({ x => x is .Address(_) }).len()
+        // On another network the first answer counts, however soon.
+        e.network_changed()
+        e.saw(0, std.sys.SocketAddr.localhost(30_000), now + 6_010 * 1_000_000)
+        let then = e.events.filter({ x => x is .Address(_) }).len()
         end_close(move e, now)
-        assert told == 2
+        assert told == 2 && then == 3
     }
 }
 
