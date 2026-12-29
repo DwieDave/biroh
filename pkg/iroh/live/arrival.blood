@@ -1,0 +1,220 @@
+/// With `ask_first`, whoever wants to connect waits here until the app says what becomes of it.
+///
+/// A caller is no connection and no line: it holds the packets that came and nothing else, so a close waits for nobody here, and nothing of
+/// it is kept afterwards. Anyone can send first packets, from any address, so all of this has a bound.
+namespace iroh.live
+
+/// What one caller may send before it is let in. An honest one cannot send more than its first congestion window, about 15,000
+/// bytes, and that a few times.
+priv const KNOCK_BYTES: u64 = 65_536
+/// And all of them together: 1,024 with the two packets that a first message takes need 3 MB.
+priv const KNOCKS_BYTES: u64 = 16_777_216
+/// Those of one host that proved its address, or of one id on the relay: four dials at once, each with 16 ways.
+priv const KNOCKS_OF_ONE: u64 = 64
+/// So many answers are said again to whoever did not hear them. After that a caller that still asks knocks anew.
+priv const TOLD: u64 = 1_024
+/// Added to the steady clock for `bquic`, which refuses to make tokens with a time before 2020. Ours end with the binding, as their secret
+/// does, so nobody else reads their time, and a wall clock that jumps does them no harm.
+priv const YEAR_2020: u64 = 1_600_000_000_000_000_000
+
+/// `peer` is who the relay of link `via` says it is. `shown`: the app knows.
+priv struct Waiting { raw: u64, who: bquic.Caller, peer: Option<iroh.EndpointId>, via: u64, shown: bool = false }
+
+/// What a caller was told, empty for nothing, and where it was.
+priv struct Answered { dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, packet: std.bytes.Bytes, until: u64 }
+
+struct Door {
+    asks: bool,
+    most: u64,
+    rules: bquic.TokenRules,
+    /// Oldest first.
+    waiting: Vec<Waiting> = [],
+    answers: Vec<Answered> = [],
+    /// We are closing, and nobody comes in any more.
+    shut: bool = false,
+}
+
+fn Door.new(config: iroh.Config, secret: [u8; 32]) -> Door { Door { asks: config.ask_first, most: config.max_waiting, rules: bquic.TokenRules { secret } } }
+
+/// When the oldest is given up.
+fn Door.due(d: Door) -> u64 { if d.waiting.is_empty() { NEVER } else { d.waiting[0].who.came_ns() + TRY_NS } }
+
+priv fn Door.find(d: Door, raw: u64) -> Option<u64> { d.waiting.find_index({ w => w.raw == raw && w.shown }) }
+
+/// Takes in a packet for which there is no line. False: it is none of a caller's.
+fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random }
+{
+    if !e.door.asks { return false }
+    // note: walks over all that wait, and over the answers, for each such packet.
+    if e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) is .Some(k) {
+        // An early dial sends the same to every address we have. The first that arrives counts.
+        if e.door.waiting[k].peer != from { return true }
+        let there = if from == .None { far } else { e.door.waiting[k].who.remote_addr() }
+        let most = std.num.min(KNOCK_BYTES, e.door.waiting[k].who.size() + std.u64.saturating_sub(KNOCKS_BYTES, e.held_at_door()))
+        if e.door.waiting[k].who.add(packet, .NotEct, there, most) { e.show_knock(k) }
+        return true
+    }
+    let is_first = head.kind is .Initial && head.version == bquic.VERSION_1 && packet.len() >= bquic.MIN_INITIAL_UDP_PAYLOAD
+    if e.door.answers.find_index({ t => t.dcid == head.dcid }) is .Some(k) {
+        // Only where it went before: a Retry is good for one address.
+        let again = e.door.answers[k].packet.clone()
+        if is_first && !again.is_empty() && e.door.answers[k].peer == from && (from != .None || e.door.answers[k].far == far) { e.tell_caller(from, via, far, again.view_of()) }
+        return true
+    }
+    if !is_first { return false }
+    count += 1
+    let (a, b) = if from == .None { (near, far) } else { (made_up(0), made_up(count)) }
+    let made = try bquic.Caller.new(packet, .NotEct, a, b, now)
+    if move made is .Ok(who) { e.take_caller(Waiting { raw: count, who: move who, peer: from, via }, now) }
+    true
+}
+
+priv fn End.held_at_door(e: End) -> u64 {
+    let n: u64 = 0
+    for w in e.door.waiting { n += w.who.size() }
+    n
+}
+
+priv fn End.tell_caller(mut e: End, peer: Option<iroh.EndpointId>, via: u64, far: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
+    let _ = e.send_by(if peer == .None { .Direct(far) } else { .Relayed }, via, peer, packet)
+}
+
+/// Lets a new caller wait, if it may.
+priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let far = w.who.remote_addr()
+    // An early dial shows its token from all of its addresses. A refusal at one that it is not for would end the whole dial.
+    if (try w.who.check(e.door.rules, YEAR_2020 + now)) is .Ok(.Stale) { return }
+    let out = std.bytes.Bytes.new()
+    let taken = e.door.waiting.len()
+    for l in e.lines.view_linear() { if l.incoming && !l.up { taken += 1 } }
+    if e.door.shut || taken >= e.door.most || e.held_at_door() + w.who.size() > KNOCKS_BYTES {
+        let _ = w.who.refuse(mut out)
+        return e.tell_caller(w.peer, w.via, far, out.view_of())
+    }
+    let (alike, same) = (0u64, 0u64)
+    for o in e.door.waiting {
+        if o.peer.is_some() != w.peer.is_some() || o.who.is_proven() != w.who.is_proven() { continue }
+        alike += 1
+        if if w.peer == .None { is_one_host(o.who.remote_addr(), far) } else { o.peer == w.peer } { same += 1 }
+    }
+    if w.peer != .None || w.who.is_proven() {
+        // It asks again by itself.
+        if same >= KNOCKS_OF_ONE { return }
+    } else if alike >= MAX_UNPROVEN || same >= MAX_OF_ONE {
+        // So that made-up addresses never fill all places. Nothing is kept of it, and the app is not asked.
+        if (try w.who.retry(e.door.rules, YEAR_2020 + now, mut out)) is .Ok(_) { e.tell_caller(.None, 0, far, out.view_of()) }
+        return
+    }
+    e.door.waiting.push(move w)
+    e.show_knock(e.door.waiting.len() - 1)
+}
+
+/// Tells the app of the `k`th caller once its first message is whole.
+priv fn End.show_knock(mut e: End, k: u64) {
+    if e.door.waiting[k].shown { return }
+    let .Some(hello) = e.door.waiting[k].who.hello() else { return }
+    e.door.waiting[k].shown = true
+    let peer = e.door.waiting[k].peer
+    let from: Option<std.sys.SocketAddr> = if peer == .None { .Some(e.door.waiting[k].who.remote_addr()) } else { .None }
+    e.events.push(.Knocking { knock: iroh.Knock { raw: e.door.waiting[k].raw }, from, peer, alpns: hello.alpn.clone(), proved: e.door.waiting[k].who.is_proven() })
+}
+
+/// The `k`th caller waits no more. If the app has not heard of it, it never does.
+priv fn End.leave_door(mut e: End, k: u64) -> Option<Waiting> {
+    let raw = e.door.waiting[k].raw
+    e.events.retain() { x => !(x is .Knocking { knock, .. } && knock.raw == raw) }
+    e.door.waiting.try_remove(k)
+}
+
+/// Gives up those that nobody answered, silently, and forgets old answers.
+fn End.end_knocks(mut e: End, now: u64) {
+    while now >= e.door.due() { let _ = e.leave_door(0) }
+    e.door.answers.retain() { t => now < t.until }
+}
+
+/// Refuses everybody who waits, and whoever comes from now on.
+fn End.shut_door(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    e.door.shut = true
+    while !e.door.waiting.is_empty() {
+        let out = std.bytes.Bytes.new()
+        let _ = e.door.waiting[0].who.refuse(mut out)
+        e.turn_away(0, move out, now)
+    }
+}
+
+/// Says `packet` to the `k`th caller, which is all it gets. Its packets that are still under way, or come again, are no new knock.
+priv fn End.turn_away(mut e: End, k: u64, move packet: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.sys.Random } {
+    let .Some(w) = e.leave_door(k) else { return }
+    let far = w.who.remote_addr()
+    if !packet.is_empty() { e.tell_caller(w.peer, w.via, far, packet.view_of()) }
+    e.remember(w.who.dcid(), w.peer, far, move packet, now)
+}
+
+priv fn End.remember(mut e: End, dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, move packet: std.bytes.Bytes, now: u64) {
+    if e.door.answers.len() >= TOLD { let _ = e.door.answers.try_remove(0) }
+    e.door.answers.push(Answered { dcid, peer, far, packet: move packet, until: now + TRY_NS })
+}
+
+fn End.answer_knock(mut e: End, knock: iroh.Knock, answer: iroh.Answer, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    e.end_knocks(now)
+    let .Some(k) = e.door.find(knock.raw) else { fail .NotOpen }
+    // Whoever has the poller sends what goes through the relay, and minds the new connection's timers.
+    e.wake()
+    let out = std.bytes.Bytes.new()
+    match answer {
+        .Accept { settings, alpns } => { return e.let_in(k, settings, alpns, now)? },
+        .Ignore => (),
+        .Refuse => {
+            let _ = e.door.waiting[k].who.refuse(mut out)
+        },
+        .Retry => {
+            if e.door.waiting[k].peer != .None { fail .Invalid { why: "through the relay there is no address to prove" } }
+            if !e.door.waiting[k].who.may_retry() { fail .Invalid { why: "it has proved its address already" } }
+            let _ = e.door.waiting[k].who.retry(e.door.rules, YEAR_2020 + now, mut out) catch { q => fail of_quic(q) }
+        },
+    }
+    e.turn_away(k, move out, now)
+}
+
+/// Makes a connection of the `k`th caller. Until all is known to be good it goes on waiting.
+priv fn End.let_in(mut e: End, k: u64, settings: Option<iroh.LineSettings>, alpns: Option<Vec<str>>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
+    let names = alpns ?? e.alpns
+    iroh.check_alpns(names)?
+    let with = e.transport.clone()
+    if settings is .Some(s) {
+        let config = s.config(names, e.transport.max_udp_payload_size)
+        config.check()?
+        with = transport(config)
+        with.reset_key = e.transport.reset_key
+        with.qlog = e.transport.qlog.clone()
+        with.early_data = e.transport.early_data
+    }
+    let relayed = e.door.waiting[k].peer.is_some()
+    let (open, half) = (0u64, 0u64)
+    for l in e.lines.view_linear() {
+        if !l.incoming { continue }
+        if l.up { open += 1 } else if (l.route == .Relayed) == relayed { half += 1 }
+    }
+    if open >= MAX_LINES || half >= MAX_HALF { fail .Invalid { why: "too many connections" } }
+    // Connections hold on to the one they began with.
+    let own: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
+    defer std.Vec.drain_with(move own) { move t => t.close() }
+    if alpns is .Some(_) {
+        let seed = e.key.to_bytes()
+        defer std.crypto.Wipe.wipe_in_place(mut seed)
+        own.push_linear(bquic.ServerTlsCtx.with_raw_key(raw_config(seed, names, e.exchange)) catch { q => fail of_quic(q) })
+    }
+    let .Some(w) = e.leave_door(k) else { fail .NotOpen }
+    let Waiting { raw, who, peer, via, .. } = move w
+    let (dcid, near, far, proven) = (who.dcid(), who.local_addr(), who.remote_addr(), who.is_proven() || relayed)
+    let made = if own.is_empty_linear() { try who.accept(e.tls, with, now) } else { try who.accept(own.view_linear()[0], with, now) }
+    match move made {
+        .Ok(c) => {
+            // Late packets of a connection that came to nothing are no new knock.
+            e.remember(dcid, peer, far, std.bytes.Bytes.new(), now)
+            e.accept(move c, dcid, peer, via, near, far, proven, raw, now, .Some(with.datagram_receive_buffer))
+        },
+        .Err(q) => fail of_quic(q),
+    }
+}

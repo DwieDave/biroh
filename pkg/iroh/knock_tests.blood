@@ -1,0 +1,78 @@
+namespace iroh
+
+priv fn asking() -> Config { Config { alpns: [ALPN], listen: [std.sys.SocketAddr.localhost(0)], ask_first: true, max_waiting: 2 } }
+
+/// A dial from `a` to `b`, and its knock there.
+priv fn call(a: Binding, b: Binding, alpn: str) -> (Conn, Knock, bool) needs { Endpoint } fails { Error } {
+    let conn = Endpoint.connect(a, Endpoint.address(b)?, alpn)?
+    let .Some(.Knocking { knock, from, peer, alpns, proved }) = Endpoint.next(b, 0)? else { fail .Io { why: "nobody knocks" } }
+    assert from == .Some(Endpoint.address(a)?.direct[0]) && peer == .None && alpns == [alpn.clone()]
+    (conn, knock, proved)
+}
+
+priv fn yes() -> Answer { .Accept { settings: .None, alpns: .None } }
+
+priv fn is_up(a: Binding, b: Binding, conn: Conn, knock: Knock) -> bool needs { Endpoint } fails { Error } {
+    Endpoint.next(a, 0)? is .Some(.Connected { conn: c, incoming: false, .. }) && c == conn && Endpoint.next(b, 0)? is .Some(.Connected { conn: d, incoming: true, .. }) && d.raw == knock.raw
+}
+
+test "in memory a caller waits for its answer, too, and gets the same ones" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, asking())?)
+        assert (try Endpoint.answer_knock(b, Knock { raw: 1 }, .Refuse)) == .Err(Error.NotOpen)
+        let (first, knock, proved) = call(a, b, ALPN)?
+        assert !proved && Endpoint.next(a, 0)? == .None && (try Endpoint.open(first)) == .Err(Error.NotOpen)
+        assert (try Endpoint.answer_knock(a, knock, yes())) == .Err(Error.NotOpen)
+        Endpoint.answer_knock(b, knock, yes())?
+        assert is_up(a, b, first, knock)? && (try Endpoint.answer_knock(b, knock, yes())) == .Err(Error.NotOpen)
+        for (answer, why) in [(Answer.Refuse, "refused"), (Answer.Ignore, "timed out")] {
+            let (conn, k, _) = call(a, b, ALPN)?
+            Endpoint.answer_knock(b, k, answer)?
+            assert Endpoint.next(a, 0)? == .Some(Event.Closed { conn, why: .Lost { why: why.clone() } })
+            assert Endpoint.next(b, 0)? == .None && (try Endpoint.answer_knock(b, k, yes())) == .Err(Error.NotOpen)
+        }
+        assert Endpoint.counters(a)?.failed == 2
+    }
+}
+
+test "in memory a caller proves its address once" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, asking())?)
+        let (conn, knock, _) = call(a, b, ALPN)?
+        Endpoint.answer_knock(b, knock, .Retry)?
+        let .Some(.Knocking { knock: again, proved, .. }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert proved && (try Endpoint.answer_knock(b, again, .Retry)) is .Err(.Invalid { .. })
+        Endpoint.answer_knock(b, again, yes())?
+        assert is_up(a, b, conn, again)?
+    }
+}
+
+test "in memory one caller gets settings and protocols of its own" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, asking())?)
+        let (conn, knock, _) = call(a, b, "other/1")?
+        assert (try Endpoint.answer_knock(b, knock, .Accept { settings: .Some(LineSettings { idle_ms: 1 }), alpns: .None })) is .Err(.Invalid { .. })
+        assert (try Endpoint.answer_knock(b, knock, .Accept { settings: .None, alpns: .Some([]) })) is .Err(.Invalid { .. })
+        Endpoint.answer_knock(b, knock, .Accept { settings: .None, alpns: .Some(["other/1"]) })?
+        assert is_up(a, b, conn, knock)?
+        let (next, other, _) = call(a, b, "other/1")?
+        Endpoint.answer_knock(b, other, yes())?
+        assert Endpoint.next(a, 0)? == .Some(Event.Closed { conn: next, why: .NoProtocol })
+    }
+}
+
+test "in memory only so many wait, and none longer than either end is there" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, asking())?)
+        let (first, one, _) = call(a, b, ALPN)?
+        let (_, two, _) = call(a, b, ALPN)?
+        let third = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(a, 0)? == .Some(Event.Closed { conn: third, why: .Lost { why: "refused" } }) && Endpoint.next(b, 0)? == .None
+        Endpoint.close_conn(first, 0, "")?
+        assert (try Endpoint.answer_knock(b, one, yes())) == .Err(Error.NotOpen) && Endpoint.next(b, 0)? == .None
+        assert Endpoint.counters(a)?.failed == 1
+        Endpoint.close(b)?
+        assert Endpoint.next(a, 0)? is .Some(.Closed { why: .Lost { why }, .. }) && why == "refused"
+        assert (try Endpoint.answer_knock(b, two, yes())) == .Err(Error.NotOpen)
+    }
+}

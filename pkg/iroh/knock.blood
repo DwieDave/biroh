@@ -1,0 +1,79 @@
+/// Callers in memory that wait for `answer_knock`. There is no time here, so none is given up, and one that is ignored hears at once that
+/// nobody answers. After a `Retry` the same caller knocks with the same number; on the network it is a new one with another.
+namespace iroh
+
+/// What a dial asked for. `from` is none through the relay.
+priv struct Ask { alpns: Vec<str>, early: bool, from: Option<std.sys.SocketAddr>, proved: bool = false }
+
+/// `conn`, the accepting side of a dial, waits for its app.
+fn Network.knock(mut n: Network, conn: Conn, move ask: Ask) {
+    let there = n.conns[conn.index()].ends[1]
+    let waiting: u64 = 0
+    for c in n.conns { if c.ends[1] == there && c.ask is .Some(_) { waiting += 1 } }
+    n.conns[conn.index()].ask = .Some(move ask)
+    if waiting >= n.ends[there].max_waiting { n.turn_away(conn, "refused") } else { n.show_knock(conn) }
+}
+
+priv fn Network.show_knock(mut n: Network, conn: Conn) {
+    let .Some(ask) = n.conns[conn.index()].ask.clone() else { return }
+    let peer: Option<EndpointId> = if ask.from == .None { .Some(n.ends[n.conns[conn.index()].ends[0]].addr.id) } else { .None }
+    n.tell(conn, .Knocking { knock: Knock { raw: conn.raw }, from: ask.from, peer, alpns: ask.alpns.clone(), proved: ask.proved })
+}
+
+/// The app has not heard of it, or need not any more.
+priv fn Network.hide_knock(mut n: Network, conn: Conn) {
+    let end = n.conns[conn.index()].ends[1]
+    n.ends[end].events.retain() { e => !(e is .Knocking { knock, .. } && knock.raw == conn.raw) }
+}
+
+priv fn Network.turn_away(mut n: Network, conn: Conn, why: str) {
+    n.conns[conn.index()].ask = .None
+    n.hide_knock(conn)
+    n.tell(conn.other(), .Closed { conn: conn.other(), why: .Lost { why: why.clone() } })
+}
+
+/// Whether `conn` was a dial that waits, which its app gives up.
+fn Network.gives_up(mut n: Network, conn: Conn) -> bool {
+    if conn.side() != 0 || n.conns[conn.index()].ask is .None { return false }
+    n.conns[conn.index()].ask = .None
+    n.conns[conn.index()].given_up = true
+    n.hide_knock(conn.other())
+    true
+}
+
+/// Endpoint `end` closes.
+fn Network.end_knocks(mut n: Network, end: u64) {
+    for i in 0..n.conns.len() {
+        let dial = Conn { raw: i * 2 }
+        if n.conns[i].ends[0] == end { let _ = n.gives_up(dial) }
+        if n.conns[i].ends[1] == end && n.conns[i].ask is .Some(_) { n.turn_away(dial.other(), "refused") }
+    }
+}
+
+fn Network.answer_knock(mut n: Network, at: Binding, knock: Knock, answer: Answer) fails { Error } {
+    let end = n.end(at)?
+    let conn = Conn { raw: knock.raw }
+    let i = conn.index()
+    if conn.side() != 1 || i >= n.conns.len() || n.conns[i].ends[1] != end { fail .NotOpen }
+    let .Some(ask) = n.conns[i].ask.clone() else { fail .NotOpen }
+    match answer {
+        .Accept { settings, alpns } => {
+            let takes = alpns ?? n.ends[end].alpns
+            check_alpns(takes)?
+            if settings is .Some(s) { s.config(takes, 8_940).check()? }
+            n.conns[i].ask = .None
+            n.hide_knock(conn)
+            n.meet(conn.other(), ask.alpns, takes, ask.early)
+        },
+        .Retry => {
+            if ask.from == .None { fail .Invalid { why: "through the relay there is no address to prove" } }
+            if ask.proved { fail .Invalid { why: "it has proved its address already" } }
+            ask.proved = true
+            n.conns[i].ask = .Some(ask)
+            n.hide_knock(conn)
+            n.show_knock(conn)
+        },
+        .Refuse => n.turn_away(conn, "refused"),
+        .Ignore => n.turn_away(conn, "timed out"),
+    }
+}
