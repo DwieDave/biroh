@@ -1,0 +1,428 @@
+/// What iroh 1.7.0 proves of an endpoint in its own tests and ours did not yet. `docs/tests-of-iroh.md` says which test stands for which.
+namespace iroh.live
+
+/// Has `run` use a relay of ours, at the URL it gets, which is gone afterwards. Fails when that does.
+@inline priv fn beside_relay(run: |str| -> Option<()>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Admission } fails { std.NotFound, std.sync.ChannelClosed }
+{
+    let up = std.sync.Channel.new<Up>(1)
+    defer std.sync.Channel.release(move up)
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork { serve(false, up, stop) }
+        defer serving.cancel()
+        defer stop.store(true, .Release)
+        if run("http://${up.recv()?.relay.text()}") is .None { fail std.NotFound {} }
+    }
+}
+
+/// Reachable through the relay at `url` alone, once it is.
+priv fn relay_only(seed: u8, url: str) -> iroh.Binding needs { iroh.Endpoint } fails { iroh.Error, Missing } {
+    let at = bind_as(seed, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) })?
+    let _ = wait_for(at, { e => e is .Address(x) && x.relay != .None })?
+    at
+}
+
+test "nobody dials itself, and a protocol has a name that fits" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let a = on_udp(0x33)?
+        assert (try iroh.Endpoint.connect(a, iroh.Endpoint.address(a)?, NET)) == .Err(.Invalid { why: "connecting to ourselves" })
+        let there = iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?] }
+        for name in ["", std.text.repeat("x", 256)] { assert (try iroh.Endpoint.connect(a, there, name)) is .Err(.Invalid { .. }) }
+    }
+}
+
+priv fn left_through_relay(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    let (a, b) = (relay_only(0x33, url)?, relay_only(0x77, url)?)
+    let (ours, theirs) = joined(a, b)?
+    say(iroh.Endpoint.open_one_way(ours)?, "hello")?
+    let .Some(.OpenedOneWay { stream }) = both(a, b, 5_000, { at, e => at == b && e is .OpenedOneWay { .. } })? else { fail std.NotFound {} }
+    assert hear(a, b, stream, 5, 5_000)? == "hello"
+    iroh.Endpoint.close_conn(theirs, 7, "bye")?
+    assert (try iroh.Endpoint.open(theirs)) == .Err(.NotOpen)
+    assert (try iroh.Endpoint.read(stream, mut std.bytes.Bytes.new(), 10)) == .Err(.NotOpen)
+    assert both(a, b, 5_000, { at, e => at == a && e is .Closed { .. } })? == .Some(.Closed { conn: ours, why: .ByPeer { code: 7, reason: "bye" } })
+    assert (try iroh.Endpoint.open_one_way(ours)) == .Err(.NotOpen)
+}
+
+test "after a goodbye through the relay both sides know whose it was, and can do no more" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try left_through_relay(url) }?
+    }
+}
+
+/// `rounds` times a hundred bytes there and back on one stream.
+priv fn to_and_fro(a: iroh.Binding, b: iroh.Binding, conn: iroh.Conn, rounds: u8) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
+    let ours = iroh.Endpoint.open(conn)?
+    let theirs: Option<iroh.Stream> = .None
+    for i in 0..rounds {
+        let line = std.text.repeat("${i % 10}", 100)
+        say(ours, line)?
+        if theirs is .None {
+            let .Some(.Opened { stream }) = both(a, b, 5_000, { at, e => at == b && e is .Opened { .. } })? else { fail std.NotFound {} }
+            theirs = .Some(stream)
+        }
+        let .Some(there) = theirs else { fail std.NotFound {} }
+        assert hear(a, b, there, 100, 5_000)? == line
+        say(there, line)?
+        assert hear(a, b, ours, 100, 5_000)? == line
+    }
+}
+
+priv fn called_by_five(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    let b = relay_only(0x77, url)?
+    for i in 0..5u8 {
+        let a = relay_only(0x40 + i, url)?
+        let (conn, _) = joined(a, b)?
+        to_and_fro(a, b, conn, 2)?
+        iroh.Endpoint.close_conn(conn, 0, "bye!")?
+        iroh.Endpoint.close(a)?
+    }
+}
+
+test "five callers one after another reach the same endpoint through the relay" {
+    let callers: Vec<iroh.EndpointId> = [id_of(0x77)]
+    for i in 0..5u8 { callers.push(id_of(0x40 + i)) }
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed(callers, .None) } {
+        beside_relay() { url => try called_by_five(url) }?
+    }
+}
+
+priv fn without_a_socket(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    let (a, b) = (relay_only(0x33, url)?, relay_only(0x77, url)?)
+    assert iroh.Endpoint.address(a)?.direct.is_empty() && iroh.Endpoint.address(b)?.direct.is_empty()
+    let (ours, theirs) = joined(a, b)?
+    iroh.Endpoint.trust(theirs)
+    to_and_fro(a, b, ours, 20)?
+    assert both(a, b, 1_500, { _, e => e is .Moved { .. } })? == .None
+    for conn in [ours, theirs] {
+        let ways = iroh.Endpoint.paths(conn)?
+        assert ways.len() == 1 && ways[0].direct == .None && ways[0].in_use
+    }
+    let sums = iroh.Endpoint.counters(a)?
+    assert sums.direct == 0 && sums.sent_direct_bytes == 0 && sums.received_direct_bytes == 0 && sums.sent_relay_bytes > 2_000
+}
+
+test "endpoints without a socket have no address but the relay's, and stay there" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try without_a_socket(url) }?
+    }
+}
+
+priv fn moved_house(one: str, two: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    let (a, b) = (relay_only(0x33, one)?, relay_only(0x77, one)?)
+    let (before, _) = joined(a, b)?
+    to_and_fro(a, b, before, 1)?
+    iroh.Endpoint.close_conn(before, 0, "")?
+    let new = iroh.RelayUrl.parse(two)?.canonical()
+    for at in [a, b] {
+        iroh.Endpoint.set_relay(at, .Some(iroh.Relay { url: two.clone() }))?
+        let _ = wait_for(at, { e => e is .Address(x) && x.relay == .Some(new.clone()) })?
+        assert iroh.Endpoint.address(at)?.relay == .Some(new.clone())
+    }
+    let (after, _) = joined(a, b)?
+    to_and_fro(a, b, after, 1)?
+}
+
+test "endpoints that change to another relay are reached there" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { one => try { beside_relay() { two => try moved_house(one, two) }? } }?
+    }
+}
+
+test "two endpoints that dial each other at the same moment by their ids get both connections" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], own_lookup: true }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        iroh.Endpoint.known(a, iroh.Endpoint.address(b)?, "book")?
+        iroh.Endpoint.known(b, iroh.Endpoint.address(a)?, "book")?
+        let from_a = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77) }, "x")?
+        let from_b = iroh.Endpoint.connect(b, iroh.EndpointAddr { id: id_of(0x33) }, "x")?
+        // What each hears on the connection that the other dialled.
+        let (at_a, at_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for _ in 0..1_000 {
+            for at in [a, b] {
+                match iroh.Endpoint.next(at, 2)? {
+                    .Some(.Connected { conn, incoming: false, .. }) => {
+                        assert conn == (if at == a { from_a } else { from_b })
+                        say(iroh.Endpoint.open(conn)?, if at == a { "from a" } else { "from b" })?
+                    },
+                    .Some(.Readable { stream }) => if at == a { let _ = iroh.Endpoint.read(stream, mut at_a, 100)? } else { let _ = iroh.Endpoint.read(stream, mut at_b, 100)? },
+                    .Some(.Closed { .. }) => fail std.NotFound {},
+                    _ => (),
+                }
+            }
+            if at_a.len() == 6 && at_b.len() == 6 { break }
+        }
+        assert at_a.view_of() == b"from b" && at_b.view_of() == b"from a"
+    }
+}
+
+test "a relay that is dead or says nothing does not hold up a direct dial" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        for port in [1u16, std.sys.Net.local_port(silent)?] {
+            let url = "http://127.0.0.1:$port"
+            let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
+            let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+            let to = iroh.Endpoint.address(b)?
+            assert to.relay == .None && to.direct.len() == 1
+            to.relay = .Some(url)
+            let start = std.perf.now_ns()
+            let conn = iroh.Endpoint.connect(a, to, NET)?
+            assert both(a, b, 5_000, { at, e => at == a && e.is_of(conn) })? is .Some(.Connected { .. })
+            // The relay would be given up after ten.
+            assert std.perf.now_ns() - start < 5 * SECOND
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+        }
+    }
+}
+
+test "why a connection ended is heard though its endpoint is closed at once" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for politely in [true, false] {
+            let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+            let (ours, theirs) = joined(a, b)?
+            iroh.Endpoint.close_conn(ours, 42, "Bye!")?
+            if politely { iroh.Endpoint.close_within(a, 3_000)? } else { iroh.Endpoint.close(a)? }
+            assert wait_for(b, { e => e is .Closed { .. } })? == .Closed { conn: theirs, why: .ByPeer { code: 42, reason: "Bye!" } }
+            iroh.Endpoint.close(b)?
+        }
+    }
+}
+
+priv fn left_unanswered(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing } {
+    let a = relay_only(0x33, url)?
+    let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), ask_first: true })?
+    let _ = wait_for(b, { e => e is .Address(x) && x.relay != .None })?
+    let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    let who = next_knock(a, b)?
+    assert who.peer == .Some(id_of(0x33))
+    iroh.Endpoint.answer_knock(b, who.knock, .Ignore)?
+    // It says its first message again meanwhile.
+    assert both(a, b, 2_500, { _, _ => true })? == .None
+}
+
+test "a caller through the relay that gets no answer hears nothing, and is no second knock" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try left_unanswered(url) }?
+    }
+}
+
+/// Which protocol a dial that offers `offers` gets from an endpoint that accepts `accepts`. Both sides have to say the same.
+priv fn agreed(accepts: Vec<str>, offers: Vec<str>) -> str needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let a = on_udp(0x33)?
+    let b = bind_as(0x77, iroh.Config { alpns: accepts.clone(), listen: [std.sys.SocketAddr.localhost(0)] })?
+    let _ = iroh.Endpoint.connect_with(a, iroh.Endpoint.address(b)?, iroh.Dial { alpns: offers.clone() })?
+    let said: Vec<str> = []
+    for _ in 0..2 { if both(a, b, 5_000, { _, e => e is .Connected { .. } })? is .Some(.Connected { alpn, .. }) { said.push(alpn.clone()) } }
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    if said.len() == 2 && said[0] == said[1] { said[0].clone() } else { fail std.NotFound {} }
+}
+
+test "of several protocols the one that whoever accepts likes best is spoken" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        assert agreed(["alpn/2", "alpn/1"], ["alpn/2", "alpn/1"])? == "alpn/2"
+        assert agreed(["alpn/1"], ["alpn/2", "alpn/1"])? == "alpn/1"
+        assert agreed(["alpn/2", "alpn/1"], ["alpn/1", "alpn/2"])? == "alpn/2"
+        assert agreed(["alpn/2", "alpn/1"], ["alpn/1"])? == "alpn/1"
+    }
+}
+
+test "the first dial to a peer is not much slower than the next" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let a = on_udp(0x33)?
+        let peers: Vec<iroh.Binding> = []
+        for i in 0..32u8 { peers.push(on_udp(0x40 + i)?) }
+        let took: Vec<u64> = []
+        for _ in 0..2 {
+            let start = std.perf.now_ns()
+            for b in peers { iroh.Endpoint.close_conn(joined(a, b)?.0, 0, "done")? }
+            took.push(std.perf.now_ns() - start)
+        }
+        assert took[0] < 20 * took[1]
+    }
+}
+
+test "an endpoint listens where it is told and nowhere else, and not at all where somebody else does" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let a = on_udp(0x33)?
+        let here = iroh.Endpoint.address(a)?.direct
+        assert here.len() == 1 && here[0].port() != 0 && here[0] == std.sys.SocketAddr.localhost(here[0].port())
+        assert iroh.Endpoint.counters(a)? == iroh.Counters {}
+        let taken: Vec<Vec<std.sys.SocketAddr>> = [[here[0]], [std.sys.SocketAddr.localhost(0), here[0]]]
+        for listen in taken {
+            assert (try bind_as(0x77, iroh.Config { alpns: [NET.clone()], listen: listen.clone() })) is .Err(.Io { .. })
+        }
+    }
+}
+
+test "a closed endpoint refuses every call" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+        let there = iroh.Endpoint.address(b)?
+        let (conn, _) = joined(a, b)?
+        let s = iroh.Endpoint.open(conn)?
+        iroh.Endpoint.close(a)?
+        let into = std.bytes.Bytes.new()
+        assert (try iroh.Endpoint.address(a)) == .Err(.NotOpen) && (try iroh.Endpoint.next(a, 60_000)) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.connect(a, there, NET)) == .Err(.NotOpen) && (try iroh.Endpoint.connect_with(a, there, at_once())) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.set_relay(a, .None)) == .Err(.NotOpen) && (try iroh.Endpoint.set_alpns(a, [NET.clone()])) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.set_lookups(a, [])) == .Err(.NotOpen) && (try iroh.Endpoint.set_about(a, .None)) == .Err(.NotOpen) && (try iroh.Endpoint.known(a, there, "x")) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.relays(a)) == .Err(.NotOpen) && (try iroh.Endpoint.report(a)) == .Err(.NotOpen) && (try iroh.Endpoint.counters(a)) == .Err(.NotOpen) && (try iroh.Endpoint.peer(a, there.id)) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.stats(conn)) == .Err(.NotOpen) && (try iroh.Endpoint.paths(conn)) == .Err(.NotOpen) && (try iroh.Endpoint.frames(conn)) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.open(conn)) == .Err(.NotOpen) && (try iroh.Endpoint.open_one_way(conn)) == .Err(.NotOpen) && (try iroh.Endpoint.close_conn(conn, 0, "")) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.write(s, "x")) == .Err(.NotOpen) && (try iroh.Endpoint.read(s, mut into, 1)) == .Err(.NotOpen) && (try iroh.Endpoint.finish(s)) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.send_datagram(conn, "x", false)) == .Err(.NotOpen) && (try iroh.Endpoint.read_datagram(conn, mut into)) == .Err(.NotOpen)
+        assert (try iroh.Endpoint.close(a)) == .Err(.NotOpen) && (try iroh.Endpoint.close_within(a, 1_000)) == .Err(.NotOpen)
+        iroh.Endpoint.trust(conn)
+        iroh.Endpoint.network_changed(a)
+    }
+}
+
+test "whoever waits for a relay is told when the endpoint is closed" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, iroh.wait.Board.Live } {
+        let node = iroh.wait.Node.bind_new(iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1" }) })?
+        scope {
+            let work = fork { node.work()? }
+            defer { let _ = work.join() }
+            defer node.shut()
+            let waits = fork { try node.online() }
+            std.tasks.sleep(std.time.millis(50)) ?? ()
+            node.shut()
+            assert waits.join_ok() == .Err(.Ended)
+        }
+    }
+}
+
+priv fn token_wanted(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing } {
+    let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone(), token: .Some("wrong") }) })?
+    assert wait_for(a, { e => e is .RelayFailed { .. } || e is .Address(_) })? == .RelayFailed { why: "the relay denied access: not admitted to this relay", proxy: .None }
+    assert iroh.Endpoint.address(a)?.relay == .None
+    iroh.Endpoint.set_relay(a, .Some(iroh.Relay { url: url.clone(), token: .Some("secret") }))?
+    assert wait_for(a, { e => e is .Address(_) })? is .Address(x) && x.relay == .Some(iroh.RelayUrl.parse(url)?.canonical())
+}
+
+test "a relay that wants a token says so, and takes whoever brings it later" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([], .Some("secret")) } {
+        beside_relay() { url => try token_wanted(url) }?
+    }
+}
+
+/// Why an endpoint does not get in at a relay that answers its login with `status` and names `version`, or none for "".
+priv fn turned_away(upgrades: bool, version: str) -> str needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError, std.Malformed, std.NotFound } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}" }) })?
+    defer iroh.Endpoint.close(a) ?? ()
+    let guests: Vec<std.os.Fd> = Vec.new_linear()
+    defer std.Vec.drain_with(move guests) { move fd => std.sys.Net.close_quiet(move fd) }
+    let asked = std.bytes.Bytes.new()
+    for _ in 0..500 {
+        if iroh.Endpoint.next(a, 10)? is .Some(e) {
+            if e is .RelayFailed { why, .. } { return why.clone() }
+            if e is .Address(_) { return "it let us in" }
+        }
+        if guests.is_empty_linear() {
+            let came = try std.sys.Net.accept_nonblocking(door)
+            if move came is .Ok(fd) {
+                guests.push_linear(move fd)
+                std.sys.Net.set_nonblocking(guests[0], true)?
+            }
+            continue
+        }
+        let _ = std.sys.Net.recv_upto(guests[0], mut asked, 65_536) catch { std.sys.IoError { .. } => 0 }
+        let text = asked.to_str()?
+        if !text.ends_with("\r\n\r\n") { continue }
+        let key = ""
+        for line in text.lines() { if line.lower().starts_with("sec-websocket-key:") { key = line[18..line.len()].trim() } }
+        asked.clear()
+        let named = if version == "" { "" } else { "Sec-WebSocket-Protocol: $version\r\n" }
+        let answer = std.bytes.Bytes.new()
+        if upgrades { let _ = http.write_websocket_upgrade(mut answer, key, named, b"") } else { answer.push_str("HTTP/1.1 426 Upgrade Required\r\n${named}Content-Length: 0\r\n\r\n") }
+        let _ = std.sys.Net.send(guests[0], answer)?
+    }
+    fail std.NotFound {}
+}
+
+test "a relay that speaks no version of ours is reported, also when it lets us in with another" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        for version in ["iroh-relay-v2", ""] { assert turned_away(false, version)? == "the relay refused the connection (HTTP 426)" }
+        assert turned_away(true, "iroh-relay-v2")? == "the relay refused the connection (HTTP 101)"
+    }
+}
+
+priv fn counted_once(url: str) needs { iroh.Endpoint, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+    let p = on_relay(url, .None, 8)?
+    assert iroh.Endpoint.counters(p.a)?.direct == 0
+    iroh.Endpoint.add_address(p.ours.conn, iroh.Endpoint.address(p.b)?)?
+    assert both(p.a, p.b, 5_000, { at, e => at == p.a && e is .Moved { direct: .Some(_), .. } })? is .Some(_)
+    let sums = iroh.Endpoint.counters(p.a)?
+    assert sums.dialled == 1 && sums.direct == 1 && sums.failed == 0
+}
+
+test "a connection that left the relay counts as one, and as direct" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try counted_once(url) }?
+    }
+}
+
+test "tickets for one peer are still good after a dial to another" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b, other) = (taking(0x33, false)?, taking(0x77, true)?, taking(0x19, true)?)
+        be_known(a, b, iroh.Endpoint.address(b)?)?
+        be_known(a, other, iroh.Endpoint.address(other)?)?
+        iroh.Endpoint.close(other)?
+        let _ = dial_early(a, b, iroh.Endpoint.address(b)?, true)?
+    }
+}
+
+test "a peer that began anew takes nothing early, and hears it all the same" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        be_known(a, b, iroh.Endpoint.address(b)?)?
+        let conn = dial_early(a, b, iroh.Endpoint.address(b)?, true)?
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        iroh.Endpoint.close(b)?
+        let again = taking(0x77, true)?
+        let _ = dial_early(a, again, iroh.Endpoint.address(again)?, false)?
+    }
+}
+
+test "a caller that spoke early and gave up before the answer never counts as connected" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        let conn = iroh.Endpoint.connect_with(a, to, at_once())?
+        say(iroh.Endpoint.open(conn)?, "early")?
+        assert iroh.Endpoint.next(a, 0)? == .None
+        // The peer has not looked yet, so it cannot have answered.
+        iroh.Endpoint.close_conn(conn, 0, "gave up")?
+        assert !told(a, b, 1_500, "")?.any({ x => x.contains("connected") })
+        assert iroh.Endpoint.counters(b)?.accepted == 1
+    }
+}
+
+test "a connection that began early has post-quantum keys too" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        let conn = iroh.Endpoint.connect_with(a, to, at_once())?
+        say(iroh.Endpoint.open(conn)?, "early")?
+        let taken = false
+        for _ in 0..3 {
+            match both(a, b, 5_000, { _, e => e is .Connected { .. } || e is .EarlyOver { .. } })? {
+                .Some(.Connected { post_quantum, .. }) => { assert post_quantum },
+                .Some(.EarlyOver { taken: t, .. }) => taken = t,
+                _ => fail std.NotFound {},
+            }
+        }
+        assert taken
+    }
+}

@@ -1,0 +1,67 @@
+/// What iroh 1.7.0 proves of a relay's frames and paths in its own tests and ours did not yet. `docs/tests-of-iroh.md` says which
+/// test stands for which.
+namespace iroh
+
+/// One message of each kind, from a relay and to one.
+priv fn all_frames() -> Vec<std.bytes.Bytes> fails { Error } {
+    let key = SecretKey.from_bytes([42; 32])
+    defer key.wipe()
+    let id = key.id().to_bytes()
+    let out: Vec<std.bytes.Bytes> = []
+    for kind in 0..12 {
+        let m = std.bytes.Bytes.new()
+        match kind {
+            0 => push_challenge(mut m, [7; 16]),
+            1 => push_login(mut m, key, [7; 16], RelayUrl.parse("https://relay.example")?),
+            2 => push_confirmed(mut m),
+            3 => push_denied(mut m, "not today"),
+            4 => push_gone(mut m, id),
+            5 => push_ping(mut m, [1; 8]),
+            6 => push_pong(mut m, [2; 8]),
+            7 => push_replaced(mut m, true),
+            8 => push_packet(mut m, id, 1, b"hello"),
+            9 => push_packets(mut m, id, 2, 3, b"hello"),
+            10 => m.push_bytes([12, 0, 0, 0, 10, 0, 0, 0, 20]),
+            _ => m.push_bytes([13, 2]),
+        }
+        out.push(m)
+    }
+    out
+}
+
+/// Reads it as everything it could be.
+priv fn read_all_ways(message: [u8], urls: Vec<RelayUrl>) -> bool {
+    let from = try RelayFrame.decode(message)
+    let inside = !(from is .Ok(.Packets { at, .. }) && at > message.len())
+    let to = try ClientFrame.decode(message)
+    // What passes on keeps its length.
+    if to is .Ok(.Packets { .. }) {
+        let passed = message.to_vec()
+        forward(mut passed, [9; 32])
+        if passed.len() != message.len() || (try RelayFrame.decode(passed)) is .Err(_) { return false }
+    }
+    inside && (message.len() == 98 || read_login(message, [7; 16], urls) == .None)
+}
+
+test "a frame that was cut or changed in one byte never traps, and is no login" {
+    let urls: Vec<RelayUrl> = [RelayUrl.parse("https://relay.example")?]
+    for frame in all_frames()? {
+        let whole = frame.view_of().to_vec()
+        for n in 0..=whole.len() { assert read_all_ways(whole[0..n], urls) }
+        for flip in [0x01u8, 0x80, 0xff] {
+            for i in 0..whole.len() {
+                let bad = whole.clone()
+                bad[i] = bad[i] ^ flip
+                assert read_all_ways(bad, urls)
+                assert read_login(bad, [7; 16], urls) == .None
+            }
+        }
+    }
+}
+
+test "the pages of a relay lie below its URL" {
+    for (url, target, probe) in [("https://example.com", "/relay", "/ping"), ("https://example.com/", "/relay", "/ping"), ("https://example.com/prefix/", "/prefix/relay", "/prefix/ping"), ("https://example.com/a/b/", "/a/b/relay", "/a/b/ping")] {
+        let u = RelayUrl.parse(url)?
+        assert u.target() == target && u.probe_target() == probe
+    }
+}
