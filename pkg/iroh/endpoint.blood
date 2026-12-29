@@ -90,6 +90,8 @@ pub struct Lookup {
     pub publish: bool = true
     /// Say its IP addresses as well, and not only its relay.
     pub direct: bool = false
+    /// Say its relay. False only with `direct`: then nothing but IP addresses is said. For any other choice there is `set_published`.
+    pub relay: bool = true
 }
 
 /// Who decides how fast a connection sends. `Cubic`, which iroh uses too, sends more until something is lost. `Bbr` (v3)
@@ -525,6 +527,10 @@ pub shareable service Endpoint {
     /// says that nobody there knows the peer, and what that source said before is forgotten. An app that asks several says so once all have.
     fn known(_at: Binding, _addr: EndpointAddr, _source: str) fails { Error } { fail not_yet() }
     fn set_about(_at: Binding, _about: Option<str>) fails { Error } { fail not_yet() }
+    /// What the lookup server `url` says of us from now on, in this order, instead of what its `Lookup` chooses, also with `publish: false`.
+    /// `.None`: that again. An app that picks its addresses itself answers every `Address` with this; until then the server says what it
+    /// was told last. What is no address of ours is said too, so whoever dials us tries it in vain.
+    fn set_published(_at: Binding, _url: str, _addr: Option<EndpointAddr>) fails { Error } { fail not_yet() }
     fn add_external(_at: Binding, _addr: std.sys.SocketAddr) fails { Error } { fail not_yet() }
     fn remove_external(_at: Binding, _addr: std.sys.SocketAddr) fails { Error } { fail not_yet() }
     /// What is known of the network we are in.
