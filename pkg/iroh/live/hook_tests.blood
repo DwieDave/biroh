@@ -34,11 +34,11 @@ priv fn hex_of(seed: u8) -> str { std.enc.hex_str(id_of(seed).to_bytes()) }
 /// Whether `id` may in, once that is decided. None when that takes three seconds.
 priv fn hook_says(id: iroh.EndpointId) -> Option<bool> needs { Admission, std.sys.Clock, std.tasks.Tasks } {
     let end = std.sys.Clock.now() + 3 * SECOND
-    while Admission.undecided(id, .Some("the client's")) {
+    while Admission.undecided(id, .Some("the client's"), 0) {
         if std.sys.Clock.now() >= end { return .None }
         std.tasks.sleep(std.time.nanos(MILLI)) ?? ()
     }
-    .Some((try Admission.admit(id, .None)).is_ok())
+    .Some((try Admission.admit(id, .None, 0)).is_ok())
 }
 
 /// A waker that nobody listens to.
@@ -82,19 +82,19 @@ test "only a page that says exactly true lets a client in, and it hears nothing 
             let ready: Vec<std.sys.PollEvent> = []
             assert std.sys.Poll.wait(mut poller, mut ready, .Some(0))? == 1 && ready[0].token.raw == 9
             // One that never answers holds up nobody, and is given up after ten seconds.
-            assert Admission.undecided(id_of(13), .None)
+            assert Admission.undecided(id_of(13), .None, 0)
             assert heard.recv()?.contains(hex_of(13))
-            assert hook_says(id_of(1)) == .Some(true) && Admission.undecided(id_of(13), .None)
+            assert hook_says(id_of(1)) == .Some(true) && Admission.undecided(id_of(13), .None, 0)
             Warp.skip(11)
             assert hook_says(id_of(13)) == .Some(false)
             // An answer counts for one login, and not for long.
             let _ = heard.recv()?
-            assert Admission.undecided(id_of(1), .None)
+            assert Admission.undecided(id_of(1), .None, 0)
             let _ = heard.recv()?
-            while Admission.undecided(id_of(1), .None) { std.tasks.sleep(std.time.nanos(MILLI)) ?? () }
+            while Admission.undecided(id_of(1), .None, 0) { std.tasks.sleep(std.time.nanos(MILLI)) ?? () }
             Warp.skip(11)
             let end = std.sys.Clock.now() + 3 * SECOND
-            while !Admission.undecided(id_of(1), .None) && std.sys.Clock.now() < end { std.tasks.sleep(std.time.nanos(MILLI)) ?? () }
+            while !Admission.undecided(id_of(1), .None, 0) && std.sys.Clock.now() < end { std.tasks.sleep(std.time.nanos(MILLI)) ?? () }
             assert heard.recv()?.contains(hex_of(1))
         }
     } }
@@ -109,9 +109,9 @@ test "without somebody who asks nobody gets in, and no more are remembered than 
             let key = iroh.SecretKey.from_bytes(seed)
             let id = key.id()
             key.wipe()
-            assert Admission.undecided(id, .None)
+            assert Admission.undecided(id, .None, 0)
         }
-        assert (try Admission.admit(id_of(1), .Some("t"))) is .Err(_)
+        assert (try Admission.admit(id_of(1), .Some("t"), 0)) is .Err(_)
         assert Hooks.unasked(1_000, 0).len() == 256 && Hooks.unasked(1_000, 0).is_empty()
     }
 }
@@ -126,7 +126,7 @@ test "a hook elsewhere without TLS is refused, and so is what is no URL" {
 
 /// The app's page: says yes to these ids.
 priv layer Guestbook(ids: Vec<str>): Admission {
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } { fail Refused { why: "this is no relay" } }
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } { fail Refused { why: "this is no relay" } }
     fn answer(ask: Ask) -> Option<Reply> {
         if !ask.is_post() || ask.path() != "/may" || ask.header("Authorization") != "Bearer ours" { return .None }
         .Some(Reply { status: "200 OK", json: if ids.contains(ask.header("X-Iroh-Endpoint-Id")) { "true" } else { "false" } })

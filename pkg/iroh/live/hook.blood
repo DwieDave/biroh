@@ -46,8 +46,8 @@ priv fn end_hook(move state: std.sync.Shared<std.sync.Mutex<HookState>>) {
 pub layer Admission.Hook: Admission, Hooks {
     let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState.new())
     defer end_hook(move state)
-    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.waits(id) } }
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+    fn undecided(id: iroh.EndpointId, token: Option<str>, n: u64) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.waits(id) } }
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } {
         if !std.sync.Shared.with_mutex(state, { mut s => s.lets_in(id) }) { fail Refused { why: "not admitted to this relay" } }
     }
     fn unasked(most: u64, now: u64) -> Vec<iroh.EndpointId> { std.sync.Shared.with_mutex(state) { mut s => s.unasked(most, now) } }

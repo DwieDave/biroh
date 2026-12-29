@@ -327,7 +327,7 @@ priv shareable service Tokens {
     fn revoke(token: str);
 }
 
-priv struct Book { tokens: Vec<str>, came_with: Vec<(iroh.EndpointId, str)> }
+priv struct Book { tokens: Vec<str>, came_with: Vec<(u64, str)> }
 
 priv fn shut_book(move state: std.sync.Shared<std.sync.Mutex<Book>>) { std.sync.Shared.release_mutex<Book>(move state) }
 
@@ -336,16 +336,16 @@ priv layer ByTheBook: Tokens, Admission {
     defer shut_book(move state)
     fn allow(token: str) { std.sync.Shared.with_mutex(state) { mut b => b.tokens.push(token.clone()) } }
     fn revoke(token: str) { std.sync.Shared.with_mutex(state) { mut b => b.tokens = b.tokens.filter({ t => t != token }) } }
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } {
         let given = token ?? ""
         let known = std.sync.Shared.with_mutex(state) { mut b =>
             let known = b.tokens.contains(given)
-            if known { b.came_with.push((id, given.clone())) }
+            if known { b.came_with.push((n, given.clone())) }
             known
         }
         if !known { fail Refused { why: "not authorized" } }
     }
-    fn stays(id: iroh.EndpointId) -> bool { std.sync.Shared.with_mutex(state) { mut b => b.came_with.any({ c => c.0 == id && b.tokens.contains(c.1) }) } }
+    fn stays(id: iroh.EndpointId, n: u64) -> bool { std.sync.Shared.with_mutex(state) { mut b => b.came_with.any({ c => c.0 == n && b.tokens.contains(c.1) }) } }
 }
 
 /// One more client, as `seed` with `token`, and whether it got in.
@@ -379,6 +379,46 @@ test "a token counts from when it is given out until it is taken back, and then 
         assert !all[0].over && inside(relay, 1) == 0 && inside(relay, 2) == 1
         assert !comes(mut relay, mut all, 1, "a")?
         assert comes(mut relay, mut all, 3, "b")?
+        // Of one endpoint's connections only those end that came with it, the newest or not.
+        for (first, second) in [("b", "c"), ("c", "b")] {
+            Tokens.allow("c")
+            let k = all.len_linear()
+            assert comes(mut relay, mut all, 4, first)? && comes(mut relay, mut all, 4, second)?
+            Tokens.revoke("c")
+            let (goes, rests) = if first == "c" { (k, k + 1) } else { (k + 1, k) }
+            assert until(mut relay, mut all) { _, all => all[goes].over }?
+            run(mut relay, mut all)?
+            assert !all[rests].over && inside(relay, 4) == 1
+            // Or by its number.
+            relay.disconnect(id_of(4), .Some(0))
+            assert inside(relay, 4) == 1
+            let .Some(i) = relay.guests.view_linear().find_index({ g => g.id == id_of(4).to_bytes() }) else { fail std.NotFound {} }
+            relay.disconnect(id_of(4), .Some(relay.guests[i].n))
+            assert inside(relay, 4) == 0
+        }
+    }
+}
+
+test "with threads, too, a token taken back ends only what came with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, ByTheBook } {
+        let there = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        defer there.release()
+        Tokens.allow("t")
+        Tokens.allow("c")
+        scope {
+            let work = fork { crew_at(2, false, there)? }
+            defer work.cancel()
+            let at = there.recv()?
+            let all = crew_guests(at, false, [0x19])?
+            defer raw_close_all(move all)
+            all.push_linear(raw_at(at, "http://${at.text()}", .Some("c"))?)
+            assert all_until(mut all) { all => all[1].asked }
+            all[1].log_in(0x19, "http://${at.text()}")?
+            assert all_settled(mut all)
+            Tokens.revoke("c")
+            assert all_until(mut all) { all => all[1].over }
+            assert all_settled(mut all) && !all[0].over
+        }
     }
 }
 

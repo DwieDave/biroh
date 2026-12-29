@@ -475,8 +475,8 @@ test "a relay answers what is not a client in plain HTTP" {
 layer Moody: Admission {
     let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer unwarp(move state)
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {}
-    fn stays(id: iroh.EndpointId) -> bool { std.sync.Shared.with_mutex(state) { mut posted => posted == 0 } }
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } {}
+    fn stays(id: iroh.EndpointId, n: u64) -> bool { std.sync.Shared.with_mutex(state) { mut posted => posted == 0 } }
     fn answer(ask: Ask) -> Option<Reply> {
         if ask.path() != "/v1/x" { return .None }
         if ask.body() == std.bytes.of_str("out") { std.sync.Shared.with_mutex(state) { mut posted => posted += 1 } }
@@ -511,7 +511,7 @@ priv struct Present { up: Map<u64, iroh.EndpointId>, came: u64, left: u64, wrong
 layer Attendance: Admission {
     let state: std.sync.Shared<std.sync.Mutex<Present>> = std.sync.Shared.new_mutex<Present>(Present { up: Map.new(), came: 0, left: 0, wrong: 0 })
     defer unwarp_present(move state)
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } { if id == id_of(9) { fail Refused { why: "not you" } } }
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } { if id == id_of(9) { fail Refused { why: "not you" } } }
     fn came(id: iroh.EndpointId, n: u64) {
         std.sync.Shared.with_mutex(state) { mut p =>
             if p.up.contains(n) { p.wrong += 1 }
@@ -568,8 +568,8 @@ test "who admits hears once of every connection that comes, and once that it lef
 layer Asked: Admission {
     let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer unwarp(move state)
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {}
-    fn stays(id: iroh.EndpointId) -> bool {
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } {}
+    fn stays(id: iroh.EndpointId, n: u64) -> bool {
         std.sync.Shared.with_mutex(state) { mut n => n += 1 }
         true
     }
@@ -1062,13 +1062,13 @@ priv struct Mind { word: u64, asked: u64 }
 priv layer Later: Admission, Verdict {
     let state: std.sync.Shared<std.sync.Mutex<Mind>> = std.sync.Shared.new_mutex<Mind>(Mind { word: 1, asked: 0 })
     defer unwarp_later(move state)
-    fn undecided(id: iroh.EndpointId, token: Option<str>) -> bool {
+    fn undecided(id: iroh.EndpointId, token: Option<str>, n: u64) -> bool {
         std.sync.Shared.with_mutex(state) { mut s =>
             if s.word == 0 { s.asked += 1 }
             s.word == 0
         }
     }
-    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+    fn admit(id: iroh.EndpointId, token: Option<str>, n: u64) fails { Refused } {
         let word = std.sync.Shared.with_mutex(state) { mut s => s.word }
         if word != 1 || token != .Some("t") { fail Refused { why: "not you" } }
     }
