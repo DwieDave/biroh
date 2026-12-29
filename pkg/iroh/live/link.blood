@@ -12,6 +12,8 @@ priv const QUIET_NS: u64 = 45 * SECOND
 /// Another endpoint with our key wants the relay as well. Each time it takes our place we wait twice as long, up
 /// to 64 seconds, and start over once we were there undisturbed for longer than that.
 priv const CALM_NS: u64 = 120 * SECOND
+/// So long a relay has to keep us before the pauses between dials start over: as long as the longest of them.
+priv const STEADY_NS: u64 = 30 * SECOND
 /// So many times 65,536 bytes are read from a relay in one turn. All of it is held until QUIC gets it at the end of the turn.
 priv const READS: u64 = 4
 /// Bytes queued for the relay before packets are dropped. QUIC sends them again.
@@ -54,7 +56,7 @@ priv linear struct Link {
     /// When to dial again, or when to give up on the current try.
     due: u64,
     heard: u64,
-    /// Rounds that failed since it last worked. A round goes through every address of the relay's name.
+    /// Rounds that failed since it last held for a while. A round goes through every address of the relay's name.
     fails: u64,
     /// Why it failed last, until it is up again.
     why: str,
@@ -242,6 +244,8 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
         // Nobody there: the other addresses first. Somebody who answered and then failed us is the relay,
         // and what went wrong is worth telling.
         let absent = l.stage != .Upgrading && l.stage != .Ready
+        // Letting us in is not enough: one that hangs up right after would be dialled every second for good.
+        if l.stage == .Ready && now >= l.since + STEADY_NS { l.fails = 0 }
         l.hang_up(mut poller)
         if absent && l.turn + 1 < l.homes.len() {
             l.turn += 1
@@ -450,14 +454,13 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
     }
 }
 
-priv fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes: Vec<Note>) needs { std.sys.Random } fails { Broken } {
+fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes: Vec<Note>) needs { std.sys.Random } fails { Broken } {
     let frame = iroh.RelayFrame.decode(message) catch { std.Malformed { .. } => fail Broken { why: "the relay sent nonsense" } }
     let answer = std.bytes.Bytes.new()
     match frame {
         .Challenge(challenge) => if l.stage == .Upgrading { iroh.push_login(mut answer, key, challenge, l.url) },
         .Confirmed => if l.stage == .Upgrading {
             l.stage = .Ready
-            l.fails = 0
             l.since = l.heard
             notes.push(.Up)
         },
