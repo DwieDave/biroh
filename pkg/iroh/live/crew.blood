@@ -6,12 +6,25 @@
 /// They share two things. A `Room` says which connections an id has, a `Desk` holds what waits for one worker's clients. Each has a
 /// lock. Whoever needs both takes the room first and then the desk, and nobody ever holds two rooms or two desks, so
 /// they cannot wait for each other in a circle. Nothing that can take long is done while one is held.
+///
+/// A worker has its own clients locked while it works and not while it waits. So whoever has a single small packet for a client of
+/// one that sleeps sends it itself: waking the other would take longer. For that it only ever tries the lock.
 namespace iroh.live
 
 /// So many, by an id's first byte, so that few wait for the same one.
 priv const ROOMS: u64 = 64
 priv const WAKE: u64 = 0
 priv const IDLE_NS: u64 = SECOND
+/// Up to this a packet is sent for a worker that sleeps. More is worth its waking, as the two work side by side then.
+priv const SMALL: u64 = 1_500
+/// So many packets a worker sends for others in one round. With more to do they are woken, or many clients that each say little
+/// would have it do everybody's work.
+const HELP: u64 = 4
+/// While a client's socket takes more and only its worker is late, so many times `RelayServerConfig.queue` may wait for it: a
+/// worker that does not run for some milliseconds would otherwise cost a fast sender whole bursts.
+const LATE: u64 = 8
+/// As long as less than so many times `queue` waits for all clients of its worker. So nobody has the relay hold more by not reading.
+const LATE_IN_ALL: u64 = 64
 
 /// A connection that is logged in: whose client it is, and its token there.
 @derive(Copy, Eq, Hash)
@@ -27,7 +40,11 @@ struct Tray {
     out: u64
     /// Is in `Desk.fresh`.
     fresh: bool
+    /// Its socket took no more when its worker last wrote.
+    full: bool = false
 }
+
+priv fn Tray.waiting(t: Tray) -> u64 { t.tx.len() + t.out }
 
 /// What a worker has to do, from another thread.
 enum Order {
@@ -42,6 +59,8 @@ struct Desk {
     /// Those with something new.
     fresh: Vec<u64>
     orders: Vec<Order>
+    /// What waits in all trays, and what the worker has taken from them and not sent yet.
+    waiting: u64 = 0
     /// Its worker waits at the poller, or is about to.
     asleep: bool
 }
@@ -58,22 +77,24 @@ struct Hall {
     inside: std.sync.Atomic<u64>,
     /// These and those that lost it and are not closed yet.
     bodies: std.sync.Atomic<u64>,
-    /// Goes up when `Admission` may have changed its mind.
-    look: std.sync.Atomic<u64>,
     over: std.sync.Atomic<bool>,
     /// Why a worker could not go on.
     why: std.sync.Mutex<Option<iroh.Error>>,
 }
 
-priv linear struct Worker {
+linear struct Worker {
     k: u64,
-    poller: std.sys.Poller,
     guests: Vec<Guest>,
     at: Map<u64, u64>,
     tick: u64,
-    look: u64,
     /// Orders for clients that have a tray and are not here yet.
     late: Vec<Order>,
+    /// Whether the client it listens to has sent a packet in this round.
+    said: bool,
+    /// Has a packet, and its worker sleeps and is not woken yet.
+    held: Option<Seat>,
+    /// How many it has sent for others in this round.
+    helped: u64,
 }
 
 /// Serves with `threads` threads beside this one, 64 at most, until its task scope is cancelled. Then all of them have ended, and
@@ -88,18 +109,24 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     let threads = std.num.min(std.num.min(threads, 64), limit - 2)
     let crew: Vec<std.sync.Mutex<Worker>> = Vec.new_linear()
     defer std.Vec.drain_with(move crew) { move w => std.sync.Mutex.into_inner(move w).close() }
+    let pollers: Vec<std.sync.Mutex<std.sys.Poller>> = Vec.new_linear()
+    defer std.Vec.drain_with(move pollers) { move p =>
+        let poller = std.sync.Mutex.into_inner(move p)
+        std.sys.Poll.close(mut poller) ?? ()
+    }
     let h = Hall.new(threads, s.queue, s.max_clients)?
     defer h.close()
     for k in 0..threads {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
-        crew.push_linear(std.sync.Mutex.new(Worker { k, poller: move poller, guests: Vec.new_linear(), at: Map.new(), tick: 0, look: 0, late: [] }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0 }))
+        pollers.push_linear(std.sync.Mutex.new(move poller))
         match move made { .Ok(w) => h.wakers.push_linear(move w), .Err(e) => fail io(e) }
     }
     s.crewed = true
     defer { s.crewed = false }
     scope {
-        let work = fork { std.tasks.parallel_for(threads) { k => crew[k].with { mut w => w.work(h) } } }
+        let work = fork { std.tasks.parallel_for(threads) { k => pollers[k].with { mut p => work_shift(mut p, crew, k, h) } } }
         let ended = try s.mind(h)
         h.stop()
         work.join_ok()
@@ -112,18 +139,12 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
 priv fn RelayServer.mind(mut s: RelayServer, h: Hall)
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
 {
-    let pages = s.pages
     while !h.over.load(.Acquire) && !std.tasks.scope_cancelled() {
         if (try s.step(IDLE_NS / MILLI)) is .Err(e) {
             if std.tasks.scope_cancelled() { return }
             fail e
         }
         for n in std.mem.replace(mut s.moving, []) { if s.at.lookup(n) is .Some(i) { s.hand_over(i, h) } }
-        if s.pages != pages {
-            pages = s.pages
-            let _ = h.look.fetch_add(1, .AcqRel)
-            h.wake_all()
-        }
     }
 }
 
@@ -160,7 +181,7 @@ fn Hall.new(threads: u64, queue: u64, max_clients: u64) -> Hall needs { std.sys.
     }
     Hall {
         rooms: move rooms, desks: move desks, newcomers: move newcomers, wakers: Vec.new_linear(), queue, max_clients,
-        inside: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), look: std.sync.Atomic.new(0u64), over: std.sync.Atomic.new(false),
+        inside: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), over: std.sync.Atomic.new(false),
         why: std.sync.Mutex.new<Option<iroh.Error>>(.None),
     }
 }
@@ -195,22 +216,29 @@ fn Hall.newest(h: Hall, id: [u8; 32]) -> Option<Seat> {
 }
 
 /// Lays a frame into a client's tray, unless too much waits there already or it has left.
-fn Hall.post(h: Hall, to: Seat, opcode: u8, payload: [u8]) {
-    let wake = h.desks[to.worker].with { mut d =>
+fn Hall.post(h: Hall, to: Seat, opcode: u8, payload: [u8]) { if h.lay(to, opcode, payload, false) { h.wakers[to.worker].wake() } }
+
+/// The same. True: its worker sleeps, and whoever asked has to wake it, or with `held` to send the frame.
+priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> bool {
+    h.desks[to.worker].with { mut d =>
         let first = false
         if d.trays.index_of_opt(to.n) is .Some(k) {
+            let late = d.waiting < LATE_IN_ALL * h.queue
+            let more: u64 = 0
             d.trays.with_value_mut(k) { mut t =>
-                if t.tx.len() + t.out + payload.len() <= h.queue {
+                let had = t.waiting()
+                if had + payload.len() <= if late && !t.full { LATE * h.queue } else { h.queue } {
                     http.ws_encode_frame_into(mut t.tx, true, opcode, payload, .None)
+                    more = t.waiting() - had
                     first = !t.fresh
                     t.fresh = true
                 }
             }
+            d.waiting += more
         }
         if first { d.fresh.push(to.n) }
-        first && std.mem.replace(mut d.asleep, false)
+        if held { first && d.asleep } else { first && std.mem.replace(mut d.asleep, false) }
     }
-    if wake { h.wakers[to.worker].wake() }
 }
 
 priv fn Hall.order(h: Hall, worker: u64, move order: Order) {
@@ -265,7 +293,7 @@ fn Hall.enter(h: Hall, id: [u8; 32], n: u64) -> Option<Seat> {
 /// A client has left. `told` are those it sent packets to.
 fn Hall.leave(h: Hall, id: [u8; 32], seat: Seat, told: Set<Seat>) {
     // From here on nothing is laid down for it, though somebody may still have its seat in hand.
-    h.desks[seat.worker].with { mut d => let _ = d.trays.remove(seat.n) }
+    h.desks[seat.worker].with { mut d => if d.trays.remove(seat.n) is .Some(t) { d.waiting -= t.waiting() } }
     h.rooms[h.room(id)].with { mut r =>
         let all = r.who.get_cloned(key_of(id)) ?? []
         let left = all.filter { x => x != seat }
@@ -294,72 +322,124 @@ priv fn Hall.pass_on(h: Hall, left: Vec<Seat>, id: [u8; 32], told: Set<Seat>) {
     for peer in told.items_view() { h.post(peer, http.WS_OPCODE_BINARY, message.view_of()) }
 }
 
-priv fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
-    let Worker { poller, guests, .. } = move w
+fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net } {
+    let Worker { guests, .. } = move w
     std.Vec.drain_with(move guests) { move g => let_go(move g) }
-    std.sys.Poll.close(mut poller) ?? ()
 }
 
-priv fn Worker.work(mut w: Worker, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } {
-    if (try w.serve(h)) is .Err(e) && !std.tasks.scope_cancelled() {
+priv fn work_shift(mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, k: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } {
+    if (try take_turns(mut poller, crew, k, h)) is .Err(e) && !std.tasks.scope_cancelled() {
         h.why.with { mut why => why = .Some(e.clone()) }
         h.stop()
     }
 }
 
-priv fn Worker.serve(mut w: Worker, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } fails { iroh.Error } {
+priv fn take_turns(mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, k: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } fails { iroh.Error } {
     while !h.over.load(.Acquire) {
-        let orders = std.mem.replace(mut w.late, [])
-        let idle = h.desks[w.k].with { mut d =>
-            std.Vec.drain_with(std.mem.replace(mut d.orders, [])) { move o => orders.push(move o) }
-            d.asleep = d.fresh.is_empty()
-            d.asleep
-        }
         let busy: Vec<u64> = []
-        while h.newcomers[w.k].try_recv() is .Ok(g) { w.sit_down(move g, h, mut busy) }
-        for o in orders { w.follow(o, h) }
+        let idle = crew[k].with { mut w => w.begin(mut poller, h, mut busy) }
         let ready: Vec<std.sys.PollEvent> = []
-        let _ = std.sys.Poll.wait(mut w.poller, mut ready, .Some(if idle && busy.is_empty() { IDLE_NS } else { 0 })) catch { e => fail io(e) }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(if idle && busy.is_empty() { IDLE_NS } else { 0 })) catch { e => fail io(e) }
         // Until it sleeps again nobody has to wake it: `flush` comes, and before the next wait it looks at its desk.
-        if idle { h.desks[w.k].with { mut d => d.asleep = false } }
-        let now = std.sys.Clock.now()
-        for event in ready {
-            if event.token.raw != WAKE && w.at.lookup(event.token.raw) is .Some(i) {
-                busy.push(event.token.raw)
-                w.hear(i, now, h)
+        if idle { h.desks[k].with { mut d => d.asleep = false } }
+        crew[k].with { mut w => w.go_round(mut poller, crew, ready, h, mut busy) }
+    }
+}
+
+/// What others had for it. True: it may sleep.
+fn Worker.begin(mut w: Worker, mut poller: std.sys.Poller, h: Hall, mut busy: Vec<u64>) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    let orders = std.mem.replace(mut w.late, [])
+    let idle = h.desks[w.k].with { mut d =>
+        std.Vec.drain_with(std.mem.replace(mut d.orders, [])) { move o => orders.push(move o) }
+        d.asleep = d.fresh.is_empty()
+        d.asleep
+    }
+    while h.newcomers[w.k].try_recv() is .Ok(g) { w.sit_down(move g, mut poller, h, mut busy) }
+    for o in orders { w.follow(o, mut poller, h) }
+    idle
+}
+
+fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, ready: Vec<std.sys.PollEvent>, h: Hall, mut busy: Vec<u64>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission }
+{
+    let now = std.sys.Clock.now()
+    w.helped = 0
+    for event in ready {
+        if event.token.raw != WAKE && w.at.lookup(event.token.raw) is .Some(i) {
+            busy.push(event.token.raw)
+            w.hear(i, now, mut poller, h)
+            if std.mem.replace(mut w.held, .None) is .Some(seat) {
+                w.helped += 1
+                if !((crew[seat.worker].try_with { mut other => other.send_for(seat.n, h) }) ?? false) { h.wakers[seat.worker].wake() }
             }
         }
-        let look = h.look.load(.Acquire)
-        if now >= w.tick || look != w.look {
-            w.tick = now + SECOND
-            w.look = look
-            w.look_after(now, h)
-        }
-        w.flush(mut busy, h)
     }
+    if now >= w.tick {
+        w.tick = now + SECOND
+        w.look_after(now, mut poller, h)
+    }
+    w.flush(mut busy, mut poller, h)
+}
+
+/// Another thread does this, while `w` sleeps: sends what lies in the tray of `n`. False: `w` has to wake and see to it.
+priv fn Worker.send_for(mut w: Worker, n: u64, h: Hall) -> bool needs { bquic.native.Native, std.sys.Net } {
+    let .Some(i) = w.at.lookup(n) else { return false }
+    if w.guests[i].waiting() > 0 { return false }
+    h.desks[w.k].with { mut d =>
+        d.fresh.retain { x => x != n }
+        if d.trays.index_of_opt(n) is .Some(k) {
+            let (had, has): (u64, u64) = (0, 0)
+            d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
+                t.fresh = false
+                w.guests[i].tx = std.mem.replace(mut t.tx, std.bytes.Bytes.new())
+                t.out = w.guests[i].waiting()
+                has = t.waiting()
+            }
+            d.waiting = d.waiting - had + has
+        }
+    }
+    let done = !w.guests[i].give_out() && w.guests[i].waiting() == 0
+    h.desks[w.k].with { mut d =>
+        if d.trays.index_of_opt(n) is .Some(k) {
+            let again = false
+            let (had, has): (u64, u64) = (0, 0)
+            d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
+                t.out = w.guests[i].waiting()
+                has = t.waiting()
+                again = !done && !t.fresh
+                if again { t.fresh = true }
+            }
+            d.waiting = d.waiting - had + has
+            if again { d.fresh.push(n) }
+        }
+    }
+    done
 }
 
 priv fn Worker.seat(w: Worker, i: u64) -> Seat { Seat { worker: w.k, n: w.guests[i].n } }
 
-priv fn Worker.sit_down(mut w: Worker, move g: Guest, h: Hall, mut busy: Vec<u64>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn Worker.sit_down(mut w: Worker, move g: Guest, mut poller: std.sys.Poller, h: Hall, mut busy: Vec<u64>) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let n = g.n
-    let known = (try std.sys.Poll.register_fd(mut w.poller, g.fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))).is_ok()
+    let known = (try std.sys.Poll.register_fd(mut poller, g.fd.borrow(), std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))).is_ok()
     w.at.insert(n, w.guests.len_linear())
     w.guests.push_linear(move g)
     let i = w.guests.len_linear() - 1
     // It may have said more than its login.
-    if !known || (try w.obey(i, h)) is .Err(_) { w.part(i, h) } else { busy.push(n) }
+    if !known || (try w.obey(i, h)) is .Err(_) { w.part(i, mut poller, h) } else { busy.push(n) }
+    if std.mem.replace(mut w.held, .None) is .Some(seat) { h.wakers[seat.worker].wake() }
 }
 
-priv fn Worker.part(mut w: Worker, i: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn Worker.part(mut w: Worker, i: u64, mut poller: std.sys.Poller, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let (seat, id) = (w.seat(i), w.guests[i].id)
     let told = std.mem.replace(mut w.guests[i].seats, Set.new())
-    let g = lift(mut w.poller, mut w.guests, mut w.at, i) catch { std.NotFound {} => { return } }
+    let g = lift(mut poller, mut w.guests, mut w.at, i) catch { std.NotFound {} => { return } }
     let_go(move g)
     h.leave(id, seat, told)
 }
 
-priv fn Worker.follow(mut w: Worker, order: Order, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn Worker.follow(mut w: Worker, order: Order, mut poller: std.sys.Poller, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let n = match order { .End { n } => n, .Inherit { n, .. } => n }
     let here = w.at.lookup(n)
     if here is .None && h.desks[w.k].with({ mut d => d.trays.contains(n) }) {
@@ -367,7 +447,7 @@ priv fn Worker.follow(mut w: Worker, order: Order, h: Hall) needs { bquic.native
         return
     }
     match order {
-        .End { .. } => { if here is .Some(i) { w.part(i, h) } },
+        .End { .. } => { if here is .Some(i) { w.part(i, mut poller, h) } },
         .Inherit { id, told, .. } => {
             if here is .Some(i) { for peer in told.items_view() { let _ = w.guests[i].seats.insert(peer) } }
             // It has left as well.
@@ -377,15 +457,16 @@ priv fn Worker.follow(mut w: Worker, order: Order, h: Hall) needs { bquic.native
 }
 
 /// Reads what this client said, and does it.
-priv fn Worker.hear(mut w: Worker, i: u64, now: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn Worker.hear(mut w: Worker, i: u64, now: u64, mut poller: std.sys.Poller, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let (came, over) = w.guests[i].take_in()
     if came > 0 { w.guests[i].heard = now }
-    if over || (try w.obey(i, h)) is .Err(_) { w.part(i, h) }
+    if over || (try w.obey(i, h)) is .Err(_) { w.part(i, mut poller, h) }
 }
 
 priv fn Worker.obey(mut w: Worker, i: u64, h: Hall) fails { Over } {
     let at = 0
     let me = w.seat(i)
+    w.said = false
     loop {
         match w.guests[i].next_said(mut at)? {
             .None => { break },
@@ -402,7 +483,11 @@ priv fn Worker.take_message(mut w: Worker, i: u64, move message: Vec<u8>, h: Hal
             let .Some(peer) = h.newest(to) else { return }
             if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, w.guests[i].id)
-            h.post(peer, http.WS_OPCODE_BINARY, message)
+            let alone = !w.said && w.helped < HELP && message.len() <= SMALL
+            w.said = true
+            // It is not the only one, so its worker is worth waking.
+            if std.mem.replace(mut w.held, .None) is .Some(seat) { h.wakers[seat.worker].wake() }
+            if h.lay(peer, http.WS_OPCODE_BINARY, message, alone) { if alone { w.held = .Some(peer) } else { h.wakers[peer.worker].wake() } }
             let _ = w.guests[i].seats.insert(peer)
         },
         .Ping(ping) => {
@@ -415,14 +500,14 @@ priv fn Worker.take_message(mut w: Worker, i: u64, move message: Vec<u8>, h: Hal
 }
 
 /// Who fell silent, who has to go, and pings.
-priv fn Worker.look_after(mut w: Worker, now: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
+priv fn Worker.look_after(mut w: Worker, now: u64, mut poller: std.sys.Poller, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, Admission } {
     let ping = std.bytes.Bytes.new()
     iroh.push_ping(mut ping, [0u8; 8])
     let i = 0
     while i < w.guests.len_linear() {
         if now >= w.guests[i].heard + LOST_NS || !(w.guests[i].who is .Some(id) && Admission.stays(id)) {
             // Another one takes its place.
-            w.part(i, h)
+            w.part(i, mut poller, h)
             continue
         }
         if now >= w.guests[i].heard + ASK_NS && w.guests[i].asked <= w.guests[i].heard {
@@ -434,39 +519,48 @@ priv fn Worker.look_after(mut w: Worker, now: u64, h: Hall) needs { bquic.native
 }
 
 /// Sends what lies in the trays of `who` and of those with something new, as far as their sockets take it.
-priv fn Worker.flush(mut w: Worker, mut who: Vec<u64>, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn Worker.flush(mut w: Worker, mut who: Vec<u64>, mut poller: std.sys.Poller, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
     h.desks[w.k].with { mut d =>
         for n in std.mem.replace(mut d.fresh, []) { who.push(n) }
         for n in who {
             let .Some(k) = d.trays.index_of_opt(n) else { continue }
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.fresh = false
                 if w.at.lookup(n) is .Some(i) && w.guests[i].tx.is_empty() {
                     w.guests[i].tx = std.mem.replace(mut t.tx, std.bytes.Bytes.new())
                     t.out = w.guests[i].waiting()
                 }
+                has = t.waiting()
             }
+            d.waiting = d.waiting - had + has
         }
     }
     if who.is_empty() { return }
     let gone: Vec<u64> = []
     for n in who {
         let .Some(i) = w.at.lookup(n) else { continue }
-        if w.guests[i].give_out() || !w.guests[i].wait_for_room(mut w.poller) { gone.push(n) }
+        if w.guests[i].give_out() || !w.guests[i].wait_for_room(mut poller) { gone.push(n) }
     }
     h.desks[w.k].with { mut d =>
         for n in who {
             let .Some(i) = w.at.lookup(n) else { continue }
             let .Some(k) = d.trays.index_of_opt(n) else { continue }
             let again = false
+            let (had, has): (u64, u64) = (0, 0)
             d.trays.with_value_mut(k) { mut t =>
+                had = t.waiting()
                 t.out = w.guests[i].waiting()
+                has = t.waiting()
+                t.full = w.guests[i].wants_room
                 // It came while the rest before it was still here.
                 again = !t.tx.is_empty() && w.guests[i].tx.is_empty() && !t.fresh
                 if again { t.fresh = true }
             }
+            d.waiting = d.waiting - had + has
             if again { d.fresh.push(n) }
         }
     }
-    for n in gone { if w.at.lookup(n) is .Some(i) { w.part(i, h) } }
+    for n in gone { if w.at.lookup(n) is .Some(i) { w.part(i, mut poller, h) } }
 }

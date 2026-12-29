@@ -97,7 +97,7 @@ priv fn relay_then_direct(url: str, paths: u64) needs { std.sys.Host, bquic.nati
 
 /// True as for `dial` with the Rust peer.
 priv fn iroh_moves() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     provide { Plug } { provide { CutNet } { provide { Live } {
         let child = spawn(path, ["serve", "--relay", "--udp"])?
         defer child.abort()
@@ -145,7 +145,7 @@ priv fn direct_then_relay(url: str) needs { std.sys.Host, bquic.native.Native, s
 /// Like `iroh_moves`, with a Rust peer of which only the relay is known. Its address comes over QUIC, and the relay carries all while
 /// UDP is cut.
 priv fn iroh_is_found() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     provide { Plug } { provide { CutNet } { provide { Live } {
         let child = spawn(path, ["serve", "--relay", "--udp"])?
         defer child.abort()
@@ -177,7 +177,7 @@ priv fn iroh_is_found() -> bool needs { std.sys.Host, bquic.native.Native, std.t
 /// A Rust peer dials us over the relay, and no direct path comes though we trust it. As long as the tests wait for one, the connection
 /// stays on the relay, and carries both ways afterwards.
 priv fn stays_on_the_relay() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     provide { Plug } { provide { CutNet } { provide { Live } {
         let host = spawn(path, ["serve", "--relay"])?
         defer host.abort()
@@ -202,14 +202,17 @@ priv fn stays_on_the_relay() -> bool needs { std.sys.Host, bquic.native.Native, 
     } } }
 }
 
+@tag("iroh")
 test "a connection from iroh that finds no direct path once we trust it carries both ways over the relay" {
     provide { std.sys.Host, bquic.native.Native } { assert stays_on_the_relay()? }
 }
 
+@tag("iroh")
 test "a connection to iroh finds the direct path by itself, goes back to the relay when it is cut, and finds it again" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_is_found()? }
 }
 
+@tag("iroh")
 test "a connection to iroh that began on the relay moves to the address it was dialled at" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_moves()? }
 }
@@ -295,7 +298,7 @@ test "endpoints on two relays reach each other, each on the other's" {
 
 /// True as for `dial` with the Rust peer.
 priv fn iroh_across() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     let near = spawn(path, ["serve", "--relay"])?
     defer near.abort()
     let far = spawn(path, ["serve", "--relay"])?
@@ -316,6 +319,7 @@ priv fn iroh_across() -> bool needs { std.sys.Host, bquic.native.Native, std.tes
     said(mut far, mut theirs, "closed")?.contains("bye")
 }
 
+@tag("iroh")
 test "reaches an iroh endpoint on a relay that is not ours" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_across()? }
 }

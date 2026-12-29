@@ -726,6 +726,143 @@ priv fn meet(mut a: End, mut b: End) needs { bquic.native.Native, std.sys.Net, s
     }
 }
 
+/// Counts the packets to ports from 20,000 to 29,999, where nobody of ours is, and lets none of them go.
+priv shareable service Strangers {
+    fn takes(to: std.sys.SocketAddr) -> bool;
+    fn count() -> u64;
+}
+
+priv fn drop_strays(move all: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex<u64>(move all) }
+
+priv layer Counted: Strangers {
+    let all: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer drop_strays(move all)
+    fn takes(to: std.sys.SocketAddr) -> bool {
+        if to.port() / 10_000 != 2 { return false }
+        std.sync.Shared.with_mutex(all) { mut n => n += 1 }
+        true
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex(all) { mut n => n } }
+}
+
+priv layer StrayNet: std.sys.Net needs { std.sys.Net, Strangers } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { if Strangers.takes(addr) { bytes.len() } else { std.sys.Net.send_to(fd, addr, bytes)? } }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// Connects them, and goes on until the round trip that `meet` saw is forgotten: it is some 25 ms now, so `a` looks for a better path.
+priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    for _ in 0..40 {
+        a.lines[0].quic.send_datagram(b"x") ?? ()
+        alone(mut a, 25, mut count)?
+        alone(mut b, 1, mut count)?
+    }
+}
+
+/// `b` takes back an address and names another, `times` times, some 25 ms apart. When `a` may look next after its last round.
+priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+{
+    let count: u64 = 50
+    far_apart(mut a, mut b, mut count)?
+    for k in 0..times {
+        if k > 0 { b.lines[0].quic.remove_address(std.sys.SocketAddr.localhost((20_000 + k - 1).to_u16())) }
+        b.lines[0].quic.add_address(std.sys.SocketAddr.localhost((20_000 + k).to_u16()))?
+        alone(mut b, 1, mut count)?
+        alone(mut a, 25, mut count)?
+    }
+    // The last one stays, and is asked in the round under way.
+    for _ in 0..100 {
+        if Strangers.count() > 0 { break }
+        alone(mut a, 25, mut count)?
+    }
+    let begun = a.lines[0].punch.begun ?? 0
+    a.next_look(0) - begun
+}
+
+test "a peer that names ever more addresses makes us send no faster" {
+    // As many as a peer with many addresses has, and more than that.
+    for (times, wait) in [(40u64, LEAST_NS), (100, LOOK_NS)] {
+        provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+            let (a, b) = two_here()?
+            let got: Option<u64> = try renamed(mut a, mut b, times)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            assert got == .Some(wait)
+            // Five rounds at once, and what the last one asks while it goes on.
+            assert Strangers.count() > 0 && Strangers.count() <= 20
+        }
+    }
+}
+
+/// Whether `a` asks an address of `b`'s as soon as it hears of it, though its round has long been under way.
+priv fn asked_at_once(mut a: End, mut b: End) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+{
+    let count: u64 = 50
+    far_apart(mut a, mut b, mut count)?
+    // What else makes us look, as a path that has just opened, leaves the early rounds to addresses.
+    for _ in 0..EARLY_MOST + 1 {
+        a.lines[0].punch.at = 0
+        alone(mut a, 1, mut count)?
+    }
+    let under_way = a.lines[0].punch.begun is .Some(_) && Strangers.count() == 0
+    b.lines[0].quic.add_address(std.sys.SocketAddr.localhost(20_000))?
+    alone(mut b, 1, mut count)?
+    for _ in 0..3 { alone(mut a, 5, mut count)? }
+    under_way && Strangers.count() > 0
+}
+
+test "an address that a peer names late is asked at once" {
+    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        let (a, b) = two_here()?
+        let got: Option<bool> = try asked_at_once(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert got == .Some(true)
+    }
+}
+
+/// `e`'s peer, which has no other way than the relay, makes a new offer every 10 ms for `ms`, always with eight other addresses.
+/// How many packets went to those.
+priv fn offered(mut e: End, ms: u64) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Strangers } {
+    let (now, before) = (std.sys.Clock.now(), Strangers.count())
+    e.lines[0].punch.trusted = true
+    for k in 0..ms / 10 {
+        let addrs: Vec<std.sys.SocketAddr> = []
+        for j in 0..8u64 { addrs.push(std.sys.SocketAddr.localhost((20_000 + k * 8 + j).to_u16())) }
+        e.lines[0].route = .Relayed
+        let _ = take_offer(mut e, 0, iroh.Offer { key: e.lines[0].punch.key, addrs }.encode().view_of(), now + k * 10_000_000)
+        punch_tick(mut e, 0, now + k * 10_000_000)
+    }
+    Strangers.count() - before
+}
+
+test "a peer that makes one offer after another makes us send no faster" {
+    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        let config = iroh.Config { alpns: ["x"], max_paths: 1, listen: [std.sys.SocketAddr.localhost(0)] }
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        let a = end_bind(k1, config, 1)?
+        let b = end_bind(k2, config, 2) catch { x => {
+            end_close(move a, std.sys.Clock.now())
+            fail x
+        } }
+        let met = try meet(mut a, mut b)
+        let sent: Vec<u64> = []
+        // Who dialled, and who was called. One attempt is five rounds, and the next begins 5 s after it.
+        if met.is_ok() { sent = [offered(mut a, 3_000), offered(mut b, 6_500)] }
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert sent == [40, 80]
+    }
+}
+
 /// Moves `a`'s connection between its two sockets `times` times, with something said both ways on each path. How many ids
 /// each side had by then, 0 when something did not arrive.
 priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
@@ -911,6 +1048,329 @@ test "packets grow to what both ends allow and no further" {
         for (from, to) in [(1_200u64, 1_200u64), (1_452, 8_940), (8_940, 1_452), (8_940, 8_940)] { assert longest_with(from, to)? == std.num.min(from, to) }
         provide { Live } {
             for bad in [1_199u64, 8_941] { assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], max_packet: bad })) is .Err(.Invalid { .. }) }
+        }
+    }
+}
+
+/// Takes away what waits for `e`, and says how many packets that were.
+priv fn lose(mut e: End) -> u64 needs { std.sys.Net } {
+    let (buf, n) = (std.bytes.Bytes.new(), 0u64)
+    for s in e.socks.view_linear() { while (try std.sys.Net.recv_from(s.fd, mut buf, 65_536)) is .Ok(_) { n += 1 } }
+    for o in e.owns.view_linear() { for fd in o.fd.view_linear() { while (try std.sys.Net.recv_from(fd, mut buf, 65_536)) is .Ok(_) { n += 1 } } }
+    n
+}
+
+/// `a` says goodbye and `b` does not get it, but says something itself, unless `silent`: after how many ms `b` knows, 9,999 if not within two seconds,
+/// and how many connections `a` still keeps two seconds later.
+priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let count: u64 = 50
+    if silent {
+        // Whoever has just met still has things to say by itself.
+        for _ in 0..300 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+        }
+    }
+    let _ = lose(mut b)
+    End.close_line(mut a, 0, 7, "enough", std.sys.Clock.now())
+    // The system passes it on a moment later. The sender does nothing meanwhile, so it is the first one that gets lost.
+    let (gone, end) = (0u64, std.sys.Clock.now() + SECOND)
+    while gone == 0 && std.sys.Clock.now() < end { gone = lose(mut b) }
+    if gone == 0 { return (9_998, 0) }
+    if !silent { b.lines[0].quic.send_datagram("are you there?") ?? () }
+    let (start, took) = (std.sys.Clock.now(), 9_999u64)
+    while std.sys.Clock.now() < start + 2 * SECOND {
+        alone(mut b, 5, mut count)?
+        alone(mut a, 5, mut count)?
+        if took == 9_999 && b.lines.is_empty_linear() { took = (std.sys.Clock.now() - start) / MILLI }
+        if took < 9_999 && a.leaving.is_empty_linear() { break }
+    }
+    (took, a.leaving.len_linear())
+}
+
+/// How often `a` says goodbye again when 10,000 packets come for a connection that it has closed.
+priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let (now, count, packet) = (std.sys.Clock.now(), 50u64, std.bytes.Bytes.new())
+    b.lines[0].quic.send_datagram("again and again") ?? ()
+    let _ = b.lines[0].quic.write_packet(mut packet, now) ?? 0
+    End.close_line(mut a, 0, 0, "", now)
+    let _ = lose(mut b)
+    let (near, far) = (a.socks[0].near, b.socks[0].near)
+    for _ in 0..10_000 { End.receive(mut a, packet.view_of(), .None, 0, near, far, mut count, now) }
+    lose(mut b)
+}
+
+/// Which connections `a` still knows of three that it has closed, when it may keep two.
+priv fn last_to_leave(mut a: End, mut b: End) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let count: u64 = 50
+    for raw in [11u64, 12, 13] {
+        let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", raw, std.sys.Clock.now())?
+        for _ in 0..200 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+            if a.lines.view_linear().any({ l => l.raw == raw && l.up }) { break }
+        }
+    }
+    while a.lines.len_linear() > 0 { End.close_line(mut a, 0, 0, "", std.sys.Clock.now()) }
+    let order: Vec<u64> = []
+    for l in a.leaving.view_linear() { order.push(l.raw) }
+    End.keep_leaving(mut a, 2)
+    let left: Vec<u64> = []
+    for l in a.leaving.view_linear() { left.push(l.raw) }
+    if order.len() == 3 && left == order.slice(1, 3) { left } else { [] }
+}
+
+/// Two endpoints on this machine.
+priv fn two_here() -> (End, End) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+    defer {
+        k1.wipe()
+        k2.wipe()
+    }
+    let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+    let a = end_bind(k1, config, 1)?
+    let b = end_bind(k2, config, 2) catch { x => {
+        end_close(move a, std.sys.Clock.now())
+        fail x
+    } }
+    (move a, move b)
+}
+
+test "a goodbye that got lost is said again to a peer that still sends, and nothing is kept of it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try goodbye_lost(mut a, mut b, false)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (took, left) = got?
+        assert took < 1_000 && left == 0
+    }
+}
+
+test "a goodbye that got lost is said again to a peer that says nothing" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try goodbye_lost(mut a, mut b, true)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (took, left) = got?
+        assert took < 1_000 && left == 0
+    }
+}
+
+test "10,000 packets to a closed connection get a handful of answers" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try answers_to_flood(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let n = got?
+        assert n > 0 && n <= 15
+    }
+}
+
+/// Which connections still have something to read, of three that ended with a message of `bytes` each: with room for two, and a
+/// minute after somebody asked last.
+priv fn left_of_three(mut a: End, mut b: End, bytes: u64) -> (Vec<u64>, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let count: u64 = 50
+    for raw in [11u64, 12, 13] {
+        let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", raw, std.sys.Clock.now())?
+        for _ in 0..200 {
+            alone(mut a, 5, mut count)?
+            alone(mut b, 5, mut count)?
+            if a.lines[0].up { break }
+        }
+        a.lines[0].mail.push_back(std.bytes.Bytes.new())
+        a.lines[0].mail_held = bytes
+        a.drop_line(0, .Some(iroh.Close.Lost { why: "gone" }))
+        while !b.lines.is_empty_linear() { b.drop_line(0, .None) }
+    }
+    a.keep_ended(2)
+    let kept: Vec<u64> = []
+    for l in a.ended { kept.push(l.raw) }
+    // The rounds above have begun the first one's minute already.
+    for l in mut a.ended { l.until = 0 }
+    let now = std.sys.Clock.now()
+    a.end_ended(now)
+    a.end_ended(now + ENDED_NS - 1)
+    let before = a.ended.len()
+    a.end_ended(now + ENDED_NS)
+    (kept, before * 10 + a.ended.len())
+}
+
+/// `b` opens all the streams it may and sends a byte on each. On two of them more follows, of which the first packet gets lost, and then
+/// the connection ends. How many of its streams `a` keeps something of, how much that is, and how much came behind the gaps.
+priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error } {
+    meet(mut a, mut b)?
+    let ids: Vec<bquic.wire.StreamId> = []
+    for n in 0..256 {
+        let id = if n < 128 { b.lines[0].quic.open_bidi_stream()? } else { b.lines[0].quic.open_uni_stream()? }
+        let _ = b.lines[0].quic.stream_write(id, "x", false)?
+        ids.push(id)
+    }
+    let count: u64 = 50
+    for _ in 0..400 {
+        if a.lines[0].unread.len() == 256 { break }
+        alone(mut b, 5, mut count)?
+        alone(mut a, 5, mut count)?
+    }
+    let (now, before) = (std.sys.Clock.now(), a.lines[0].quic.stats().bytes_recv)
+    let (near, far) = (a.socks[0].near, b.socks[0].near)
+    for id in [ids[0], ids[200]] {
+        let _ = b.lines[0].quic.stream_write(id, std.bytes.Bytes.zeroed(2_000), false)?
+        // The second may have to wait a little for its turn.
+        let (first, end) = (true, now + SECOND)
+        while std.sys.Clock.now() < end {
+            let packet = std.bytes.Bytes.new()
+            let n = b.lines[0].quic.write_packet(mut packet, std.sys.Clock.now())?
+            if n == 0 { continue }
+            if first {
+                first = n < 1_000
+                continue
+            }
+            End.receive(mut a, packet.view_of(), .None, 0, near, far, mut count, std.sys.Clock.now())
+            break
+        }
+    }
+    let behind = a.lines[0].quic.stats().bytes_recv - before
+    a.drop_line(0, .Some(iroh.Close.Lost { why: "gone" }))
+    if a.ended.len() != 1 { return (0, 0, behind) }
+    let kept: u64 = 0
+    for t in a.ended[0].tails { kept += t.bytes.len() }
+    (a.ended[0].tails.len(), kept, behind)
+}
+
+test "of what a peer sent only that is kept after its goodbye which can still be read" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got: Option<(u64, u64, u64)> = try left_with_gaps(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (streams, kept, behind) = got ?? (0, 0, 0)
+        // With nothing behind the gaps, none was tried.
+        assert "$streams streams, $kept bytes, ${behind > 500}" == "256 streams, 256 bytes, true"
+    }
+}
+
+test "what nobody reads after a goodbye is let go of: the oldest of too many or too much first, and all after a minute" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for (bytes, kept) in [(10u64, 2u64), (40_000_000, 1)] {
+            let (a, b) = two_here()?
+            let got = try left_of_three(mut a, mut b, bytes)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            let (left, after) = got?
+            assert left.len() == kept && left[kept - 1] == 13 && after == kept * 10
+        }
+    }
+}
+
+test "of too many that leave the oldest is forgotten first" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try last_to_leave(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert (got?).len() == 2
+    }
+}
+
+/// `a` says goodbye and is gone at once, while `b` still sends over the socket that it has for `a` alone: what went wrong.
+priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    let ready = try {
+        meet(mut a, mut b)?
+        b.lines[0].punch.trusted = true
+        let count: u64 = 50
+        for _ in 0..200 { if b.owns.is_empty_linear() { alone(mut b, 5, mut count)? } }
+        !b.owns.is_empty_linear() && !b.owns.view_linear()[0].fd.is_empty_linear()
+    }
+    end_close(move a, std.sys.Clock.now())
+    if !ready? { return "no socket of its own" }
+    // A packet to a port that nobody has any more fails, and this is what `send_alike` makes of it. The goodbye lies there already.
+    let count: u64 = 50
+    if refused {
+        // Such a packet for real. The error comes a moment later, and macOS tells it once what lay there is read.
+        let _ = std.sys.Net.send_from(b.owns.view_linear()[0].fd.view_linear()[0], std.bytes.Bytes.zeroed(9), 0) ?? 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        b.take_own(mut count, std.sys.Clock.now())
+        if b.owns[0].broken { return "the error came first" }
+        if !b.lines[0].quic.is_draining() && !b.lines[0].quic.is_closed() { return "the goodbye is lost" }
+        b.take_own(mut count, std.sys.Clock.now())
+        return if b.owns[0].broken { "" } else { "no error came" }
+    }
+    b.owns[0].broken = true
+    let poller = b.poller.share()
+    std.sync.Shared.with_mutex(poller) { mut p => End.tend(mut b, mut p, mut count, std.sys.Clock.now()) }
+    poller_release(move poller)
+    alone(mut b, 50, mut count)?
+    if b.lines.is_empty_linear() { "" } else { "the goodbye is lost" }
+}
+
+test "a peer that says goodbye and is gone at once is heard, though its port no longer answers" {
+    // Linux has no socket for one address alone.
+    if std.os.linux() { return }
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try gone_at_once(move a, mut b, false)
+        end_close(move b, std.sys.Clock.now())
+        assert got? == ""
+    }
+}
+
+test "a goodbye is read although the socket has an error to tell, too" {
+    if std.os.linux() { return }
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try gone_at_once(move a, mut b, true)
+        end_close(move b, std.sys.Clock.now())
+        assert got? == ""
+    }
+}
+
+/// Two ends on one relay with one or two connections, the older of which has moved to the direct path. One says its last words and
+/// leaves while the other's thread does nothing. How many goodbyes that one hears once it runs again.
+priv fn heard_late(url: str, moved: bool, two: bool, dialler: bool) -> u64 needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+    provide { Live } {
+        let p = on_relay(url, .None, 8)?
+        if moved {
+            iroh.Endpoint.trust(p.theirs.conn)
+            let _ = both_move(p, 5_000)?
+        }
+        if two {
+            let _ = iroh.Endpoint.connect(p.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url.clone()) }, NET)?
+            assert both(p.a, p.b, 5_000, { at, e => at == p.b && e is .Connected { .. } })? is .Some(_)
+        }
+        let _ = both(p.a, p.b, 300, { _, _ => false })?
+        let (leaves, stays, last) = if dialler { (p.a, p.b, p.ours) } else { (p.b, p.a, p.theirs) }
+        say(last, "the last words")?
+        iroh.Endpoint.close_within(leaves, 3_000)?
+        std.sys.Clock.sleep(std.time.millis(20))
+        let (start, heard) = (std.sys.Clock.now(), 0u64)
+        while heard < (if two { 2 } else { 1 }) && std.sys.Clock.now() < start + 3 * SECOND {
+            if iroh.Endpoint.next(stays, 50)? is .Some(.Closed { .. }) { heard += 1 }
+        }
+        heard
+    }
+}
+
+test "a goodbye is heard by a peer whose thread was busy meanwhile, on every path" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        let up = std.sync.Channel.new<Up>(1)
+        defer std.sync.Channel.release(move up)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { serve(false, up, stop) }
+            defer serving.cancel()
+            defer stop.store(true, .Release)
+            let at = up.recv()?
+            let bad: Vec<str> = []
+            for moved in [false, true] { for two in [false, true] { for dialler in [true, false] {
+                let heard = heard_late("http://${at.relay.text()}", moved, two, dialler)?
+                if heard < (if two { 2 } else { 1 }) { bad.push("moved $moved two $two dialler $dialler: $heard") }
+            } } }
+            assert bad == []
         }
     }
 }

@@ -361,19 +361,18 @@ test "messages that find no room wait for it, or push out the oldest" {
         // Room for one message at a time.
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], datagram_send_buffer: 1 }
         let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
-        let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
-        assert both(a, b, 5_000, { at, e => at == a && e is .Connected { .. } })? is .Some(_)
+        let (conn, theirs) = joined(a, b)?
         // Nothing leaves before the next call of `next`.
         assert iroh.Endpoint.send_datagram(conn, b"one", false)? && !iroh.Endpoint.send_datagram(conn, b"two", false)?
         assert iroh.Endpoint.send_datagram(conn, b"three", true)?
         assert both(a, b, 5_000, { at, e => at == a && e == .DatagramWritable { conn } })? is .Some(_)
         assert iroh.Endpoint.send_datagram(conn, b"four", false)?
         let got = std.bytes.Bytes.new()
-        let theirs: Option<iroh.Conn> = .None
+        // The news of "three" may have come while we waited for the room.
         for _ in 0..500 {
-            if both(a, b, 0, { at, e => at == b && e is .Datagram { .. } })? is .Some(.Datagram { conn: c }) { theirs = .Some(c) }
-            if theirs is .Some(c) { while iroh.Endpoint.read_datagram(c, mut got)? { got.push_str(" ") } }
+            while iroh.Endpoint.read_datagram(theirs, mut got)? { got.push_str(" ") }
             if got.len() >= 11 { break }
+            let _ = both(a, b, 0, { _, _ => false })?
         }
         assert got.to_str()? == "three four "
         iroh.Endpoint.close(a)?
@@ -570,12 +569,12 @@ priv fn without_a_goodbye(restart: bool) -> (Option<iroh.Close>, u64) needs { ir
     (.None, 0)
 }
 
-test "whoever has no such connection says so: after a restart at once, and after a goodbye once that had its time" {
+test "whoever lost a connection in a restart says so, and a goodbye that got lost is said again" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         let (why, ms) = without_a_goodbye(true)?
         assert why == .Some(.Lost { why: "the peer has lost the connection" }) && ms < 2_000
-        let (later, after) = without_a_goodbye(false)?
-        assert later == .Some(.Lost { why: "the peer has lost the connection" }) && after >= 2_900
+        let (again, after) = without_a_goodbye(false)?
+        assert again == .Some(.ByPeer { code: 7, reason: "" }) && after < 2_000
     }
 }
 
@@ -715,5 +714,32 @@ test "whoever only listens goes on hearing when somebody sends a packet of their
             // The lines come a tenth of a second apart. With bquic 0.1.1 it was five seconds.
             assert pause < 1_500
         }
+    }
+}
+
+test "a polite close ends once the peer has answered, and does not wait long for one that never does" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live } {
+        for answers in [true, false] { leave_politely(answers)? }
+    }
+}
+
+priv fn leave_politely(answers: bool) needs { iroh.Endpoint, std.sys.Poll, std.tasks.Tasks, std.test.Asserts } fails { iroh.Error, std.sync.ChannelClosed } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let a = bind_as(0x33, config)?
+    let b = bind_as(0x77, config)?
+    let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    for _ in 0..2 { assert both(a, b, 5_000, { _, e => e is .Connected { .. } })? is .Some(_) }
+    let (of_b, over) = (std.sync.Channel.new<iroh.Event>(0), std.sync.Channel.new<iroh.Error>(0))
+    defer std.sync.Channel.release(move over)
+    defer std.sync.Channel.release(move of_b)
+    scope {
+        let peer = fork { if answers { listen_to(b, false, of_b, over) } }
+        defer peer.cancel()
+        defer iroh.Endpoint.close(b) ?? ()
+        let start = std.perf.now_ns()
+        iroh.Endpoint.close_within(a, 20_000)?
+        assert std.perf.now_ns() - start < 5 * SECOND
+        assert (try iroh.Endpoint.address(a)) == .Err(.NotOpen)
+        if answers { assert soon(of_b, { e => e is .Closed { why: .ByPeer { .. }, .. } }) }
     }
 }

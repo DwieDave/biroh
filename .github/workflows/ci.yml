@@ -75,6 +75,10 @@ jobs:
 
       - run: blood pkg fetch
       - run: blood check
+      # Builds and links only, for the iPhone and its simulator.
+      - name: The example for iOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: examples/ios/build.sh
       - run: blood test
         if: ${{ !cancelled() }}
         env:

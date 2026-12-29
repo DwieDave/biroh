@@ -13,6 +13,16 @@ A relay passes packets between endpoints that can't reach each other directly. I
 - **One thread or several.** `step` serves in the thread that calls it. Under load, up to three more help with reading, ciphers and writing. `run(threads)` serves with that many threads beside the calling one, until its task is cancelled. The calling thread takes logins and requests, and each client then belongs to one of the others. It takes 64 threads at most, and more count as 64. Choose one way from the start: `run` fails if somebody has already logged in through `step`.
 - **How many threads for `run`?** We measured 20 pairs of clients on a Mac with 18 cores. With one thread for each core our relay was ahead of iroh's in [every row](benchmarks.md#the-relay-under-load). They cost 1.5 to 3 times the CPU of `step` for the same traffic, and only one row was clearly faster for it: packets of 16,000 bytes over https, by 61 %. Packets of 1,200 bytes one or two threads pass on about as fast, for a third or half of the CPU, so for small packets two are enough. With large packets over https two were 18 % slower than iroh's relay in the median, slower in 9 of 12 runs, which is not a clear difference. One was 45 % slower, in all 12. The relay, the senders and the readers ran on the same Mac beside other work, so these numbers compare relays and don't tell what a server carries.
 - **With `run`, several threads ask `Admission` at once.** A layer of your own has to be ready for that.
+- **A key press beside a large transfer** waits behind what the relay holds for that client. With `run` that is up to eight times `RelayServerConfig.queue` while the client's thread is late, so 2 MiB unless you set `queue`. We tried smaller sizes by changing the eight and leaving `queue` alone:
+
+  | May wait for a late client | Key beside a transfer, median | QUIC packets lost | Transfer beside it | Transfer alone |
+  |---|--:|--:|--:|--:|
+  | 256 KiB, as up to 0.3.1 | 0.87 ms | 0.75 % | 274 MB/s | 215 MB/s |
+  | 512 KiB | 1.08 ms | 0.33 % | 357 MB/s | 384 MB/s |
+  | 1 MiB | 1.58 ms | 0.07 % | 356 MB/s | 372 MB/s |
+  | 2 MiB, as it is | 1.59 ms | 0 | 370 MB/s | 442 MB/s |
+
+  Medians of 12 rounds over https with two threads, on 29 December 2026. The relay and both endpoints ran on one busy Mac, so the times vary a lot. The endpoints were 0.3.2 with one change on trial in every round: QUIC gives back the memory of a stream's buffer when it is empty. The loss is that of the runs with the key. Compare these rows only with each other: the [changes](changes.md) name 0.91 ms and 977 MB/s for the same 2 MiB, from other runs with other endpoints and another load, and we have not looked into what makes the difference. We kept 2 MiB because no packet was lost with it in any of the 12 rounds. A smaller `queue` should bring the key back sooner too, but it also leaves less room for a client whose own line is slow. We have not measured that.
 
 | Limit | |
 |---|--:|
@@ -21,10 +31,10 @@ A relay passes packets between endpoints that can't reach each other directly. I
 | Packet | 64 kB |
 | Clients | 1,024 |
 | Connections per id, one more ends the oldest | 4 |
-| Waiting per client | 256 kB |
+| Waiting per client, with `run` up to eight times that while only its thread is late | 256 kB |
 | Clients that haven't logged in | 256, at most 32 per host |
 
-What goes over the 256 kB is dropped, and QUIC sends it again.
+What goes over that is dropped, and QUIC sends it again. `RelayServerConfig.queue` sets the 256 kB. Once 64 times as much waits at one thread, each of its clients is back at 256 kB.
 
 ## Public addresses
 
@@ -36,7 +46,7 @@ Two endpoints behind different home routers (NAT) can meet directly only if some
 
 If you name several, an endpoint stays with the first that answered until that one falls silent, because behind some NATs each of them sees another port.
 
-A `DiscoveryServer` can be filled up. It has 4,096 places and doesn't check where a first packet came from. Somebody who sends enough of them from made-up addresses takes all places for 10 seconds, again and again. Until that ends, no new endpoint learns its public address. The relay goes on.
+A `DiscoveryServer` has 4,096 places. When 256 callers haven't finished their handshake, each new one first has to show that it really is at its address, so a flood from made-up addresses can't take all places. That doesn't hold back callers at real addresses. While all places are taken, no new endpoint learns its public address. The relay goes on.
 
 ## Certificates
 
@@ -46,7 +56,7 @@ An `https://` relay or lookup server is checked in one of these ways, and nothin
 - against the roots in `iroh.Config.roots`. `iroh.MOZILLA_ROOTS` is the list iroh has built in. If one root can't be read, the whole list is refused
 - against one CA, for a relay, by its SHA-256 in `iroh.Relay.ca_sha256`
 
-On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_CERT_FILE` names. They are not the Keychain's.
+On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_CERT_FILE` names. They are not the Keychain's. [On iOS there are none](connections.md#iphone).
 
 An `http://` relay gets a token only if it is on this machine with no proxy in between.
 

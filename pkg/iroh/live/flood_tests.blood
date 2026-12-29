@@ -136,13 +136,14 @@ test "first packets alone do not keep a device from being reached" {
     }
 }
 
+@tag("iroh")
 test "iroh reaches us while strangers hold the places for first packets" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
         defer iroh.Endpoint.close(at) ?? ()
         // All but those with a place, so iroh, from the same host and just as unknown, is asked as well.
         assert flood(at, 64)? == 64 - MAX_OF_ONE
-        if peer_path() is .Some(path) { assert take_call(at, path, ["--addr", iroh.Endpoint.address(at)?.direct[0].text()])? }
+        assert take_call(at, peer_path()?, ["--addr", iroh.Endpoint.address(at)?.direct[0].text()])?
     }
 }
 
@@ -267,5 +268,48 @@ test "a relay cannot draw a connection to itself with a packet that is not the p
         let by: Option<Vec<u64>> = try answered_by(mut e)
         end_close(move e, std.sys.Clock.now())
         assert by == .Some([1, 1, 2])
+    }
+}
+
+/// 600 short packets lie at the socket of `e`, and at place 300 among them somebody's first one: how many callers it knows after each of
+/// five turns, and whether something was left at the end. On Linux all that comes in two bursts, as each piece holds 60 packets.
+priv fn callers_by_turn(mut e: End) -> (Vec<u64>, bool) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let (near, far) = (e.socks[0].near, std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?))
+    let now = std.sys.Clock.now()
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+    defer c.destroy()
+    let first = std.bytes.Bytes.new()
+    let _ = c.write_packet(mut first, now)?
+    // Short packets of a connection that nobody knows.
+    let piece = std.bytes.Bytes.new()
+    for _ in 0..2_400u64 { piece.push_byte(0x41) }
+    for k in 0..10 {
+        if k == 5 { let _ = std.sys.Net.send_to(fd, near, first.view_of())? }
+        let to = bquic.native.Addr { ip: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], scope_id: 0, port: near.port(), family: 4, ecn: 0 }
+        let from = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, ecn: 0 }
+        let sent = std.ffi.CSize.from_u64(0)
+        let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, piece.view_of(), Vec.filled(60, 40u32), std.ffi.CSize.from_u64(60), mut sent)
+        if sent.to_u64() != 60 { fail bquic.Error.IoError { detail: "not all sent" } }
+    }
+    let (count, seen): (u64, Vec<u64>) = (0, [])
+    for _ in 0..5 {
+        e.take_in(mut count, now)
+        seen.push(count)
+    }
+    (seen, !e.rests.is_empty())
+}
+
+test "a turn takes in 256 packets at most, however many lie there, and loses none" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let r: Option<(Vec<u64>, bool)> = try callers_by_turn(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some(([0, 1, 1, 1, 1], false))
     }
 }

@@ -23,8 +23,16 @@ const QUIET_ROOM_NS: u64 = 5_000_000_000
 priv const PAUSE_NS: u64 = 15_000
 /// The length of the connection ids `quic` makes.
 priv const CID_LEN: u64 = bquic.CID_LEN
+/// So many packets of a socket are taken in at once. Whatever the app has to say waits that long.
+priv const TURN: u64 = 256
 /// In the poller: the sockets for one address. Those for everyone have 1.
 priv const OWN: u64 = 2
+/// So many connections that the app has closed one by one can say their goodbye again. Of more the oldest say it only once.
+const LEAVING: u64 = 64
+/// Of so many connections that are over we keep what the app has not read, that much of it, and so long after the last read.
+const ENDED: u64 = 64
+const ENDED_BYTES: u64 = 64_000_000
+const ENDED_NS: u64 = 60 * SECOND
 
 @derive(Copy, Eq)
 priv enum Route { Direct(std.sys.SocketAddr), Relayed }
@@ -75,6 +83,8 @@ priv linear struct Line {
     early: bool = false,
     /// An early dial that nobody has answered: where its packets go beside the relay.
     wide: Option<Vec<std.sys.SocketAddr>> = .None,
+    /// Streams that the app was told to read and has not read empty since.
+    unread: Set<u64> = Set.new(),
 }
 
 /// A socket for one address alone, or none if there could be none. `stale`: made before the machine's network changed.
@@ -84,9 +94,10 @@ priv linear struct Own { to: std.sys.SocketAddr, fd: Vec<std.os.Fd>, broken: boo
 priv struct Sock {
     fd: std.os.Fd,
     near: std.sys.SocketAddr,
-    /// Where a reflector says we are, the last request, which reflector we stay with, how many requests in a row nobody has
+    /// Where a reflector says we are and since when, the last request, which reflector we stay with, how many requests in a row nobody has
     /// answered, and when to ask next.
     seen: Option<std.sys.SocketAddr>,
+    seen_at: u64,
     asked: Option<[u8; 12]>,
     by: Option<std.sys.SocketAddr>,
     open: u64,
@@ -95,6 +106,9 @@ priv struct Sock {
     scout: Vec<bquic.Connection>,
     scouted: u64,
 }
+
+/// A burst of socket `s` that was more than one turn's. Packets from `at` on are left.
+struct Rest { s: u64, at: u64, b: bquic.Burst }
 
 linear struct End {
     raw: u64,
@@ -135,6 +149,11 @@ linear struct End {
     /// Our relay, if its host tells it by QUIC.
     teller: Option<iroh.Relay>,
     lines: Vec<Line>,
+    /// Connections that we have closed, oldest first. QUIC says so again to a peer that still sends, ever more rarely, and is done after
+    /// three timeouts or when the peer has said goodbye, too.
+    leaving: Vec<Line>,
+    /// What connections that are over have left to read, oldest first.
+    ended: Vec<Left>,
     /// Dials that wait for something before they can start a way.
     dials: Vec<Dial>,
     plans: Vec<Plan> = [],
@@ -144,11 +163,11 @@ linear struct End {
     /// The rest of what was recorded of connections that are over.
     logs: Vec<(u64, std.bytes.Bytes)> = [],
     resets: bquic.Resets,
-    /// The ids of connections that we closed, and until when their packets get no answer: our goodbye may still be on its way.
-    closed: Vec<(Vec<bquic.wire.ConnectionId>, u64)> = [],
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
     burst: Vec<bquic.Burst>,
+    /// What is still to be taken in, one of a socket at most.
+    rests: Vec<Rest>,
     /// When there last was a packet of a connection in it.
     used: u64,
     /// A connection has more to send at once.
@@ -257,10 +276,10 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
         } }
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
-        if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd) }
+        if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd, false) }
         let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
-        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
+        socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, seen_at: 0, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
     }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
     let settings = transport(config)
@@ -268,7 +287,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
-        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), dials: [], most_tickets: config.tickets, events: [], burst: [], used: 0, more: false, flood: false,
+        ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e
@@ -363,19 +382,22 @@ fn End.link(e: End, raw: u64) -> Option<u64> { e.links.view_linear().find_index(
 /// Whether packets go through link `raw` now.
 fn End.is_linked(e: End, raw: u64) -> bool { e.link(raw) is .Some(k) && e.links.view_linear()[k].stage == .Ready }
 
-/// Puts one QUIC packet of line `i` on its way. A packet that cannot go now is lost, and QUIC sends it again.
-fn End.send(mut e: End, i: u64, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
-    match e.lines[i].route {
-        .Direct(to) => send_udp(e, to, packet),
-        .Relayed => {
-            for to in e.lines[i].wide.clone() ?? [] { send_udp(e, to, packet) }
-            if e.link(e.lines[i].via) is .Some(k) && e.lines[i].peer is .Some(id) {
+/// Puts one QUIC packet of line `i` on its way. False: the socket did not take it.
+fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+    if e.lines[i].route == .Relayed { for to in e.lines[i].wide.clone() ?? [] { let _ = send_udp(e, to, packet) } }
+    e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet)
+}
+
+priv fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
+    match route {
+        .Direct(to) => { return send_udp(e, to, packet) },
+        .Relayed => if e.link(via) is .Some(k) && peer is .Some(id) {
             let frame = std.bytes.Bytes.with_capacity(packet.len() + 34)
             iroh.push_packet(mut frame, id.to_bytes(), 0, packet)
             link_send(mut e.links[k], frame.view_of())
-            }
         },
     }
+    true
 }
 
 /// Sends what line `i` has to send, each packet on the path QUIC wants it on.
@@ -409,7 +431,7 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
     if to == made_up(e.lines[i].raw) {
         for a in e.lines[i].wide.clone() ?? [] {
             e.counts.sent_direct_bytes += bytes
-            for k in at..at + n { send_udp(e, a, b.packet(k)) }
+            for k in at..at + n { let _ = send_udp(e, a, b.packet(k)) }
         }
         let .Some(peer) = e.lines[i].peer else { return }
         let .Some(l) = e.link(e.lines[i].via) else { return }
@@ -432,22 +454,154 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
         e.owns[k].broken = true
     }
     if sock_for(e, to) is .Some(s) && std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) { return b.send(e.socks.view_linear()[s].fd, at, n) }
-    for k in at..at + n { send_udp(e, to, b.packet(k)) }
+    for k in at..at + n { let _ = send_udp(e, to, b.packet(k)) }
 }
 
 /// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
 fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { bquic.native.Native } {
-    let last = e.lines.len_linear() - 1
-    let popped = try e.lines.pop_linear()
-    let .Ok(tail) = move popped else { return }
-    let gone = if i == last { tail } else { std.mem.replace(mut e.lines[i], move tail) }
-    let Line { raw, quic, up, incoming, early, .. } = move gone
+    let taken = try take_line(mut e.lines, i)
+    let .Ok(gone) = move taken else { return }
+    let (raw, up, incoming, early) = (gone.raw, gone.up, gone.incoming, gone.early)
     let told = why is .Some(_) && (up || (incoming && early) || !incoming && !e.is_trying(raw))
-    if told || up || early { e.keep_log(raw, mut quic) }
-    quic.destroy()
+    if told || up || early { e.keep_log(raw, mut gone.quic) }
+    if up && why.is_some() {
+        let left = gone.leave()
+        if !left.is_empty() {
+            e.ended.push(move left)
+            e.keep_ended(ENDED)
+        }
+    }
+    end_line(move gone)
     if up && !incoming { e.drop_ways(raw) }
     if why is .Some(_) && !up && !incoming && !e.is_trying(raw) { e.counts.failed += 1 }
     if told && why is .Some(w) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: w.clone() }) }
+}
+
+priv fn end_line(move l: Line) needs { bquic.native.Native } {
+    let Line { quic, .. } = move l
+    quic.destroy()
+}
+
+/// How a stream ends for its reader, after all that came of it.
+@derive(Copy, Eq)
+priv enum Finish { Whole, Reset { code: u64 }, Cut }
+
+/// What the app has not read of a stream whose connection is over.
+priv struct Tail { raw: u64, bytes: std.bytes.Bytes, at: u64, finish: Finish }
+
+/// The same of all its streams, and its messages. `until` is 0 until the next round sets it.
+priv struct Left { raw: u64, tails: Vec<Tail>, mail: std.VecDeque<std.bytes.Bytes>, mail_held: u64, until: u64 = 0 }
+
+priv fn Left.is_empty(l: Left) -> bool { l.tails.is_empty() && l.mail.is_empty() }
+
+priv fn Left.held(l: Left) -> u64 {
+    let n = l.mail_held
+    for t in l.tails { n += t.bytes.len() + MAIL_COST }
+    n
+}
+
+/// Takes out what the app could still read. Bytes behind a gap are not among it: what is missing never comes.
+priv fn Line.leave(mut l: Line) -> Left needs { bquic.native.Native } {
+    let tails: Vec<Tail> = []
+    for raw in l.unread.items_view() {
+        let .Ok(id) = try bquic.wire.StreamId.from_raw(raw) else { continue }
+        let .Ok(state) = try l.quic.stream_state(id) else { continue }
+        let t = Tail { raw, bytes: std.bytes.Bytes.with_capacity(state.readable_bytes), at: 0, finish: .Cut }
+        if state.peer_reset is .Some(code) { t.finish = .Reset { code } } else if (try l.quic.stream_read(id, mut t.bytes, state.readable_bytes)) is .Ok(r) && r.fin { t.finish = .Whole }
+        if t.finish != Finish.Cut || !t.bytes.is_empty() { tails.push(move t) }
+    }
+    Left { raw: l.raw, tails, mail: std.mem.replace(mut l.mail, std.VecDeque.new()), mail_held: l.mail_held }
+}
+
+/// Reads on in stream `raw`. With its end it is forgotten.
+priv fn Left.read(mut l: Left, raw: u64, mut into: std.bytes.Bytes, max: u64) -> iroh.Read fails { iroh.Error } {
+    let .Some(k) = l.tails.find_index({ t => t.raw == raw }) else { fail iroh.Error.NotOpen }
+    let (at, finish) = (l.tails[k].at, l.tails[k].finish)
+    let len = std.num.min(max, l.tails[k].bytes.len() - at)
+    into.push_bytes(l.tails[k].bytes.view_of()[at..at + len])
+    l.tails[k].at += len
+    if l.tails[k].at < l.tails[k].bytes.len() { return iroh.Read { len, fin: false } }
+    let _ = l.tails.try_remove(k)
+    if finish is .Reset { code } { fail iroh.Error.Reset { code } }
+    iroh.Read { len, fin: finish == Finish.Whole }
+}
+
+/// Lets go of the oldest, if too many wait or too much. The last one stays: its own windows were its bound before, too.
+fn End.keep_ended(mut e: End, most: u64) {
+    let held: u64 = 0
+    for l in e.ended { held += l.held() }
+    while e.ended.len() > most || e.ended.len() > 1 && held > ENDED_BYTES {
+        held -= e.ended[0].held()
+        let _ = e.ended.try_remove(0)
+    }
+}
+
+/// Lets go of what nobody has read from for long enough.
+fn End.end_ended(mut e: End, now: u64) {
+    for l in mut e.ended { if l.until == 0 { l.until = now + ENDED_NS } }
+    e.ended.retain() { l => now < l.until }
+}
+
+/// Takes out line `i`, whose place the last one gets.
+priv fn take_line(mut lines: Vec<Line>, i: u64) -> Line fails { std.NotFound } {
+    let last = lines.len_linear() - 1
+    let tail = lines.pop_linear()?
+    if i == last { tail } else { std.mem.replace(mut lines[i], move tail) }
+}
+
+/// Line `i`, which has said goodbye, is gone for the app.
+priv fn End.part_with(mut e: End, i: u64) needs { bquic.native.Native } {
+    let taken = try take_line(mut e.lines, i)
+    let .Ok(gone) = move taken else { return }
+    if !gone.incoming { e.drop_ways(gone.raw) }
+    gone.cids = gone.quic.local_scids()
+    gone.mail.clear()
+    e.keep_log(gone.raw, mut gone.quic)
+    e.leaving.push_linear(move gone)
+}
+
+/// Forgets the `k`th of those that leave, and the others keep their order.
+fn End.forget(mut e: End, k: u64) needs { bquic.native.Native } {
+    let n: u64 = 0
+    std.Vec.drain_with(std.mem.replace(mut e.leaving, Vec.new_linear())) { move l =>
+        if n == k { end_line(move l) } else { e.leaving.push_linear(move l) }
+        n += 1
+    }
+}
+
+/// Keeps the `most` that left last.
+fn End.keep_leaving(mut e: End, most: u64) needs { bquic.native.Native } { while e.leaving.len_linear() > most { e.forget(0) } }
+
+/// Sends the goodbye of the `k`th that leaves, if it is due.
+priv fn End.send_goodbye(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    let n = e.leaving[k].quic.write_packet(mut out, now) ?? 0
+    if n > 0 && !e.send_by(e.leaving[k].route, e.leaving[k].via, e.leaving[k].peer, out.view_of()) { e.leaving[k].quic.bye_unsent(now) }
+}
+
+/// A packet for one that has left: QUIC knows whether the goodbye is said again.
+priv fn End.say_again(mut e: End, k: u64, packet: [u8], from: Option<iroh.EndpointId>, near: std.sys.SocketAddr, far: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    if from != .None && from != e.leaving[k].peer { return }
+    let b = if from == .None { far } else { made_up(e.leaving[k].raw) }
+    let a = if e.leaving[k].incoming && !e.leaving[k].quic.is_multipath() { e.leaving[k].near } else if from == .None { near } else { made_up(0) }
+    e.leaving[k].quic.read_packet(packet, a, b, now) ?? ()
+    e.send_goodbye(k, now)
+    // The peer has said goodbye as well.
+    if !e.leaving[k].quic.is_closing() { e.forget(k) }
+}
+
+/// Says goodbye again where QUIC wants it, and forgets those that have left long enough ago.
+priv fn End.end_leaving(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let k: u64 = 0
+    while k < e.leaving.len_linear() {
+        if e.leaving[k].quic.next_expiry_ns() is .Some(at) && at > now {
+            k += 1
+            continue
+        }
+        e.leaving[k].quic.handle_expiry(now) ?? ()
+        e.send_goodbye(k, now)
+        if e.leaving[k].quic.is_closing() { k += 1 } else { e.forget(k) }
+    }
 }
 
 /// Whose packets are addressed to `id`. The peer hears of a new id only by what we send, so whoever has sent nothing since
@@ -475,7 +629,10 @@ priv fn End.line_lost(e: End, packet: [u8], from: Option<iroh.EndpointId>, far: 
 priv fn End.answer_lost(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64, far: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let answer = std.bytes.Bytes.new()
     if e.resets.answer(packet, mut answer, now) == 0 { return }
-    let .Some(id) = from else { return send_udp(e, far, answer.view_of()) }
+    let .Some(id) = from else {
+        let _ = send_udp(e, far, answer.view_of())
+        return
+    }
     let .Some(l) = e.link(via) else { return }
     let frame = std.bytes.Bytes.new()
     iroh.push_packet(mut frame, id.to_bytes(), 0, answer.view_of())
@@ -513,7 +670,8 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if broken.is_some() || !e.lines[i].up { e.after(i, broken, now) } else { e.lines[i].heard = true }
         return
     }
-    if head.kind is .Short { return if !e.closed.any({ c => c.1 > now && c.0.contains(head.dcid) }) { e.answer_lost(packet, from, via, far, now) } }
+    if e.leaving.view_linear().find_index({ l => l.cids.contains(head.dcid) }) is .Some(k) { return e.say_again(k, packet, from, near, far, now) }
+    if head.kind is .Short { return e.answer_lost(packet, from, via, far, now) }
     if !(head.kind is .Initial) || head.version != bquic.VERSION_1 || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD { return }
     count += 1
     // The relay knows who sent it. Everyone else may have made up the address, until a Retry reached them there.
@@ -529,7 +687,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, via, a, far, known, count, now) }
     } else if !known {
         let retry = std.bytes.Bytes.new()
-        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { send_udp(e, far, retry.view_of()) }
+        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(e, far, retry.view_of()) }
     }
 }
 
@@ -607,7 +765,7 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bqu
         // Tells a peer whose handshake we refuse, instead of leaving it to its timeout.
         let packet = std.bytes.Bytes.new()
         let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
-        if n > 0 { e.send(i, packet.view_of()) }
+        if n > 0 { let _ = e.send(i, packet.view_of()) }
     }
     e.drop_line(i, .Some(why))
 }
@@ -652,7 +810,10 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 e.events.push(if stream.is_one_way() { .OpenedOneWay { stream } } else { .Opened { stream } })
             },
             .StreamDelivered { id } => e.settle_delivery(i, id.raw(), .None),
-            .StreamReadable { id, .. } | .StreamReset { id, .. } => e.hint(.Readable { stream: iroh.Stream { conn, raw: id.raw() } }),
+            .StreamReadable { id, .. } | .StreamReset { id, .. } => {
+                let _ = e.lines[i].unread.insert(id.raw())
+                e.hint(.Readable { stream: iroh.Stream { conn, raw: id.raw() } })
+            },
             .StreamStopSending { id, error_code } => {
                 e.hint(.Writable { stream: iroh.Stream { conn, raw: id.raw() } })
                 e.settle_delivery(i, id.raw(), .Some(error_code))
@@ -676,8 +837,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
             },
             .DatagramWritable => e.events.push(.DatagramWritable { conn }),
             .StreamsAvailable { uni } => e.events.push(.StreamsAvailable { conn, one_way: uni }),
-            // Where the peer may be reached: `punch_tick` begins a round.
-            .AddressAdded { .. } => e.lines[i].punch.at = now,
+            .AddressAdded { .. } => e.heard_of(i, now),
             .PathOpened { .. } | .PathClosed { .. } => e.choose(i, now),
             _ => (),
         }
@@ -702,7 +862,7 @@ fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut 
             e.socks[s].open = 0
             e.socks[s].by = .Some(from)
             e.socks[s].ask_at = now + 25 * SECOND
-            return e.saw(s, seen)
+            return e.saw(s, seen, now)
         }
     }
     // Not for a probe: one comes every other second as long as there is a direct path.
@@ -725,15 +885,7 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native
     for s in 0..e.socks.len_linear() {
         // Nothing there, or an old packet's bad news, which its line's timers handle, ends both.
         if std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) {
-            let b = e.burst.pop() ?? bquic.Burst.new()
-            let took: u64 = 0
-            while took < 256 {
-                if (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
-                e.take_burst(b, s, mut count, now)
-                took += b.len()
-                if !b.is_full() { break }
-            }
-            e.burst = [move b]
+            e.take_some(s, mut count, now)
             continue
         }
         let buf = std.bytes.Bytes.new()
@@ -746,36 +898,55 @@ fn End.take_in(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native
     }
 }
 
+/// Takes in up to `TURN` packets of socket `s`. On Linux a burst can hold over a thousand. What is left of it is the next turn's.
+priv fn End.take_some(mut e: End, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    let left: Option<Rest> = if e.rests.find_index({ r => r.s == s }) is .Some(k) { (try e.rests.swap_remove(k)).ok() } else { .None }
+    let Rest { at, b, .. } = left ?? Rest { s, at: 0, b: e.burst.pop() ?? bquic.Burst.new() }
+    let got: u64 = 0
+    while got < TURN {
+        if at == 0 && (try b.receive(e.socks.view_linear()[s].fd)) is .Err(_) { break }
+        let end = std.num.min(b.len(), at + TURN - got)
+        e.take_burst(b, at, end, s, mut count, now)
+        got += end - at
+        at = if end < b.len() { end } else { 0 }
+        if at == 0 && !b.is_full() { break }
+    }
+    if at > 0 {
+        e.rests.push(Rest { s, at, b })
+        e.more = true
+    } else { e.burst = [move b] }
+}
+
 /// Takes in what the sockets for one address have, as if it had come to the one for everyone.
-priv fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     for k in 0..e.owns.len_linear() {
         if e.owns[k].fd.is_empty_linear() { continue }
         let .Some(s) = sock_for(e, e.owns[k].to) else { continue }
         let b = e.burst.pop() ?? bquic.Burst.new()
-        let took: u64 = 0
-        while took < 256 {
+        // Linux has none of these, so a burst holds no more than `BURST`.
+        for _ in 0..TURN / bquic.BURST {
             if (try b.receive(e.owns.view_linear()[k].fd.view_linear()[0])) is .Err(_) {
+                // An error is told once, and more may lie behind it.
                 e.owns[k].broken = true
-                break
+                continue
             }
             if b.len() > 0 { e.owns[k].heard = now }
-            e.take_burst(b, s, mut count, now)
-            took += b.len()
+            e.take_burst(b, 0, b.len(), s, mut count, now)
             if !b.is_full() { break }
         }
         e.burst = [move b]
     }
 }
 
-/// Takes in packets that came to our address `s`.
-priv fn End.take_burst(mut e: End, b: bquic.Burst, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// Takes in packets `at` to `end`, which came to our address `s`.
+priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     // Two packets that are full. Only answers to what we send are shorter.
     if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 { e.flood = true }
-    for k in 0..b.len() { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
+    for k in at..end { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
 }
 
 /// Does what is due, and sends what there is to send.
-priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     e.survey_tick(now)
     e.tell_tick(now)
     e.seek_tick(mut poller, now)
@@ -785,6 +956,8 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
     if e.teller is .None { ask_reflector(mut e, now) } else { e.scout_tick(now) }
     e.end_ways(now)
     e.end_plans()
+    e.end_leaving(now)
+    e.end_ended(now)
     let i: u64 = 0
     while i < e.lines.len_linear() {
         let raw = e.lines[i].raw
@@ -805,6 +978,11 @@ priv fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u6
         if i < e.lines.len_linear() && e.lines[i].raw == raw { i += 1 }
     }
     let _ = e.overtake()
+    // What is about to be closed may hold a peer's last words: when it has gone, sending to it fails, and its goodbye lies there.
+    if e.owns.view_linear().any({ o => !o.fd.is_empty_linear() && (o.broken || o.stale || now >= o.heard + SILENT_NS) }) {
+        e.take_own(mut count, now)
+        e.more = true
+    }
     plug(mut e, mut poller, now)
     // What the lines just queued for the relays.
     for k in 0..e.links.len_linear() { link_flush(mut e.links[k], mut poller) ?? () }
@@ -899,6 +1077,8 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
         if l.quic.next_expiry_ns() is .Some(at) { next = std.num.min(next, at) }
         next = std.num.min(next, if l.up { l.punch.at } else { l.until })
     }
+    for l in e.leaving.view_linear() { if l.quic.next_expiry_ns() is .Some(at) { next = std.num.min(next, at) } }
+    for l in e.ended { next = std.num.min(next, if l.until == 0 { now + ENDED_NS } else { l.until }) }
     if !e.reflectors.is_empty() { for s in e.socks.view_linear() { next = std.num.min(next, scout_due(s)) } }
     for l in e.links.view_linear() {
         next = std.num.min(next, if l.stage == .Ready { l.heard + QUIET_NS } else { l.due })
@@ -977,7 +1157,7 @@ priv fn State.before(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller,
     s.ends[i].tend(mut poller, mut count, now)
     s.count = count
     s.ends[i].waiting = true
-    if s.ends[i].more || !s.ends[i].events.is_empty() { return 0 }
+    if s.ends[i].more || !s.ends[i].rests.is_empty() || !s.ends[i].events.is_empty() { return 0 }
     // The round took time of its own.
     s.ends[i].idle_ns(limit, std.sys.Clock.now())
 }
@@ -990,7 +1170,7 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
     let count = s.count
     let now = std.sys.Clock.now()
     s.ends[i].waiting = false
-    if ready.any({ r => r.token.raw == 1 }) { s.ends[i].take_in(mut count, now) }
+    if ready.any({ r => r.token.raw == 1 }) || !s.ends[i].rests.is_empty() { s.ends[i].take_in(mut count, now) }
     if ready.any({ r => r.token.raw == OWN }) { s.ends[i].take_own(mut count, now) }
     if ready.any({ r => r.token.raw >= iroh.OURS }) {
         s.ends[i].notice(ready)
@@ -1055,18 +1235,15 @@ priv fn poller_release(move poller: std.sync.Shared<std.sync.Mutex<std.sys.Polle
 }
 
 fn End.close_line(mut e: End, i: u64, code: u64, reason: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    // The close is sent once. A peer that misses it is told that there is no such connection, once the goodbye had its time.
-    e.closed.retain() { c => c.1 > now }
-    e.closed.push((e.lines[i].quic.local_scids(), now + 3 * SECOND))
     let packet = std.bytes.Bytes.new()
     e.flush(i, now)
     let n = e.lines[i].quic.close(code, reason, mut packet, now) ?? 0
-    if n > 0 { e.send(i, packet.view_of()) }
+    if n > 0 && !e.send(i, packet.view_of()) { e.lines[i].quic.bye_unsent(now) }
     // Whoever has the poller waits for room, if this needs any.
     if e.link(e.lines[i].via) is .Some(k) && (link_push(mut e.links[k]) ?? true) { e.wake() }
     let conn = iroh.Conn { raw: e.lines[i].raw }
     e.events.retain() { x => !x.is_of(conn) }
-    e.drop_line(i, .None)
+    if n > 0 && e.lines[i].up { e.part_with(i) } else { e.drop_line(i, .None) }
 }
 
 priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
@@ -1080,7 +1257,7 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { b
 priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, owns, questions, trusted, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, questions, trusted, .. } = move e
     key.wipe()
     tls.close()
     distrust(move trusted)
@@ -1099,7 +1276,8 @@ priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
         hang_up_all(move gone, mut p)
         hang_up_all(move links, mut p)
     }
-    std.Vec.drain_with(move lines) { move l => let Line { quic, .. } = move l; quic.destroy() }
+    std.Vec.drain_with(move lines) { move l => end_line(move l) }
+    std.Vec.drain_with(move leaving) { move l => end_line(move l) }
     std.sys.Waker.release(move waker)
     poller_release(move poller)
 }
@@ -1119,12 +1297,29 @@ priv fn State.line(s: State, conn: iroh.Conn) -> (u64, u64) fails { iroh.Error }
 
 priv fn stream_id(s: iroh.Stream) -> bquic.wire.StreamId fails { iroh.Error } { bquic.wire.StreamId.from_raw(s.raw) catch { _ => fail iroh.Error.NotOpen } }
 
+/// Where something of `conn` is left to read after its end.
+priv fn State.past(s: State, conn: iroh.Conn) -> Option<(u64, u64)> {
+    for e in 0..s.ends.len_linear() { if s.ends[e].ended.find_index({ l => l.raw == conn.raw }) is .Some(k) { return .Some((e, k)) } }
+    .None
+}
+
+/// The app has read from the `k`th that is over: it stays while there is more.
+priv fn End.has_read(mut e: End, k: u64) { if e.ended[k].is_empty() { let _ = e.ended.try_remove(k) } else { e.ended[k].until = 0 } }
+
 priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes, max: u64) -> iroh.Read needs { bquic.native.Native } fails { iroh.Error } {
+    if s.past(stream.conn) is .Some((e, k)) {
+        defer s.ends[e].has_read(k)
+        return s.ends[e].ended[k].read(stream.raw, mut into, max)?
+    }
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     let state = s.ends[e].lines[i].quic.stream_state(id) catch { q => fail of_quic(q) }
-    if state.peer_reset is .Some(code) { fail iroh.Error.Reset { code } }
+    if state.peer_reset is .Some(code) {
+        let _ = s.ends[e].lines[i].unread.remove(stream.raw)
+        fail iroh.Error.Reset { code }
+    }
     let r = s.ends[e].lines[i].quic.stream_read(id, mut into, max) catch { q => fail of_quic(q) }
+    if r.fin || r.bytes_read < max { let _ = s.ends[e].lines[i].unread.remove(stream.raw) }
     // The peer may send more now, and has to hear of it: not of each read, but long before it runs out of room.
     // Once it is more than an eighth is soon enough to look.
     s.ends[e].lines[i].read += r.bytes_read
@@ -1248,6 +1443,24 @@ priv fn close_at(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding
     end_close(move e, std.sys.Clock.now())
 }
 
+/// Says goodbye to everybody, and closes once each has answered or can be given up, or after `ms`.
+priv fn close_politely(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, ms: u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs } fails { iroh.Error }
+{
+    let end = std.sys.Clock.now() + std.num.min(ms, 60_000) * MILLI
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let i = s.end(at.raw)?
+        while s.ends[i].lines.len_linear() > 0 { s.ends[i].close_line(0, 0, "", std.sys.Clock.now()) }
+    }
+    loop {
+        let left = std.sync.Shared.with_mutex(state) { mut s => s.ends[s.end(at.raw)?].leaving.len_linear() }
+        if left == 0 || std.sys.Clock.now() >= end { break }
+        // note: looks every 5 ms, so it waits that much too long at most.
+        let _ = next_event(state, at, 5)?
+    }
+    close_at(state, at)?
+}
+
 priv fn State.take(mut s: State, at: iroh.Binding) -> End fails { iroh.Error } {
     let i = s.end(at.raw)?
     let last = s.ends.len_linear() - 1
@@ -1313,8 +1526,16 @@ priv fn State.read_qlog(mut s: State, conn: iroh.Conn, mut into: std.bytes.Bytes
 
 priv fn State.close_conn(mut s: State, conn: iroh.Conn, code: u64, reason: str) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock } fails { iroh.Error } {
     for e in 0..s.ends.len_linear() { if s.ends[e].end_dial(conn.raw, std.sys.Clock.now()) { return } }
+    if s.past(conn) is .Some((e, k)) {
+        s.ends[e].events.retain() { x => !x.is_of(conn) }
+        let _ = s.ends[e].ended.try_remove(k)
+        return
+    }
     let (e, i) = s.line(conn)?
     s.ends[e].close_line(i, code, reason, std.sys.Clock.now())
+    s.ends[e].keep_leaving(LEAVING)
+    // Whoever waits has to learn until when.
+    s.ends[e].wake()
 }
 
 priv fn State.open(mut s: State, conn: iroh.Conn, one_way: bool) -> iroh.Stream needs { bquic.native.Native } fails { iroh.Error } {
@@ -1344,6 +1565,13 @@ priv fn State.send_datagram(mut s: State, conn: iroh.Conn, message: [u8], drop_o
 }
 
 priv fn State.read_datagram(mut s: State, conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } {
+    if s.past(conn) is .Some((e, k)) {
+        let .Some(d) = s.ends[e].ended[k].mail.pop_front() else { fail iroh.Error.NotOpen }
+        s.ends[e].ended[k].mail_held -= d.len() + MAIL_COST
+        into.push_bytes(d.view_of())
+        s.ends[e].has_read(k)
+        return true
+    }
     let (e, i) = s.line(conn)?
     if move s.ends[e].lines[i].mail.pop_front() is .Some(d) {
         s.ends[e].lines[i].mail_held -= d.len() + MAIL_COST
@@ -1409,9 +1637,14 @@ priv fn State.reset(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.
 }
 
 priv fn State.stop(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.native.Native } fails { iroh.Error } {
+    if s.past(stream.conn) is .Some((e, k)) && s.ends[e].ended[k].tails.find_index({ t => t.raw == stream.raw }) is .Some(t) {
+        let _ = s.ends[e].ended[k].tails.try_remove(t)
+        return s.ends[e].has_read(k)
+    }
     let (e, i) = s.line(stream.conn)?
     let id = stream_id(stream)?
     s.ends[e].lines[i].quic.stream_stop_sending(id, code) catch { q => fail of_quic(q) }
+    let _ = s.ends[e].lines[i].unread.remove(stream.raw)
     s.ends[e].wake()
 }
 
@@ -1465,4 +1698,5 @@ pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.
     fn export_key(conn: iroh.Conn, label: str, context: [u8], len: u64, mut into: std.bytes.Bytes) fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.export_key(conn, label, context, len, mut into)? } }
     fn read_datagram(conn: iroh.Conn, mut into: std.bytes.Bytes) -> bool fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.read_datagram(conn, mut into)? } }
     fn close(at: iroh.Binding) fails { iroh.Error } { close_at(state, at)? }
+    fn close_within(at: iroh.Binding, ms: u64) fails { iroh.Error } { close_politely(state, at, ms)? }
 }

@@ -1,0 +1,173 @@
+/// What arrived before a peer's goodbye belongs to the app, even if it reads it only afterwards.
+namespace iroh.live
+
+/// `a` and `b` are connected: how each calls it.
+priv fn joined(a: iroh.Binding, b: iroh.Binding) -> (iroh.Conn, iroh.Conn) needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let ours = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    let theirs: Option<iroh.Conn> = .None
+    let up = false
+    for _ in 0..1_000 {
+        if iroh.Endpoint.next(a, 5)? is .Some(.Connected { .. }) { up = true }
+        if iroh.Endpoint.next(b, 5)? is .Some(.Connected { conn, .. }) { theirs = .Some(conn) }
+        if up && theirs is .Some(c) { return (ours, c) }
+    }
+    fail std.NotFound {}
+}
+
+/// Everything that is left in `s`, and how that ended.
+priv fn rest_of(s: iroh.Stream) -> str needs { iroh.Endpoint } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        match try iroh.Endpoint.read(s, mut got, 7) {
+            .Ok(r) => {
+                if r.fin { return "${got.to_str() ?? "?"}, the end" }
+                if r.len == 0 { return "${got.to_str() ?? "?"}, more to come" }
+            },
+            .Err(.NotOpen) => { return "${got.to_str() ?? "?"}, not open" },
+            .Err(.Reset { code }) => { return "${got.to_str() ?? "?"}, reset $code" },
+            .Err(_) => { return "another error" },
+        }
+    }
+}
+
+/// `a` says its last words, waits until they are delivered if `waits`, and is gone. Its peer's app hears all the news before it
+/// reads: what it finds, and whether `a` was told that they arrived.
+priv fn last_words(waits: bool) -> (str, bool) needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let a = bind_as(0x33, config)?
+    let b = bind_as(0x77, config)?
+    let (ours, _) = joined(a, b)?
+    let s = iroh.Endpoint.open(ours)?
+    let _ = iroh.Endpoint.write(s, "the last words")?
+    iroh.Endpoint.deliver(s)?
+    let (found, delivered): (Option<iroh.Stream>, bool) = (.None, false)
+    if waits {
+        for _ in 0..1_000 {
+            if iroh.Endpoint.next(b, 1)? is .Some(.Readable { stream }) { found = .Some(stream) }
+            if iroh.Endpoint.next(a, 1)? is .Some(.Delivered { stopped: .None, .. }) {
+                delivered = true
+                break
+            }
+        }
+    } else { let _ = iroh.Endpoint.next(a, 5)? }
+    iroh.Endpoint.close(a)?
+    for _ in 0..1_000 {
+        let e = iroh.Endpoint.next(b, 5)?
+        if e is .Some(.Readable { stream }) { found = .Some(stream) }
+        if e is .Some(.Closed { .. }) { break }
+    }
+    let .Some(stream) = found else { return ("never heard of it", delivered) }
+    let what = rest_of(stream)
+    iroh.Endpoint.close(b)?
+    (what, delivered)
+}
+
+test "what a peer said right before its goodbye can still be read" {
+    provide { std.sys.Host, bquic.native.Native, Live } { assert last_words(false)?.0 == "the last words, the end" }
+}
+
+test "what a peer knows to be delivered can still be read after its goodbye" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (what, delivered) = last_words(true)?
+        assert delivered && what == "the last words, the end"
+    }
+}
+
+/// `b` of the test layers and of the network alike: a stream with its end, one without, one that is reset, and two messages, then `a`
+/// closes. What `b`'s app finds after `Closed`, and whether the handle is dead after that.
+priv fn all_kinds() -> Vec<str> needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (ours, theirs) = joined(a, b)?
+    for word in ["whole", "half", "reset"] {
+        let s = iroh.Endpoint.open(ours)?
+        let _ = iroh.Endpoint.write(s, word)?
+        if word == "whole" { iroh.Endpoint.finish(s)? }
+        if word == "reset" { iroh.Endpoint.reset(s, 5)? }
+    }
+    for word in ["one", "two"] { let _ = iroh.Endpoint.send_datagram(ours, word, false)? }
+    let streams: Vec<iroh.Stream> = []
+    // Everything has to be there: a message is not sent again after a goodbye.
+    let mail = false
+    for _ in 0..1_000 {
+        let _ = iroh.Endpoint.next(a, 1)?
+        let e = iroh.Endpoint.next(b, 1)?
+        if e is .Some(.Readable { stream }) && !streams.contains(stream) { streams.push(stream) }
+        if e is .Some(.Datagram { .. }) { mail = true }
+        if mail && streams.len() == 3 { break }
+    }
+    for _ in 0..20 {
+        let _ = iroh.Endpoint.next(a, 1)?
+        let _ = iroh.Endpoint.next(b, 1)?
+    }
+    iroh.Endpoint.close_conn(ours, 3, "that was all")?
+    for _ in 0..1_000 {
+        let _ = iroh.Endpoint.next(a, 1)?
+        if iroh.Endpoint.next(b, 5)? is .Some(.Closed { .. }) { break }
+    }
+    let found: Vec<str> = []
+    for s in streams { found.push(rest_of(s)) }
+    found.sort()
+    let message = std.bytes.Bytes.new()
+    while (try iroh.Endpoint.read_datagram(theirs, mut message)) == .Ok(true) { message.push_str(",") }
+    found.push(message.to_str() ?? "?")
+    found.push("${try iroh.Endpoint.read_datagram(theirs, mut message)} ${try iroh.Endpoint.close_conn(theirs, 0, "")}")
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    found
+}
+
+priv fn kinds_expected() -> Vec<str> { ["half, not open", ", reset 5", "whole, the end", "one,two,"] }
+
+test "after a goodbye streams are read to their end, a reset is told, and messages are there" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let found = all_kinds()?
+        assert found.len() == 5
+        let dead = found.pop()?
+        for one in kinds_expected() { assert found.contains(one) }
+        assert dead.contains("NotOpen") && !dead.contains("Ok")
+    }
+}
+
+test "in memory as on the network" {
+    provide { std.sys.Host, iroh.Endpoint.Test } {
+        let found = all_kinds()?
+        let dead = found.pop()?
+        for one in kinds_expected() { assert found.contains(one) }
+        assert dead.contains("NotOpen") && !dead.contains("Ok")
+    }
+}
+
+/// What an app finds that stops the only stream of a peer that has gone, instead of reading it.
+priv fn unwanted() -> bool needs { iroh.Endpoint } fails { iroh.Error, std.NotFound } {
+    let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (ours, theirs) = joined(a, b)?
+    let s = iroh.Endpoint.open(ours)?
+    let _ = iroh.Endpoint.write(s, "never mind")?
+    let (heard, over): (Option<iroh.Stream>, bool) = (.None, false)
+    for _ in 0..1_000 {
+        let _ = iroh.Endpoint.next(a, 1)?
+        let e = iroh.Endpoint.next(b, 5)?
+        if e is .Some(.Readable { stream }) {
+            heard = .Some(stream)
+            iroh.Endpoint.close_conn(ours, 0, "")?
+        }
+        if e is .Some(.Closed { .. }) {
+            over = true
+            break
+        }
+    }
+    let .Some(stream) = heard else { return false }
+    let stopped = (try iroh.Endpoint.stop(stream, 1)).is_ok()
+    // Nothing is left of the connection then.
+    let gone = (try iroh.Endpoint.read(stream, mut std.bytes.Bytes.new(), 9)) == .Err(iroh.Error.NotOpen) && (try iroh.Endpoint.close_conn(theirs, 0, "")).is_err()
+    iroh.Endpoint.close(a)?
+    iroh.Endpoint.close(b)?
+    over && stopped && gone
+}
+
+test "a stream that is stopped after the goodbye is let go of" {
+    provide { std.sys.Host, bquic.native.Native, Live } { assert unwanted()? }
+    provide { std.sys.Host, iroh.Endpoint.Test } { assert unwanted()? }
+}

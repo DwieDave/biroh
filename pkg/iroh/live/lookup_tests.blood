@@ -4,7 +4,7 @@ priv const ORIGIN: str = "irohdns.example"
 
 /// Both sides with iroh, by the id alone, over HTTP or a name server. True as for `dial` with the Rust peer.
 priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
-    let .Some(path) = peer_path() else { return true }
+    let path = peer_path()?
     let server = spawn(path, ["lookup"])?
     defer server.abort()
     let told = std.bytes.Bytes.new()
@@ -61,10 +61,12 @@ priv fn iroh_found(by_name: bool) -> bool needs { std.sys.Host, bquic.native.Nat
     true
 }
 
+@tag("iroh")
 test "finds an iroh endpoint by its id, and is found, through iroh's own server over HTTP" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_found(false)? }
 }
 
+@tag("iroh")
 test "finds an iroh endpoint by its id, and is found, through iroh's own name server" {
     provide { std.sys.Host, bquic.native.Native } { assert iroh_found(true)? }
 }
@@ -133,7 +135,7 @@ priv fn told_after(direct: bool, change: Change) -> (bool, Option<iroh.EndpointA
             s.ends[0].relay_up = false
             s.ends[0].tell_address()
         },
-        .SeenAt(at) => s.ends[0].saw(0, at),
+        .SeenAt(at) => s.ends[0].saw(0, at, now),
         .Network => s.ends[0].network_changed(),
     }
     s.ends[0].tell_tick(now)

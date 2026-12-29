@@ -462,7 +462,7 @@ layer Moody: Admission {
     }
 }
 
-test "requests for other pages are answered by who admits, and who may not stay is let go at once" {
+test "requests for other pages are answered by who admits, and who may not stay is let go within a second or two" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Moody } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
@@ -478,8 +478,32 @@ test "requests for other pages are answered by who admits, and who may not stay 
         run(mut relay, mut all)?
         assert !all[0].over
         assert ask(mut relay, "POST /v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nout", "")?.contains("\r\n\r\ntrue - - ")
-        run(mut relay, mut all)?
-        assert all[0].over
+        assert until(mut relay, mut all) { _, all => all[0].over }?
+    }
+}
+
+/// Everybody may stay, and every answer says how often that was asked.
+layer Asked: Admission {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer unwarp(move state)
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {}
+    fn stays(id: iroh.EndpointId) -> bool {
+        std.sync.Shared.with_mutex(state) { mut n => n += 1 }
+        true
+    }
+    fn answer(ask: Ask) -> Option<Reply> { .Some(Reply { status: "404 Not Found", json: "${std.sync.Shared.with_mutex(state) { mut n => n }}" }) }
+}
+
+test "a request does not make the relay look at all its clients" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Asked } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [1], .None)?
+        defer raw_close_all(move all)
+        let (began, last) = (std.sys.Clock.now(), 0u64)
+        for _ in 0..50 { last = std.num.parse_u64(ask(mut relay, "GET /v1/x HTTP/1.1\r\nHost: x\r\n\r\n", "")?.split("\r\n\r\n")[1])? }
+        // Once a second, whoever asks for what.
+        assert last <= (std.sys.Clock.now() - began) / SECOND + 2
     }
 }
 
@@ -539,7 +563,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native
         assert hear(a, b, stream, long.len(), 10_000)? == long
         iroh.Endpoint.close(b)?
 
-        let .Some(path) = peer_path() else { return true }
+        let path = peer_path()?
         let there = spawn(path, ["serve", "--at", url.clone(), "--ca", ca.clone()])?
         defer there.abort()
         let seen = std.bytes.Bytes.new()
@@ -562,6 +586,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native
     true
 }
 
+@tag("iroh")
 test "our endpoints and iroh's talk through our https relay, in every combination" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
         let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?
@@ -789,6 +814,18 @@ priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) ->
     times
 }
 
+/// Whether `clients` with the key of `at` get in. The test's clock runs ahead of the machine, and a login takes real time.
+priv fn gets_in(mut relay: RelayServer, at: iroh.Binding, clients: u64) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, iroh.Endpoint } fails { iroh.Error }
+{
+    for _ in 0..5_000 {
+        if inside(relay, 0x33) == clients { return true }
+        relay.step(0)?
+        let _ = iroh.Endpoint.next(at, 1)?
+    }
+    false
+}
+
 test "two endpoints with one key take turns at the relay ever more slowly, and one that comes back is not taken for two" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
         provide { WarpClock } {
@@ -802,11 +839,12 @@ test "two endpoints with one key take turns at the relay ever more slowly, and o
                 let a = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(a) ?? ()
                 assert ousted(mut relay, [a], 3)? == [0]
-                old[0].turn(true)
-                assert old[0].news().contains(iroh.RelayFrame.Replaced) && inside(relay, 0x33) == 2
+                assert gets_in(mut relay, a, 2)?
+                assert until(mut relay, mut old) { _, old => old[0].heard.contains(iroh.RelayFrame.Replaced) }?
                 // The relay lets go of both. Ours is back a second later.
                 relay.disconnect(id_of(0x33))
-                assert ousted(mut relay, [a], 5)? == [0] && inside(relay, 0x33) == 1
+                assert ousted(mut relay, [a], 5)? == [0]
+                assert gets_in(mut relay, a, 1)?
                 let b = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(b) ?? ()
                 // Waits of 1, 2, 4, 8, 16 and 32 seconds for each.

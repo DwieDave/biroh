@@ -1,5 +1,106 @@
 # Changes
 
+## 0.3.4
+
+bquic is v0.3.3 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
+
+**Take this version if you let peers connect that you don't fully trust.** It mends a weakness that came from reading our own code. We know of no case where somebody used it.
+
+- **A peer could set the pace at which biroh looks for a direct path to it,** and so how fast your side sends short packets to the addresses which that peer names: one that you dialled, and one that called you, if it came directly or your app trusts it. These could be addresses inside your own network, too. The packets carry nothing of yours, and the peer did not learn what came back. **Every version before 0.3.4 was open to this unless you changed something, since biroh has direct paths on by itself** (bquic alone has them off): with peers that keep to one path since 0.1.0, with several paths since 0.3.0. Now biroh looks up to five times in a row on a connection, while the peer's addresses come in, and from then on every five seconds at most, or after a minute if a peer names more than 64 addresses in between. A change of your own network still counts at once. bquic holds the pace of a peer that called you. If you take calls from strangers and can't update yet, set `max_paths`, which is there since 0.3.0, to 1: then biroh looks only for peers that your app trusts, and a connection has one path at a time.
+
+Also mended:
+
+- **Whoever tells you your own address,** the relay's host or a reflector, could make every connection look for paths again with each new answer, and the lookup server be told each time. Now a second change within five seconds waits for the next answer.
+- **A relay that lets you in and hangs up right away** was dialled again every second. Now the pauses grow to 30 seconds, and start over once it has kept you for that long.
+- **A relay of yours looked at all its clients after every request that `Admission.answer` got,** also a stranger's. Now it does so once a second, whoever asks. So somebody who may not stay is let go after a second or so, and no longer at once.
+- **Whoever receives a lot over a relay needs less memory at the peak.** One turn takes less from the relay's connection before QUIC reads it, and no message is copied on the way. Nothing changes for whoever sends, nor over a direct path.
+- For whoever measures: `take` and `keys` of `iroh-interop` take `--at URL` and then go only over the relay there, so that iroh's two ends and ours can be compared over the same one.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.3/docs/changes.md).
+
+## 0.3.3
+
+bquic is v0.3.2 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
+
+- **biroh builds and links for iOS,** from 17.4 on, for the iPhone and its simulator. CI builds and links an example for both, but does not run it there. [What is different on iOS](connections.md#iphone).
+- **`.Bbr` no longer falls nearly silent** after some round trips in which almost everything was lost. In bquic's simulation what came next waited for up to 1.7 seconds, and now for 64 ms. We have not seen the fault on a real line. The default, `.Cubic`, never had it.
+- For whoever measures: every round of `iroh_speed` takes `port=N` and `key=BYTE`, so that several can run side by side. `leave` shows whether a peer on a relay that was busy hears the goodbye.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.2/docs/changes.md).
+
+Known:
+
+- **A peer can set the pace at which biroh looks for a direct path to it,** and so make your side send short packets to addresses of its choice. All versions before 0.3.4 have it, [which mends it and says more](#034).
+
+## 0.3.2
+
+bquic is v0.3.0 now.
+
+**What had arrived before a connection ended can still be read,** whether the peer closed it or it was lost. Until now it was gone. After `Closed`, `read` gives what is left of a stream and `read_datagram` what is left of the messages, until you have read it all, call `stop` or `close_conn`, or have read nothing for a minute. What is kept is bounded, and the oldest goes first. The newest connection always keeps what it left. When you close a connection yourself, what you have not read is thrown away.
+
+A stream that the peer had finished ends with `fin`, as always. One that it had not finished gives what arrived and then fails with `NotOpen`: it was cut, so don't take it for whole. One that it had reset fails with `Reset`.
+
+This goes for what has reached your side. What was still on its way is lost as before, so let the side that receives last close the connection.
+
+Also mended:
+
+- **A goodbye that gets lost is said again** when no answer comes, as long as our binding is open. That also goes for one our own socket did not take.
+- **On a Mac, over a direct path, a goodbye could be closed away unread** when the peer's program ended right after it. The connection then seemed open until `idle_ms` was over.
+- **A relay on several threads threw away packets of a fast sender** when the receiving client's thread did not run for some milliseconds, although the client could have taken more. QUIC sends them again, which costs time. Now eight times `queue` may wait for such a client, 2 MiB unless you set it. Once 64 times `queue` waits at one thread, 16 MiB, each of its clients is back at `queue`. So is a client whose own socket is full.
+- **When long packets stop arriving, biroh tries them again after a minute,** as iroh does. Before, it was ten.
+- **On Linux one turn takes in 256 packets at most.** With 0.3.1 it could be up to 4,608, and a message had to wait behind them. We have a test for the limit and have not measured how much sooner a message comes.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.0/docs/changes.md).
+
+New:
+
+- `close_within(at, ms)` closes an endpoint like `close`, but first waits until every peer has answered the goodbye or can't be reached any more, for `ms` at most and never longer than a minute. iroh waits up to 3,000. That it returns is no promise that the goodbye was heard: a peer that stays silent counts as out of reach after three timeouts, on a fast line a tenth of a second. It still hears the goodbye if it reads later and nothing got lost.
+- `accept` in `iroh.wait` also gives you a peer that opened a stream, spoke and went before you looked. One that sent only messages and went is still not accepted.
+- A relay on several threads sends a small packet that is alone from the thread that read it when the other one sleeps. Before, it woke the other one for it.
+
+What a program may have to change:
+
+- The tag of `bquic.native` has to be v0.3.0.
+- **`RelayServerConfig.queue` allows more with `run` than before:** up to eight times that for one client, and about 64 times that for each thread. If you lowered it to save memory, lower it again. With `step` it means what it did.
+- A layer of your own for `iroh.Endpoint` has to have `close_within`.
+- `Endpoint.Test` now keeps what the other side did before it closed the connection. A test that expects `Closed` as the very next event may see `Opened` or `Readable` first.
+- In `iroh.wait` a stream that was cut gives what arrived and then fails with `Closed` and the reason. One that was finished ends like any other, and one that was reset fails with `Reset`.
+- Whoever runs our tests: without iroh's program the tests against iroh now fail. `blood test --skip-tag iroh` leaves them out, see [testing](testing.md).
+
+0.3.2 and 0.3.1 or 0.3.0 can call each other. We tried that directly and over each other's relay, but not a move from the relay to a direct path.
+
+Known:
+
+- **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. 0.3.3 mends it.
+- **A short message beside a large transfer waits longer than with 0.3.1's relay** when the relay runs on several threads: more of the transfer may now lie before it. In the median a key press came back after 0.91 ms instead of 0.49, and through iroh's relay after 1.26. 0.3.1's relay kept that wait short by throwing packets away. The transfer beside it now runs at 977 MB/s instead of 593. That was over https on a busy Mac, with nothing but the relay between the two, on 29 December 2026. On a calm Mac an earlier state of 0.3.2 was 1.3 % slower in such a transfer than 0.3.0. We have not measured the final one there.
+
+## 0.3.1
+
+bquic is v0.2.1 now. What that mends:
+
+- **A new direct path that works one way only.** When everything then falls silent for a while, the connection keeps the path that had worked and goes on when the relay is back. In 0.3.0 it could end.
+- **A program that was stopped for a few seconds,** such as an app in the background, goes on at once. In 0.3.0 a message that got lost then came back after 5 to 9 seconds.
+- **After a long gap in the line** a connection goes on within about two seconds. In 0.3.0 that could take as long again as the gap.
+- A peer that closes the connection gets an answer, so it is done after one round trip.
+- A flood of packets from made-up addresses no longer takes all places of a `DiscoveryServer`.
+- **`.Bbr` finds back to its rate.** Over 40 seconds its transfer is now 2 to 3 % faster than 0.2.2's on all three lines we measured, and messages take about as long. On the line of 100 ms 0.3.0 was 6 % slower than 0.2.2.
+
+bquic's own tests and simulations show the first two. We have not made them happen in biroh.
+
+What a program has to change: `DiscoveryServer.bind` needs `std.sys.Clock`. Whoever doesn't call it changes nothing but the versions, and the tag of `bquic.native` has to be v0.2.1.
+
+0.3.0 and 0.3.1 can call each other. We tried that directly and over each other's relay. We have no test in which the two move from the relay to a direct path.
+
+Known:
+
+- On Linux a short message beside a large download may wait until up to four full receives are worked through, together up to 4,608 packets. We found this by reading the code and have not measured it.
+- **A message alone comes back later than with 0.3.0** when there is no line between: after 0.091 ms instead of 0.088 in the median, and 99 % come back within 0.25 ms instead of 0.17. For iroh we measured 0.141 and 0.28 ms, in another run. During a transfer the message comes back 7.5 % sooner than with 0.3.0, and the transfer is 13 % faster. See the [benchmarks](benchmarks.md#without-a-line-between).
+- What 0.3.0 says about a message alone through our https relay still holds.
+- **What you have not read when the peer's goodbye comes is lost.** Data that had arrived but was not read yet can't be read any more: `read` and `read_datagram` fail with `NotOpen`, also when the sender had its `Event.Delivered`. Until 0.3.2, let the side that receives last close the connection. We tested this on 0.2.2, 0.3.0 and 0.3.1, on a Mac. By the code it is the same in every earlier version and on every system. iroh still gives such data out, but the documentation of its `Connection::close` warns that they may be lost, and gives the same advice.
+- **A closed connection may seem open to the other side for a while,** until `idle_ms` is over, 30 seconds unless you set it. 0.3.0 has this too. It can happen in two ways:
+  - On a Mac, over a direct path: when the peer closed the connection and its program ended at once, our side could close its socket for that peer without reading the goodbye that lay in it. By the code, the last data the peer sent just before can go with it. On Linux there is no such socket, which we also know from the code only. 0.3.2 mends this.
+  - The goodbye gets lost on its way. It is sent once and not repeated. 0.3.2 says it again when no answer comes, but not when a program closes its whole endpoint with `close`. For that there will be `close_within`, which waits for the answer for a while.
+
 ## 0.3.0
 
 **Short messages now wait longer behind a large transfer, unless you set BBR.** The default for `congestion` is `.Cubic`, as in iroh, and no longer `.Bbr`. On a line of 20 Mbit/s and 40 ms with a long queue, a message sent during a transfer of 40 seconds came back after 460 ms in the median, with v0.2.2 after 117. The slowest took 583 ms instead of 309. The transfer itself was 5 % faster. That was on a busy Mac with a simulated line, on 26 December 2026. This brings the old way back, and [this is what it trades](connections.md#speed-settings):
@@ -9,6 +110,8 @@ iroh.Config { alpns: ["example/1"], congestion: .Bbr }
 ```
 
 With it, the median message comes back 6 % sooner on that line than with 0.2.2, and the transfer is as fast. **On a line of 100 ms the transfer with `.Bbr` is slower than with 0.2.2** when it takes long: by 6 % over 40 seconds, in 16 of 20 pairs of runs. Over 12 seconds there was no clear difference.
+
+The values of the runs over 40 seconds in this section are in [`measured-pairs.json` of v0.3.0](https://github.com/DwieDave/biroh/blob/v0.3.0/pkg/iroh/speed/measured-pairs.json). The file here has those of 0.3.1.
 
 The new default against 0.2.2's, on the other lines we measured:
 
@@ -43,7 +146,6 @@ What a program written for 0.2 has to change:
 
 Known:
 
-- If a new direct path carries packets one way only, and within its first seconds both it and the relay fall silent for 15 to 30 seconds, the connection can end although the relay is back. Connect again when `Event.Closed` comes. A later bquic will keep the path that is known to work. We found this by reading the code and by simulating it in bquic, and have not seen it in biroh. It is new against 0.2.2, which had one path at a time.
 - A message alone takes about 0.02 ms longer through our https relay than through iroh's, 0.194 ms against 0.175 in the median. During a transfer it takes half as long. See the [benchmarks](benchmarks.md#our-https-relay-and-irohs).
 
 ## 0.2.2

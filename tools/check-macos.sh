@@ -1,6 +1,6 @@
 #!/bin/sh
-# CI's steps for macOS, on your own Mac with Apple silicon, for when GitHub has none free. Takes some minutes, needs Blood 0.0.23
-# and Rust, and changes nothing that is committed.
+# CI's steps for macOS, on your own Mac with Apple silicon, for when GitHub has none free. Takes some minutes, needs Blood 0.0.23,
+# Rust and Xcode with the SDK of iOS, and changes nothing that is committed.
 #     tools/check-macos.sh
 set -eu
 cd "$(dirname "$0")/.."
@@ -15,6 +15,7 @@ blood --version
 step cargo build --release --locked --manifest-path pkg/iroh/interop/Cargo.toml
 step blood pkg fetch
 step blood check
+step examples/ios/build.sh
 export IROH_INTEROP="$PWD/pkg/iroh/interop/target/release/iroh-interop"
 step blood test
 step blood lint

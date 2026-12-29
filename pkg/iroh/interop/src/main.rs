@@ -2,13 +2,14 @@
 //!
 //!   iroh-interop identity                         fixed-key values, one "name value" per line
 //!   iroh-interop serve [--relay [--tls] | --at URL [--ca PEM]] [--udp] [--classic]   accept and echo until stdin closes
-//!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S
+//!   iroh-interop load --relay URL [--ca PEM] [--token T] --pairs N --window N --size B --seconds S [--every MS]
 //!   iroh-interop idle --relay URL [--ca PEM] [--token T] --clients N --seconds S
 //!   iroh-interop connect ID (--addr A | --relay URL [--ca PEM]) [--classic] [--early] [--more]   send one line, print the echo
 //!   iroh-interop seen --relay URL --ca PEM --port N   where the relay's host sees iroh, which asks it by QUIC at that port
 //!   iroh-interop lookup                           iroh's lookup server, for HTTP and DNS, until stdin closes
-//!   iroh-interop take [--shaped] [--pauses]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
-//!   iroh-interop keys [--port N] [--long | --longer]   what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
+//!   iroh-interop take [--shaped] [--pauses] [--at URL]       what `iroh_speed take` does, on 127.0.0.1:45002, or [::1] behind line.c
+//!   iroh-interop keys [--port N] [--long | --longer] [--at URL]   what `iroh_speed keys` does, towards 127.0.0.1:N, 45002 by itself
+//!                                                 With --at both only go over the relay there.
 //!
 //! --relay runs iroh's own relay inside; --at uses one that is there. With --udp the peer takes packets directly, too. --ca names the only root to trust.
 //!
@@ -418,10 +419,10 @@ async fn lookup() -> Res<()> {
 }
 
 /// Reads all that comes until the other side goes, and sends key presses back.
-async fn take(shaped: bool, pauses: bool) -> Res<()> {
+async fn take(shaped: bool, pauses: bool, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>) -> Res<()> {
     // Behind line.c on IPv6 only: iroh would find the way past it otherwise.
     let at = if shaped { (Ipv6Addr::LOCALHOST, 45_002).into() } else { (Ipv4Addr::LOCALHOST, 45_002).into() };
-    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), None, None, false, at, false).await?;
+    let ep = endpoint(SecretKey::from_bytes(&[2; 32]), relay, ca, false, at, false).await?;
     let conn = ep.accept().await.ok_or("closed")?.await?;
     while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
         tokio::spawn(async move {
@@ -456,9 +457,13 @@ async fn take(shaped: bool, pauses: bool) -> Res<()> {
 }
 
 /// How long one byte takes there and back every 5 ms, for 2 seconds alone and for `beside` beside a stream that never ends.
-async fn keys(port: u16, beside: u64) -> Res<()> {
-    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), None, None, false, (Ipv4Addr::LOCALHOST, 45_001).into(), false).await?;
-    let to = EndpointAddr::new(SecretKey::from_bytes(&[2; 32]).public()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+async fn keys(port: u16, beside: u64, relay: Option<RelayUrl>, ca: Option<CertificateDer<'static>>) -> Res<()> {
+    let to = EndpointAddr::new(SecretKey::from_bytes(&[2; 32]).public());
+    let to = match &relay {
+        Some(url) => to.with_relay_url(url.clone()),
+        None => to.with_ip_addr((Ipv4Addr::LOCALHOST, port).into()),
+    };
+    let ep = endpoint(SecretKey::from_bytes(&[1; 32]), relay, ca, false, (Ipv4Addr::LOCALHOST, 45_001).into(), false).await?;
     let conn = ep.connect(to, SPEED).await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
     let sent = Arc::new(AtomicU64::new(0));
@@ -529,7 +534,7 @@ async fn echo_packets(mut client: Client) -> Res<()> {
 
 /// Keeps `window` packets of `size` bytes under way to `to` and back. Round trip times in
 /// microseconds, and how many never came back.
-async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: usize, until: Instant) -> Res<(Vec<u32>, usize)> {
+async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: usize, until: Instant, every: Duration) -> Res<(Vec<u32>, usize)> {
     let start = Instant::now();
     let packet = |now: Instant| {
         let mut data = vec![0u8; size.max(8)];
@@ -546,6 +551,9 @@ async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: us
                 RelayToClientMsg::Datagrams { datagrams, .. } => {
                     let sent = u64::from_le_bytes(datagrams.contents[..8].try_into()?);
                     times.push((((Instant::now() - start).as_nanos() as u64 - sent) / 1000) as u32);
+                    if !every.is_zero() {
+                        tokio::time::sleep(every).await;
+                    }
                     client.send(packet(Instant::now())).await?;
                 }
                 RelayToClientMsg::Ping(data) => client.send(ClientToRelayMsg::Pong(data)).await?,
@@ -563,7 +571,8 @@ async fn round_trips(mut client: Client, to: EndpointId, window: usize, size: us
     Ok((times, lost))
 }
 
-async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64) -> Res<()> {
+/// With `every` each pair rests that long between its packets, as somebody who types does.
+async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64, every: Duration) -> Res<()> {
     let mut ready = Vec::new();
     for _ in 0..pairs {
         let echo_key = SecretKey::generate();
@@ -573,7 +582,7 @@ async fn load(to: Target, pairs: usize, window: usize, size: usize, seconds: u64
     }
     let start = Instant::now();
     let until = start + Duration::from_secs(seconds);
-    let running: Vec<_> = ready.into_iter().map(|(c, id)| tokio::spawn(round_trips(c, id, window, size, until))).collect();
+    let running: Vec<_> = ready.into_iter().map(|(c, id)| tokio::spawn(round_trips(c, id, window, size, until, every))).collect();
     let (mut times, mut lost) = (Vec::new(), 0);
     for task in running {
         let (t, l) = task.await??;
@@ -607,9 +616,10 @@ async fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let ca = value("--ca").map(CertificateDer::from_pem_file).transpose()?;
+    let at = value("--at").map(|u| u.parse()).transpose()?;
     match args.first().map(String::as_str) {
         Some("identity") => identity(),
-        Some("serve") => serve(value("--at").map(|u| u.parse()).transpose()?, ca, flag("--relay"), flag("--tls"), flag("--classic"), flag("--udp")).await?,
+        Some("serve") => serve(at, ca, flag("--relay"), flag("--tls"), flag("--classic"), flag("--udp")).await?,
         Some("connect") => {
             let id = args.get(1).ok_or("connect needs an id")?.parse()?;
             let addr = value("--addr").map(|a| a.parse()).transpose()?;
@@ -622,14 +632,15 @@ async fn main() -> Res<()> {
         }
         #[cfg(feature = "lookup")]
         Some("lookup") => lookup().await?,
-        Some("take") => take(flag("--shaped"), flag("--pauses")).await?,
-        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--longer") { 40 } else if flag("--long") { 12 } else { 5 }).await?,
+        Some("take") => take(flag("--shaped"), flag("--pauses"), at, ca).await?,
+        Some("keys") => keys(value("--port").map_or(Ok(45_002), |p| p.parse())?, if flag("--longer") { 40 } else if flag("--long") { 12 } else { 5 }, at, ca).await?,
         Some(what @ ("load" | "idle")) => {
             let number = |name: &str| -> Res<usize> { Ok(value(name).ok_or(format!("{name} is missing"))?.parse()?) };
             let url = value("--relay").ok_or("--relay is missing")?.parse()?;
             let (to, seconds) = (Target { url, ca, token: value("--token") }, number("--seconds")? as u64);
             if what == "load" {
-                load(to, number("--pairs")?, number("--window")?, number("--size")?, seconds).await?
+                let every = value("--every").map(|ms| ms.parse()).transpose()?.unwrap_or(0);
+                load(to, number("--pairs")?, number("--window")?, number("--size")?, seconds, Duration::from_millis(every)).await?
             } else {
                 idle(to, number("--clients")?, seconds).await?
             }

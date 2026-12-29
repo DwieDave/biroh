@@ -7,7 +7,8 @@ priv const DISCOVERY: str = "/iroh-qad/0"
 
 /// Tells endpoints which address their packets come from, as iroh's relays do: iroh asks it, and whoever sets
 /// `iroh.Relay.discovery_port`. It runs beside a relay with the same certificate, in a task of its own.
-// No Retry, so a flood of made-up addresses can take all places for ten seconds. The relay itself does not depend on it.
+// From 256 unfinished handshakes on it answers with a Retry, so made-up addresses take no more places. The relay itself does not
+// depend on it.
 pub linear struct DiscoveryServer {
     priv quic: bquic.live.Server,
     pub addr: std.sys.SocketAddr,
@@ -43,6 +44,7 @@ fn End.ask_anew(mut e: End) needs { bquic.native.Native } {
         e.socks[i].by = .None
         // An answer still on its way is about the network before.
         e.socks[i].asked = .None
+        e.socks[i].seen_at = 0
         e.socks[i].scouted = 0
     }
 }
@@ -99,14 +101,16 @@ fn End.hear_scout(mut e: End, i: u64, packet: [u8], from: std.sys.SocketAddr, no
     if (try e.socks[i].scout[0].read_packet(packet, near, from, now)) is .Err(_) { return drop_scouts(move std.mem.replace(mut e.socks[i].scout, Vec.new_linear())) }
     if e.socks[i].scout[0].seen_at() is .Some(at) {
         let at = unmapped(at)
-        if at.is_v4() == near.is_v4() { e.saw(i, at) }
+        if at.is_v4() == near.is_v4() { e.saw(i, at, now) }
     }
 }
 
-/// Somebody outside sees the packets of socket `i` come from `at`.
-fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr) needs { std.sys.Net } {
-    if e.socks[i].seen == .Some(at) { return }
+/// Somebody outside sees the packets of socket `i` come from `at`. Every connection looks for paths again then and the lookup server
+/// is told, so a second change right after the first waits until we are told again.
+fn End.saw(mut e: End, i: u64, at: std.sys.SocketAddr, now: u64) needs { std.sys.Net } {
+    if e.socks[i].seen == .Some(at) || (e.socks[i].seen is .Some(_) && now < e.socks[i].seen_at + LEAST_NS) { return }
     e.socks[i].seen = .Some(at)
+    e.socks[i].seen_at = now
     e.tell_address()
 }
 

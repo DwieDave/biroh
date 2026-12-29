@@ -337,7 +337,10 @@ pub enum Event {
     DatagramWritable { conn: Conn },
     /// After `open`, or with `one_way` `open_one_way`, failed with `StreamLimit`: the peer allows more of them.
     StreamsAvailable { conn: Conn, one_way: bool },
-    /// The connection is over, or never came up. Its handles are dead.
+    /// The connection is over, or never came up. Its handles are dead, but for one thing: if the peer ended it, or it was lost, what had
+    /// arrived of streams and messages can still be read, to its end. After that, after a minute without a read, or with
+    /// `stop` or `close_conn`, it is gone. What an endpoint keeps of all such connections is bounded: the oldest goes first.
+    /// The newest is kept however much it holds, which is no more than its own windows let it hold before.
     Closed { conn: Conn, why: Close },
     /// The connection goes to this address now, or through the relay for `.None`. Nothing is lost.
     Moved { conn: Conn, direct: Option<std.sys.SocketAddr> },
@@ -459,7 +462,9 @@ pub shareable service Endpoint {
     fn trust(_conn: Conn) {}
     /// This machine's network is another now, or may be: what was set up for a path is made anew.
     fn network_changed(_at: Binding) {}
-    /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side.
+    /// Closes at once, or gives up a dial: what was not delivered is lost, and no event follows on this side. The peer's app can read what
+    /// had arrived. An iroh peer promises that to nobody, so let the side that reads last close. If the goodbye gets
+    /// lost, a peer that sends is told again, as long as the binding is open.
     fn close_conn(conn: Conn, code: u64, reason: str) fails { Error };
     fn open(conn: Conn) -> Stream fails { Error };
     /// Opens a stream that only we write to.
@@ -522,6 +527,11 @@ pub shareable service Endpoint {
     /// qlog's viewers (.sqlog). 4 MiB are kept, so ask often, and once more after `Closed`: the ends of the last 16 connections are kept.
     fn read_qlog(_conn: Conn, mut _into: std.bytes.Bytes) -> bool fails { Error } { fail not_yet() }
     /// Closes every connection and the binding. A `next` under way fails with `NotOpen`. With a relay this waits until it has
-    /// read what was sent last, for a second at most.
+    /// read what was sent last, for a second at most. A peer whose goodbye gets lost notices only after its `idle_ms`.
     fn close(at: Binding) fails { Error };
+    /// The same, but first says goodbye to every peer and waits until each has answered, or can't be reached, for `ms` at most, never
+    /// more than a minute. 3,000 is what iroh takes. Whoever sends meanwhile is told again. That it returns is no promise that the
+    /// goodbye was heard: a peer that stays silent counts as out of reach after three timeouts, on a fast line a tenth of a second. It
+    /// still hears the goodbye if it reads later and nothing got lost.
+    fn close_within(at: Binding, ms: u64) fails { Error };
 }

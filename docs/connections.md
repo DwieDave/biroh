@@ -77,13 +77,22 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 ## Speed settings
 
-- **`congestion`** decides how fast a connection sends. The default is `.Cubic`, as in iroh. It sends more until something is lost, so it fills a line's queue, and short messages wait behind a large transfer. `.Bbr` (v3) hardly fills the queue and keeps them quick. In exchange the transfer was slower than iroh's on a busy machine, by 3 to 7 % in [our runs](benchmarks.md#a-message-during-a-large-transfer), except where the queue is very short: there it is much faster. 0.2's BBR also took [more than its share](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md#sharing-a-line) of a line with a short queue. We haven't measured that again.
+- **`congestion`** decides how fast a connection sends. The default is `.Cubic`, as in iroh. It sends more until something is lost, so it fills a line's queue, and short messages wait behind a large transfer. `.Bbr` (v3) hardly fills the queue and keeps them quick. In exchange the transfer was slower than iroh's on lines of 20 Mbit/s, by 2 to 6 % in [our runs](benchmarks.md#a-message-during-a-large-transfer), except where the queue is very short: there it is much faster. 0.2's BBR also took [more than its share](https://github.com/DwieDave/biroh/blob/72646cc/docs/benchmarks.md#sharing-a-line) of a line with a short queue. We haven't measured that again.
 - **`max_stream_window`** is how much a stream may hold that its reader hasn't taken yet. A stream carries at most that much per round trip. The default is 1.25 MB, as in iroh: less than 100 Mbit/s at 100 ms. A larger value lets it grow while the reader keeps up. It costs memory: a stream that grew and is then left unread can hold that much at each end, and a peer may have 128 streams open.
 - **`max_packet`** lowers the longest packet, in both directions. You rarely need it: biroh probes what the path carries, up to 8,940 bytes.
 
 ## Your own event loop
 
 `next` waits and does the work. If your app waits for other sockets too, take the poller with `lend` and call `work` instead. `work` never looks up names, because a resolver can take many seconds. It hands you `Event.LookUp`, and the relay stays down until you pass the answer to `found`.
+
+## iPhone
+
+For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an example](../examples/ios/build.sh) for both. It is not run there.
+
+- `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL in `ios/lib` (or `ios-sim/lib`) of the folder that `blood pkg info bquic.native` names.
+- There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
+- `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
+- **Name whom to trust.** iOS has no folder of certificates that OpenSSL could read, so with the defaults every relay and lookup server with https is refused. Set `roots: .Some(iroh.MOZILLA_ROOTS)` or your own list in `iroh.Config`, or the relay's `ca_sha256`. `iroh.Config.n0` does it for you. A proxy that is itself spoken to over TLS always needs the system's roots, so it can't be used there.
 
 ## Other limits
 

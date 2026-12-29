@@ -168,6 +168,7 @@ priv layer Broken: iroh.Endpoint {
     fn reset(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn stop(_stream: iroh.Stream, _code: u64) fails { iroh.Error } { fail .NotOpen }
     fn close(_at: iroh.Binding) fails { iroh.Error } {}
+    fn close_within(_at: iroh.Binding, _ms: u64) fails { iroh.Error } {}
 }
 
 test "why the network work ended is said, and whoever waits is told that it did" {
@@ -238,5 +239,24 @@ test "one-way streams, a message, and what the other side has or refuses" {
             assert given? == ("a message", .Some(5))
             assert heard? == "200000 a message"
         }
+    }
+}
+
+test "a peer that came, spoke and went before anybody looked is still accepted and heard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, iroh.Endpoint.Test, Board.Live } {
+        let (a, b) = (bound()?, bound()?)
+        let conn = iroh.Endpoint.connect(a.at, b.address()?, ALPN)?
+        let s = iroh.Endpoint.open(conn)?
+        let _ = iroh.Endpoint.write(s, "the last words")?
+        iroh.Endpoint.finish(s)?
+        iroh.Endpoint.close_conn(conn, 4, "bye")?
+        while iroh.Endpoint.next(b.at, 0)? is .Some(event) { Board.tell(b.at, event) }
+        let peer = b.accept()?
+        let heard = b.accept_stream(peer.conn)?
+        assert b.read_to_end(heard, 100)?.to_str()? == "the last words"
+        assert (try b.accept_stream(peer.conn)) == .Err(.Closed(.ByPeer { code: 4, reason: "bye" }))
+        assert b.closed(peer.conn)? == .ByPeer { code: 4, reason: "bye" }
+        a.shut()
+        b.shut()
     }
 }

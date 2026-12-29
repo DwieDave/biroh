@@ -95,7 +95,7 @@ fn End.came_second(mut e: End, i: u64, first: u64, now: u64) needs { bquic.nativ
 fn End.hush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let packet = std.bytes.Bytes.new()
     let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
-    if n > 0 { e.send(i, packet.view_of()) }
+    if n > 0 { let _ = e.send(i, packet.view_of()) }
 }
 
 /// Ends the ways of dials that have their connection. While that is on the relay the direct ones go on.

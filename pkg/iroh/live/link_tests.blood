@@ -71,6 +71,32 @@ test "an address needs no lookup" {
     }
 }
 
+test "a relay that lets us in and hangs up is dialled ever less often, until it holds" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let l = link_new(iroh.Relay { url: "http://127.0.0.1:1" })?
+        defer link_close(move l, mut poller)
+        let (now, pauses): (u64, Vec<u64>) = (1_000 * SECOND, [])
+        for held in [1u64, 1, 1, 1, 1, 1, 1, 40, 1] {
+            let notes: Vec<Note> = []
+            l.stage = .Upgrading
+            l.heard = now
+            // The relay's word that we are in.
+            Link.take(mut l, [2u8], key, mut notes)?
+            assert l.stage == .Ready
+            now += held * SECOND
+            l.heard = now - QUIET_NS
+            stepped(mut l, mut poller, key, now, mut notes)
+            assert downs(notes) == ["the relay went silent"]
+            pauses.push((l.due - now) / SECOND)
+        }
+        assert pauses == [1, 2, 4, 8, 16, 30, 30, 1, 2]
+    }
+}
+
 test "no mask comes twice" {
     provide { std.sys.Host, bquic.native.Native } {
         let poller = std.sys.Poll.open()?

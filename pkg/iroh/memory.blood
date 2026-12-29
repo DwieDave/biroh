@@ -24,8 +24,8 @@ priv struct Pipe {
 /// `ways[side]` is what that side writes.
 priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 
-/// `mail[side]` is what that side was sent, and `told[side]` whether it knows.
-priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2] }
+/// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
+priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2] }
 
 priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup>, take_early: bool, tickets: u64 }
 
@@ -130,7 +130,7 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     let there = target ?? from
     let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !how.alpns.any({ a => n.ends[there].alpns.contains(a) }) { .Some(.NoProtocol) } else { .None }
     let early = how.early && n.ends[from].tickets > 0 && n.ends[there].take_early && n.conns.any({ c => c.up && c.ends == [from, there] })
-    n.conns.push(MemConn { ends: [from, there], open: refused is .None, up: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2] })
+    n.conns.push(MemConn { ends: [from, there], open: refused is .None, up: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
     if refused is .Some(why) {
         n.tell(conn, .Closed { conn, why: why.clone() })
         return conn
@@ -180,14 +180,26 @@ priv fn Network.counters(n: Network, at: Binding) -> Counters fails { Error } {
 
 priv fn forget(mut events: Vec<Event>, conn: Conn) { events.retain() { e => !e.is_of(conn) } }
 
+priv fn Pipe.has_left(p: Pipe) -> bool { p.told && (p.at < p.bytes.len() || p.fin || p.reset != .None) }
+
+/// Whether `conn`'s side was sent anything that it has not read.
+priv fn Network.has_left(n: Network, conn: Conn) -> bool {
+    n.conns[conn.index()].streams.any({ s => s.ways[conn.other().side()].has_left() }) || !n.conns[conn.index()].mail[conn.side()].is_empty()
+}
+
+/// Whether `conn` is over and its side has not read everything.
+priv fn Network.is_past(n: Network, conn: Conn) -> bool { conn.index() < n.conns.len() && n.conns[conn.index()].left[conn.side()] }
+
 priv fn Network.close_conn(mut n: Network, conn: Conn, code: u64, reason: str) fails { Error } {
+    let end = if conn.index() < n.conns.len() { n.conns[conn.index()].ends[conn.side()] } else { fail .NotOpen }
+    if n.is_past(conn) {
+        n.conns[conn.index()].left[conn.side()] = false
+        return forget(mut n.ends[end].events, conn)
+    }
     n.check(conn)?
     n.conns[conn.index()].open = false
-    n.conns[conn.index()].streams.clear()
-    for side in [conn, conn.other()] {
-        let end = n.conns[conn.index()].ends[side.side()]
-        forget(mut n.ends[end].events, side)
-    }
+    forget(mut n.ends[end].events, conn)
+    n.conns[conn.index()].left[conn.other().side()] = n.has_left(conn.other())
     n.tell(conn.other(), .Closed { conn: conn.other(), why: .ByPeer { code, reason: reason.clone() } })
 }
 
@@ -200,7 +212,7 @@ priv fn Network.open(mut n: Network, conn: Conn, one_way: bool) -> Stream fails 
 
 /// Fails for the half that a one-way stream does not have: the opener only writes, the other only reads.
 priv fn Network.check_half(n: Network, s: Stream, writes: bool) fails { Error } {
-    n.check_stream(s)?
+    if !writes && n.is_past(s.conn) { if s.index() >= n.conns[s.conn.index()].streams.len() { fail .NotOpen } } else { n.check_stream(s)? }
     if s.is_one_way() && (n.conns[s.conn.index()].streams[s.index()].opener == s.conn.side()) != writes { fail .NotOpen }
 }
 
@@ -220,10 +232,14 @@ priv fn Network.send_datagram(mut n: Network, conn: Conn, message: [u8]) -> bool
 }
 
 priv fn Network.read_datagram(mut n: Network, conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } {
-    n.check(conn)?
+    if !n.is_past(conn) { n.check(conn)? }
     if move n.conns[conn.index()].mail[conn.side()].pop_front() is .Some(d) {
         into.push_bytes(d.view_of())
         return true
+    }
+    if n.is_past(conn) {
+        n.conns[conn.index()].left[conn.side()] = n.has_left(conn)
+        fail .NotOpen
     }
     n.conns[conn.index()].told[conn.side()] = false
     false
@@ -270,14 +286,23 @@ priv fn Network.read(mut n: Network, s: Stream, mut into: std.bytes.Bytes, max: 
     n.check_half(s, false)?
     let (i, side) = (s.conn.index(), s.conn.other().side())
     let way = n.conns[i].streams[s.index()].ways[side]
-    if way.reset is .Some(code) { fail .Reset { code } }
+    if way.reset is .Some(code) {
+        n.conns[i].streams[s.index()].ways[side].told = false
+        if n.is_past(s.conn) { n.conns[i].left[s.conn.side()] = n.has_left(s.conn) }
+        fail .Reset { code }
+    }
     if way.stopped != .None { fail .NotOpen }
     let len = std.num.min(max, way.bytes.len() - way.at)
     into.push_bytes(way.bytes.view_of()[way.at..way.at + len])
     let fin = way.fin && way.at + len == way.bytes.len()
     let blocked = way.blocked && len > 0
     n.conns[i].streams[s.index()].ways[side].at += len
-    if len == 0 { n.conns[i].streams[s.index()].ways[side].told = false }
+    if len == 0 || fin { n.conns[i].streams[s.index()].ways[side].told = false }
+    if n.is_past(s.conn) {
+        n.conns[i].left[s.conn.side()] = n.has_left(s.conn)
+        if len == 0 && !fin && max > 0 { fail .NotOpen }
+        return Read { len, fin }
+    }
     if n.conns[i].streams[s.index()].ways[side].at == n.conns[i].streams[s.index()].ways[side].bytes.len() {
         n.conns[i].streams[s.index()].ways[side].bytes.clear()
         n.conns[i].streams[s.index()].ways[side].at = 0
@@ -301,7 +326,12 @@ priv fn Network.stop(mut n: Network, s: Stream, code: u64) fails { Error } {
     n.check_half(s, false)?
     let (i, side) = (s.conn.index(), s.conn.other().side())
     n.conns[i].streams[s.index()].ways[side].stopped = .Some(code)
+    n.conns[i].streams[s.index()].ways[side].told = false
     n.conns[i].streams[s.index()].ways[side].blocked = false
+    if n.is_past(s.conn) {
+        n.conns[i].left[s.conn.side()] = n.has_left(s.conn)
+        return
+    }
     n.tell(s.conn.other(), .Writable { stream: Stream { conn: s.conn.other(), raw: s.raw } })
 }
 
@@ -422,4 +452,6 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
     fn send_datagram(conn: Conn, message: [u8], _drop_oldest: bool) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.send_datagram(conn, message)? } }
     fn read_datagram(conn: Conn, mut into: std.bytes.Bytes) -> bool fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.read_datagram(conn, mut into)? } }
     fn close(at: Binding) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
+    /// No goodbye gets lost here.
+    fn close_within(at: Binding, _ms: u64) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.close(at)? } }
 }
