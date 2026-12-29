@@ -1,0 +1,148 @@
+/// What of a relay can change while it runs: its URLs, its certificate, and how much each client may say.
+///
+/// Whoever changes something lays it down here and counts `turn` up. Each thread of the relay looks at that number once a round, and
+/// only when it is another takes what is new. So nobody who changes something waits for a client, and no packet costs more.
+namespace iroh.live
+
+linear struct News {
+    /// For the thread that lets clients in, until it takes them.
+    urls: Option<Vec<iroh.RelayUrl>>,
+    /// The same, one at most.
+    tls: Vec<bquic.ServerTlsCtx>,
+    /// For every thread, and since which turn.
+    rate: Option<Rate>,
+    rate_turn: u64,
+}
+
+/// Changes a relay from any thread, also while `run` has it. Each change holds from the relay's next round on, which begins when
+/// somebody comes or says something, and within a second at the latest, or with the next `step`. After the relay's end it does nothing.
+pub linear struct RelaySettings {
+    /// Changes only while `news` is locked.
+    priv turn: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv news: std.sync.Shared<std.sync.Mutex<News>>,
+    priv addr: std.sys.SocketAddr,
+    priv tls: bool,
+}
+
+fn RelaySettings.new(addr: std.sys.SocketAddr, tls: bool) -> RelaySettings {
+    let news = News { urls: .None, tls: Vec.new_linear(), rate: .None, rate_turn: 0 }
+    RelaySettings { turn: std.sync.Shared.new_atomic<u64>(0), news: std.sync.Shared.new_mutex<News>(move news), addr, tls }
+}
+
+fn RelaySettings.share(s: RelaySettings) -> RelaySettings { RelaySettings { turn: s.turn.share(), news: s.news.share(), addr: s.addr, tls: s.tls } }
+
+pub fn RelaySettings.close(move s: RelaySettings) needs { bquic.native.Native } {
+    let RelaySettings { turn, news, .. } = move s
+    std.sync.Shared.release_atomic(move turn)
+    std.sync.Shared.release_mutex_with(move news) { move n =>
+        let News { tls, .. } = move n
+        std.Vec.drain_with(move tls) { move t => t.close() }
+    }
+}
+
+/// The URLs clients know the relay by from now on, checked as in `RelayServer.bind`. A login counts only for one of these. Whoever is
+/// in stays. If one of them is none, nothing changes.
+pub fn RelaySettings.set_urls(s: RelaySettings, urls: Vec<str>) fails { iroh.Error } {
+    let all = urls_of(urls, s.addr, s.tls)?
+    s.change() { mut n, _ => n.urls = .Some(all.clone()) }
+}
+
+/// Another certificate. If it cannot be used this fails, and the one before goes on. New connections get the new one, and those that are
+/// there keep theirs. Reading files again, and when, is up to you.
+pub fn RelaySettings.set_cert(s: RelaySettings, cert: RelayCert) needs { bquic.native.Native } fails { iroh.Error } {
+    if !s.tls { fail iroh.Error.Invalid { why: "a relay that began without a certificate gets none" } }
+    let made = tls_of(cert)?
+    let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
+    tls.push_linear(move made)
+    // What nobody took comes out, and is closed.
+    s.change() { mut n, _ => std.mem.swap(mut n.tls, mut tls) }
+    std.Vec.drain_with(move tls) { move t => t.close() }
+}
+
+/// How much each client may say from now on, also those that are in. They begin with a full burst, and whoever had to pause is heard
+/// again. None: without a limit.
+pub fn RelaySettings.set_rate(s: RelaySettings, rate: Option<Rate>) fails { iroh.Error } {
+    check_rate(rate)?
+    s.change() { mut n, turn =>
+        n.rate = rate
+        n.rate_turn = turn
+    }
+}
+
+/// `f` gets the number that its change will have.
+priv fn RelaySettings.change(s: RelaySettings, f: |mut News, u64| -> ()) {
+    std.sync.Shared.with_mutex(s.news) { mut n =>
+        let turn = s.now_at() + 1
+        f(mut n, turn)
+        s.turn.with { t => t.store(turn, .Release) }
+    }
+}
+
+fn RelaySettings.now_at(s: RelaySettings) -> u64 { s.turn.with { t => t.load(.Acquire) } }
+
+/// The rate, if it came after turn `seen`, and up to which turn that is.
+priv fn RelaySettings.rate_since(s: RelaySettings, seen: u64) -> (u64, Option<Option<Rate>>) {
+    std.sync.Shared.with_mutex(s.news) { mut n => (s.now_at(), if n.rate_turn > seen { .Some(n.rate) } else { .None }) }
+}
+
+/// For whoever lets clients in: takes what is new.
+fn RelayServer.take_news(mut s: RelayServer, now: u64) needs { bquic.native.Native } {
+    if s.settings.now_at() == s.seen { return }
+    let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
+    // Before the rest: what comes between the two is seen in the next round.
+    let (turn, rate) = s.settings.rate_since(s.seen)
+    std.sync.Shared.with_mutex(s.settings.news) { mut n =>
+        if std.mem.replace(mut n.urls, .None) is .Some(urls) { s.urls = urls.clone() }
+        std.mem.swap(mut n.tls, mut tls)
+    }
+    s.seen = turn
+    if !tls.is_empty_linear() { std.mem.swap(mut s.tls, mut tls) }
+    // Its connections hold what they need of it.
+    std.Vec.drain_with(move tls) { move old => old.close() }
+    if rate is .Some(r) {
+        s.rate = r
+        renew(mut s.guests, mut s.pauses, r, now)
+    }
+}
+
+/// The same for a worker, which only has to know the rate.
+fn Worker.take_news(mut w: Worker, now: u64) {
+    if w.settings.now_at() == w.seen { return }
+    let (turn, rate) = w.settings.rate_since(w.seen)
+    w.seen = turn
+    if rate is .Some(r) {
+        w.rate = r
+        renew(mut w.guests, mut w.pauses, r, now)
+    }
+}
+
+/// Another rate for these. `Pauses.end` then listens again to those that pause.
+priv fn renew(mut guests: Vec<Guest>, mut pauses: Pauses, rate: Option<Rate>, now: u64) {
+    for i in 0..guests.len_linear() {
+        let was = guests[i].toll
+        guests[i].toll = Toll.new(rate, now)
+        guests[i].toll.told = was.told
+        // Nobody could speak until now, so that is no silence.
+        guests[i].toll.until = std.num.min(was.until, now)
+    }
+    if !pauses.who.is_empty() { pauses.next = now }
+}
+
+fn check_rate(rate: Option<Rate>) fails { iroh.Error } {
+    if rate is .Some(r) && (r.bytes_per_second < 10 || r.burst == .Some(0)) { fail iroh.Error.Invalid { why: "a rate of at least 10 bytes a second, and a burst of at least one" } }
+}
+
+/// What a relay that listens at `addr` is known by: these, or without any its address.
+fn urls_of(urls: Vec<str>, addr: std.sys.SocketAddr, tls: bool) -> Vec<iroh.RelayUrl> fails { iroh.Error } {
+    let all: Vec<iroh.RelayUrl> = []
+    for url in urls { all.push(iroh.RelayUrl.parse(url)?) }
+    let here = addr.text()
+    if all.is_empty() && (here.starts_with("0.0.0.0:") || here.starts_with("[::]:")) { fail iroh.Error.Invalid { why: "a relay on every address needs a URL that clients know it by" } }
+    if all.is_empty() { all.push(iroh.RelayUrl.parse("${if tls { "https" } else { "http" }}://$here")?) }
+    all
+}
+
+/// Fails unless the key belongs to the certificate.
+fn tls_of(cert: RelayCert) -> bquic.ServerTlsCtx needs { bquic.native.Native } fails { iroh.Error } {
+    bquic.ServerTlsCtx.new(bquic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: ["http/1.1"] }) catch { e => fail of_quic(e) }
+}

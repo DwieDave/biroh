@@ -1,0 +1,170 @@
+/// What of a relay can change while it runs, against the clients of `server_tests`: by `step`, and with threads.
+namespace iroh.live
+
+/// Where a relay is, and what can change of it.
+priv linear struct Held { at: std.sys.SocketAddr, settings: RelaySettings, meter: Meter }
+
+priv fn Held.close(move h: Held) needs { bquic.native.Native } {
+    let Held { settings, meter, .. } = move h
+    settings.close()
+    meter.close()
+}
+
+priv fn hold_at(threads: u64, config: RelayServerConfig, there: std.sync.Channel<Held>)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission } fails { iroh.Error }
+{
+    let relay = RelayServer.bind(config)?
+    defer relay.close()
+    let sent = there.try_send(Held { at: relay.addr, settings: relay.settings(), meter: relay.meter() })
+    match move sent {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+    serve_with(mut relay, threads)?
+}
+
+/// Another client, which logs in as `seed` for `url`. True: it is in.
+priv fn gets_in_by(at: std.sys.SocketAddr, mut all: Vec<Raw>, tls: bool, seed: u8, url: str) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound }
+{
+    all.push_linear(raw_at(at, "${if tls { "https" } else { "http" }}://${at.text()}", .Some("t"))?)
+    let last = all.len_linear() - 1
+    assert all_until(mut all) { all => all[last].over || !all[last].heard.is_empty() }
+    if all[last].over { return false }
+    all[last].log_in(seed, url)?
+    assert all_until(mut all) { all => all[last].over || !all[last].heard.is_empty() }
+    all[last].news().contains(.Confirmed)
+}
+
+/// The first says something to the second.
+priv fn reaches(mut all: Vec<Raw>, seed: u8, text: str) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { http.WsError }
+{
+    let _ = all[1].news()
+    all[0].put(packet_to(seed, text))?
+    all_until(mut all) { all => all[1].packets.contains(text) }
+}
+
+test "a relay gets other URLs while it runs: a login counts for these alone, and whoever is in stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for threads in [0u64, 1, 3] {
+            let there = std.sync.Channel.new<Held>(1)
+            defer std.sync.Channel.close_drain(move there) { move h => h.close() }
+            scope {
+                let work = fork { hold_at(threads, plain(), there)? }
+                defer work.cancel()
+                let Held { at, settings, meter } = there.recv()?
+                defer settings.close()
+                defer meter.close()
+                let old = "http://${at.text()}"
+                let all = crew_guests(at, false, [1, 2])?
+                defer raw_close_all(move all)
+                settings.set_urls(["http://relay.invalid", "http://other.invalid"])?
+                assert !gets_in_by(at, mut all, false, 3, old)?
+                assert gets_in_by(at, mut all, false, 4, "http://relay.invalid")? && gets_in_by(at, mut all, false, 5, "http://other.invalid")?
+                assert reaches(mut all, 2, "still here")?
+                // One that is none: all stay as they were.
+                assert (try settings.set_urls([old.clone(), "no url"])) is .Err(_)
+                assert !gets_in_by(at, mut all, false, 6, old)?
+                assert gets_in_by(at, mut all, false, 7, "http://relay.invalid")?
+                // Without any it is its address again.
+                settings.set_urls([])?
+                assert gets_in_by(at, mut all, false, 8, old)? && !gets_in_by(at, mut all, false, 9, "http://relay.invalid")?
+            }
+        }
+    }
+}
+
+test "a relay gets another certificate while it runs, a bad one changes nothing, and whoever is in keeps the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let config = https()
+        let .Some(good) = config.cert else { fail std.NotFound {} }
+        let (chain, key) = (std.sys.Fs.read("$TESTDATA/other-cert.pem")?, std.sys.Fs.read("$TESTDATA/other-key.pem")?)
+        let other = RelayCert { chain: std.bytes.Bytes.from_vec(move chain), key: std.bytes.Bytes.from_vec(move key) }
+        for threads in [0u64, 1, 3] {
+            // Its clients trust only who made the good one.
+            config.cert = .Some(other.clone())
+            let there = std.sync.Channel.new<Held>(1)
+            defer std.sync.Channel.close_drain(move there) { move h => h.close() }
+            scope {
+                let work = fork { hold_at(threads, config, there)? }
+                defer work.cancel()
+                let Held { at, settings, meter } = there.recv()?
+                defer settings.close()
+                defer meter.close()
+                let url = "https://${at.text()}"
+                let none: Vec<Raw> = Vec.new_linear()
+                defer raw_close_all(move none)
+                assert !gets_in_by(at, mut none, true, 1, url)?
+                settings.set_cert(good)?
+                let all = crew_guests(at, true, [1, 2])?
+                defer raw_close_all(move all)
+                for bad in [
+                    RelayCert { chain: good.chain.clone(), key: other.key.clone() },
+                    RelayCert { chain: std.bytes.Bytes.new(), key: good.key.clone() },
+                    RelayCert { chain: good.key.clone(), key: good.key.clone() },
+                ] {
+                    assert (try settings.set_cert(bad)) is .Err(_)
+                    assert gets_in_by(at, mut all, true, 3, url)?
+                }
+                // Of two in a row the last counts.
+                settings.set_cert(good)?
+                settings.set_cert(other)?
+                assert !gets_in_by(at, mut all, true, 4, url)?
+                assert reaches(mut all, 2, "still here")?
+            }
+        }
+        for tls in [false, true] {
+            let relay = RelayServer.bind(if tls { https() } else { plain() })?
+            let settings = relay.settings()
+            defer settings.close()
+            // One without a certificate gets none.
+            assert (try settings.set_cert(other)).is_ok() == tls
+            relay.close()
+            // They may outlive it.
+            assert (try settings.set_cert(good)).is_ok() == tls
+            settings.set_urls([])?
+            settings.set_rate(.None)?
+        }
+    }
+}
+
+test "a relay gets another rate while it runs, also for those that are in, and none lifts it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for threads in [0u64, 1, 3] {
+            let there = std.sync.Channel.new<Held>(1)
+            defer std.sync.Channel.close_drain(move there) { move h => h.close() }
+            scope {
+                let work = fork { hold_at(threads, plain(), there)? }
+                defer work.cancel()
+                let Held { at, settings, meter } = there.recv()?
+                defer settings.close()
+                defer meter.close()
+                let all = crew_guests(at, false, [1, 2])?
+                defer raw_close_all(move all)
+                assert reaches(mut all, 2, "x".repeat(60_000))? && meter.read().slowed == 0
+                assert (try settings.set_rate(.Some(Rate { bytes_per_second: 9 }))) is .Err(_)
+                assert (try settings.set_rate(.Some(Rate { bytes_per_second: 1_000, burst: .Some(0) }))) is .Err(_)
+                assert reaches(mut all, 2, "y".repeat(60_000))? && meter.read().slowed == 0
+
+                // Some 100 kB at 200 kB a second, of which 20 at once.
+                settings.set_rate(.Some(Rate { bytes_per_second: 200_000, burst: .Some(20_000) }))?
+                let began = std.sys.Clock.now()
+                for k in 0..10 { all[0].put(packet_to(2, "$k${"z".repeat(10_000)}"))? }
+                let _ = all[1].news()
+                assert all_until(mut all) { all => all[1].packets.len() == 10 }
+                assert std.sys.Clock.now() - began >= 200 * MILLI && meter.read().slowed == 1
+
+                // For this it would have to pause for minutes.
+                settings.set_rate(.Some(Rate { bytes_per_second: 1_000 }))?
+                let slowed = meter.read().slowed_bytes
+                for k in 0..10 { all[0].put(packet_to(2, "$k${"z".repeat(10_000)}"))? }
+                let _ = all[1].news()
+                assert all_until(mut all) { _ => meter.read().slowed_bytes > slowed }
+                settings.set_rate(.None)?
+                assert all_until(mut all) { all => all[1].packets.len() == 10 }
+                assert reaches(mut all, 2, "free again")?
+            }
+        }
+    }
+}
