@@ -769,3 +769,86 @@ test "an app that wants a port of the router's gets the search of the local netw
         assert there == .Some(std.sys.SocketAddr.parse("239.255.255.250:1900")?)
     }
 }
+
+/// What an endpoint has open: the ports of its sockets, and how many of its places are empty.
+priv fn holds(e: End) -> (Vec<u16>, u64) {
+    let ports: Vec<u16> = []
+    for s in e.socks.view_linear() { ports.push(s.near.port()) }
+    ports.sort()
+    (ports, e.lost.len())
+}
+
+/// Rounds of `e` alone. Whether it told an address with this port.
+priv fn tells_port(mut e: End, port: u16) -> bool needs { std.sys.Host, bquic.native.Native } {
+    let (count, told): (u64, bool) = (0, false)
+    for _ in 0..5 {
+        match move end_turn(mut e, 0, [], mut count) {
+            .Done(x) => told = told || x is .Some(.Address(a)) && a.direct.any({ d => d.port() == port }),
+            .Wait { poller, .. } => poller_release(move poller),
+            .LookUp { .. } => {},
+            .Pause => {},
+        }
+    }
+    told
+}
+
+/// One of its addresses is somebody else's, who then leaves. What went wrong.
+priv fn waits_for_place(mut e: End, move other: std.os.Fd, port: u16) -> str needs { std.sys.Host, bquic.native.Native } {
+    let first = e.socks[0].near.port()
+    let at_first = holds(e)
+    let early = tells_port(mut e, port)
+    e.network_changed()
+    early = early || tells_port(mut e, port)
+    let still = holds(e)
+    let quiet = e.lost.all({ l => l.at == NEVER })
+    std.sys.Net.close_quiet(move other)
+    if at_first != ([first], 2) || still != ([first], 2) || early { return "it takes what it cannot have: $at_first, then $still" }
+    if !quiet { return "it keeps trying" }
+    // The one that has to be there is of the same address, and is not taken for one of these.
+    if e.socks[0].maybe { return "all of an address count as those that may be missing" }
+    if tells_port(mut e, port) || holds(e).0 != [first] { return "it tries without a reason" }
+    e.network_changed()
+    if !tells_port(mut e, port) || holds(e) != ([std.num.min(first, port), std.num.max(first, port)], 1) { return "the place is free, and it does not take it" }
+    if !e.socks.view_linear().any({ s => s.near.port() == port && s.maybe }) { return "it is forgotten that it may be missing" }
+    e.socks[0].seen = .Some(std.sys.SocketAddr.localhost(first))
+    if !e.report().udp_v4 { return "an empty place counts for the others" }
+    ""
+}
+
+test "an address that may be missing is left out, and taken when the network changes and it is there" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        errdefer std.sys.Net.close_quiet(move other)
+        let port = std.sys.Net.local_port(other)?
+        // The second is an address for documentation: no machine has it, and nothing is sent.
+        let (taken, nobodys) = (std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.parse("192.0.2.77:0")?)
+        let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], listen_if: [taken, nobodys], watch_network: false }
+        let e = end_bind(key, config, 1)?
+        let wrong = waits_for_place(mut e, move other, port)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong == ""
+    }
+}
+
+/// Whether an endpoint can be bound like that, and to how many addresses.
+priv fn binds(listen: Vec<std.sys.SocketAddr>, listen_if: Vec<std.sys.SocketAddr>) -> Option<u64> needs { std.sys.Host, bquic.native.Native } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    let made = try end_bind(key, iroh.Config { alpns: ["x"], listen: listen.clone(), listen_if: listen_if.clone() }, 1)
+    let .Ok(e) = move made else { return .None }
+    let n = e.socks.len_linear()
+    end_close(move e, std.sys.Clock.now())
+    .Some(n)
+}
+
+test "bind fails if an address that has to be there is not, or if none of those that may be missing is" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (here, nobodys) = (std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.parse("192.0.2.77:0")?)
+        assert binds([here], [nobodys]) == .Some(1) && binds([], [nobodys, here]) == .Some(1) && binds([here], [here]) == .Some(2)
+        assert binds([nobodys], [here]) == .None && binds([], [nobodys]) == .None
+        // By relay only, as ever.
+        assert binds([], []) == .Some(0)
+    }
+}

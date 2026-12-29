@@ -80,6 +80,14 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
             direct.push(a.with_port(n.port))
         } else { direct.push(a) }
     }
+    // Every address is to be had here, unless another endpoint has it.
+    for a in config.listen_if {
+        if a.port() == 0 {
+            n.port += 1
+            direct.push(a.with_port(n.port))
+        } else if !direct.contains(a) && !n.ends.any({ e => e.open && e.listen.contains(a) }) { direct.push(a) }
+    }
+    if direct.is_empty() && !config.listen_if.is_empty() { fail .Io { why: "none of the addresses to listen on is to be had" } }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
     let external = externals(config.external)?

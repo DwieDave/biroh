@@ -23,8 +23,9 @@ enum Mend {
     Closed,
 }
 
-/// A shared socket whose place is empty. `wait` is 0 until a first try failed, and `at` is when the next is due.
-struct Lost { near: std.sys.SocketAddr, seen: Option<std.sys.SocketAddr>, at: u64 = 0, wait: u64 = 0 }
+/// A shared socket whose place is empty. `wait` is 0 until a first try failed, and `at` is when the next is due. `maybe`: it may be missing. `never`: it was not to be
+/// had at `bind`, so nobody knows it yet at another port than the one that the app named.
+struct Lost { near: std.sys.SocketAddr, seen: Option<std.sys.SocketAddr>, at: u64 = 0, wait: u64 = 0, maybe: bool = false, never: bool = false }
 
 /// From one try to the next: twice as long each time.
 priv const RETRY_NS: u64 = 50 * MILLI
@@ -77,19 +78,19 @@ fn End.lose(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
     let all = std.mem.replace(mut e.socks, Vec.new_linear())
     std.Vec.drain_with(move all) { move s =>
         if s.mend == .Fine { e.socks.push_linear(move s) } else {
-            let Sock { fd, near, seen, mend, scout, .. } = move s
+            let Sock { fd, near, seen, mend, scout, maybe, .. } = move s
             drop_scouts(move scout)
             std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
             if mend == .Closed { let _ = std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd) }
             for k in 0..e.owns.len_linear() { if e.owns[k].to.is_v4() == near.is_v4() { e.owns[k].stale = true } }
-            e.lost.push(Lost { near, seen })
+            e.lost.push(Lost { near, seen, maybe })
         }
     }
 }
 
-/// A shared socket at `near`, or at another port if somebody has that one.
-priv fn sock_open(near: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Sock needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let fd = std.sys.bind_udp(near) catch { _ => std.sys.bind_udp(near.with_port(0))? }
+/// A shared socket at `near`, or at another port if somebody has that one, unless `only` this will do.
+priv fn sock_open(near: std.sys.SocketAddr, only: bool, mut poller: std.sys.Poller) -> Sock needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(near) catch { x => if only { fail x } else { std.sys.bind_udp(near.with_port(0))? } }
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd, false) }
@@ -107,16 +108,19 @@ fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
             e.lost.push(l.clone())
             continue
         }
-        let made = try sock_open(l.near, mut poller)
+        let made = try sock_open(l.near, l.never, mut poller)
         if move made is .Ok(s) {
             // On the same port, what others see of us stays.
-            if s.near == l.near && l.wait == 0 { s.seen = l.seen } else { news = true }
+            if s.near == l.near && l.wait == 0 && !l.never { s.seen = l.seen } else { news = true }
             back = true
+            s.maybe = l.maybe
             e.socks.push_linear(move s)
         } else {
-            if l.wait == 0 { news = true }
+            if l.wait == 0 && !l.never { news = true }
             let wait = std.num.clamp(2 * l.wait, RETRY_NS, RETRY_MOST_NS)
-            e.lost.push(Lost { near: l.near, seen: l.seen, at: now + wait, wait })
+            // One that may be missing has time until the network is another.
+            let at = if l.maybe { NEVER } else { now + wait }
+            e.lost.push(Lost { near: l.near, seen: l.seen, at, wait, maybe: l.maybe, never: l.never })
         }
     }
     if news { e.tell_address() } else { e.look_again() }
@@ -129,7 +133,10 @@ fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
 /// What is known here for `report`.
 fn End.report_networks(e: End, mut r: iroh.NetReport) {
     // Without a socket no path works, whatever its connection still believes.
-    for l in e.lost { if l.near.is_v4() { r.udp_v4 = false } else { r.udp_v6 = false } }
+    for l in e.lost {
+        if e.socks.view_linear().any({ s => s.near.is_v4() == l.near.is_v4() }) { continue }
+        if l.near.is_v4() { r.udp_v4 = false } else { r.udp_v6 = false }
+    }
     r.mapped = e.mapped()
 }
 
