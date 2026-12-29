@@ -230,15 +230,15 @@ fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net
 /// Whether a socket there is at every address of the machine.
 priv fn is_everywhere(near: std.sys.SocketAddr) -> bool { near == std.sys.SocketAddr.unspecified(near.port()) || near == std.sys.SocketAddr.unspecified_v6(near.port()) }
 
-/// The proxy that the environment names on the way to `relay`, for `iroh.Relay.proxy` or `iroh.Lookup.proxy`. Nothing here asks for it
-/// unless the app does. As in iroh the first of `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY` and `https_proxy` that is set counts, whatever
+/// The proxy that the environment names on the way to `relay`, for `iroh.Relay.proxy` or `iroh.Lookup.proxy`:
+/// `proxy_from_env(url) { name => std.sys.Env.var(name) }`. The app reads the variables, so nothing here needs to. As in iroh the first of `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY` and `https_proxy` that is set counts, whatever
 /// the relay's scheme, and `NO_PROXY` is not read. One that is of no use is `Invalid`, so that nobody goes past a proxy unknowingly.
-pub fn proxy_from_env(relay: str) -> Option<iroh.Proxy> needs { std.sys.Env } fails { iroh.Error } {
+pub fn proxy_from_env(relay: str, read: (str) -> Option<str>) -> Option<iroh.Proxy> fails { iroh.Error } {
     let to = iroh.RelayUrl.parse(relay)?
     for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
         // Under CGI this one is a header that the caller chose.
-        if name == "HTTP_PROXY" && std.sys.Env.var("REQUEST_METHOD") is .Some(_) { continue }
-        let url = std.sys.Env.var(name) ?? ""
+        if name == "HTTP_PROXY" && read("REQUEST_METHOD") is .Some(_) { continue }
+        let url = read(name) ?? ""
         if url == "" { continue }
         // Without what is in it, which may hold a login.
         return .Some(proxy_at(url, to) catch { std.Malformed { .. } => fail .Invalid { why: "$name is not the URL of an HTTP proxy" } })

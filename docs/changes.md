@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.6
+
+Change the tags of `iroh` and `iroh.live`; your code can stay as it is, and bquic is still v0.3.4.
+
+**Take this version now if you use a relay that lets in people you don't know, as iroh's public ones do, or if you run a relay yourself.** It mends three weaknesses that we found by holding biroh against iroh's own tests. We know of no case where somebody used them. None of them let anybody in or showed them anything of yours.
+
+- **Anybody on the same relay who knew your endpoint's id could cut it off from that relay,** and do so again whenever it came back. **Every version since 0.1.0 was open to this.** Direct connections went on, but whoever could be reached only through the relay was gone meanwhile, and biroh waits longer before each new try. Now this does nothing, as with iroh.
+- **Whoever you let in to a relay of yours could cut iroh's clients off from it,** since 0.1.0. Now a relay passes on messages of up to 65,536 bytes, which is iroh's limit, and whoever sends a longer one is let go.
+- **The host of the relay that you chose could make your endpoint hold up to 16 MiB for each of its sockets,** over the connection by which it tells you your own address, since 0.2.0. Now it can say nothing else there.
+
 ## 0.3.5
 
 bquic is v0.3.4 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.

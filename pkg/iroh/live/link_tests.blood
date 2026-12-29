@@ -319,7 +319,7 @@ priv fn met_by(version: u64, no: str, is_old: bool, named: bool = true) -> Met n
             l.ready = true
             stepped(mut l, mut poller, key, SECOND, mut notes)
             let _ = std.sys.Net.recv_upto(client, mut got, 4_096) ?? 0
-            if http.ws_decode_frame(got.view_of(), MESSAGE_MAX) is .Frame { frame, .. } {
+            if http.ws_decode_frame(got.view_of(), iroh.RELAY_MAX_PACKET) is .Frame { frame, .. } {
                 login = frame.payload.clone()
                 break
             }

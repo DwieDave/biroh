@@ -570,7 +570,7 @@ priv layer PlaceEnv: std.sys.Env needs { std.sys.Env, Place } {
 /// The proxy that these variables name, as one line, or why there is none.
 priv fn named_by(vars: Vec<str>, relay: str) -> str needs { std.sys.Env, Place } {
     Place.move_to(vars)
-    let found = try proxy_from_env(relay)
+    let found = try proxy_from_env(relay) { name => std.sys.Env.var(name) }
     match found {
         .Ok(.Some(p)) => "${if p.tls { "tls " } else { "" }}${p.host} ${p.port} ${p.hello}"
         .Ok(.None) => "none"
@@ -617,7 +617,7 @@ test "a relay is reached through the proxy that the environment names" {
     provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceEnv } {
         for (scheme, tls) in [("http", false), ("https", true)] {
             Place.move_to(["https_proxy=$scheme://user:word@127.0.0.1:2"])
-            let by = proxy_from_env(TESTDATA_URL)?
+            let by = proxy_from_env(TESTDATA_URL) { name => std.sys.Env.var(name) }?
             assert by is .Some(p) && p.tls == tls
             let _ = iroh.Relay.check(iroh.Relay { url: TESTDATA_URL.clone(), proxy: by.clone() })?
             assert talk_through(TESTDATA_URL, by, tls, "HTTP/1.1 200 OK\r\n\r\n", 7)? == "welcome"

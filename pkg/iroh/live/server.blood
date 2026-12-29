@@ -20,8 +20,6 @@ priv const HEAD_MAX: u64 = 16_384
 priv const BODY_MAX: u64 = 131_072
 /// How long a client has to take an answer from there.
 priv const TAKE_NS: u64 = 30 * SECOND
-/// The largest message: a packet of `iroh.RELAY_MAX_PACKET` and what goes before it.
-priv const MESSAGE_MAX: u64 = 65_536 + 36
 
 /// Clients that have not logged in have places of their own. When all are taken the first to come goes.
 const MAX_WAITING: u64 = 256
@@ -951,7 +949,7 @@ enum Said { Ping(Vec<u8>), Message(Vec<u8>) }
 /// The next of what `rx` holds from `at` on, once it is there in full.
 fn Guest.next_said(mut g: Guest, mut at: u64) -> Option<Said> fails { Over } {
     loop {
-        let frame = match http.ws_decode_frame(g.rx.view_of()[at..g.rx.len()], MESSAGE_MAX) {
+        let frame = match http.ws_decode_frame(g.rx.view_of()[at..g.rx.len()], iroh.RELAY_MAX_PACKET) {
             .Incomplete => { return .None },
             .TooLarge { .. } | .Malformed => fail Over {},
             .Frame { frame, consumed } => {
@@ -967,7 +965,7 @@ fn Guest.next_said(mut g: Guest, mut at: u64) -> Option<Said> fails { Over } {
         // Text and closing end it, and so does a message out of order.
         if opcode != (if begun { http.WS_OPCODE_CONTINUATION } else { http.WS_OPCODE_BINARY }) { fail Over {} }
         if fin && !begun { return .Some(.Message(move payload)) }
-        if payload.is_empty() || g.part.len() + payload.len() > MESSAGE_MAX { fail Over {} }
+        if payload.is_empty() || g.part.len() + payload.len() > iroh.RELAY_MAX_PACKET { fail Over {} }
         g.part.push_bytes(payload)
         if fin { return .Some(.Message(std.bytes.Bytes.into_vec(std.mem.replace(mut g.part, std.bytes.Bytes.new())))) }
     }
@@ -986,7 +984,6 @@ priv fn RelayServer.take_message(mut s: RelayServer, i: u64, move message: Vec<u
                 s.tally.for_nobody += 1
                 return
             }
-            if message.len() > iroh.RELAY_MAX_PACKET + 36 { return }
             iroh.forward(mut message, s.guests[i].id)
             if !s.queue_frame(j, http.WS_OPCODE_BINARY, message) { s.tally.too_many += 1 }
             let _ = s.guests[i].told.insert(s.guests[j].n)
