@@ -56,13 +56,32 @@ priv fn local_udp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.
     move fd
 }
 
+/// TCP and UDP at one port, which has to be free for both: another test may have it for UDP.
+priv fn local_both() -> (std.os.Fd, std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let left: u64 = 20
+    loop {
+        left -= 1
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(tcp) catch { e => {
+            std.sys.Net.close_quiet(move tcp)
+            fail e
+        } }
+        let made = try local_udp(port)
+        match move made {
+            .Ok(udp) => { return (move tcp, move udp, port) },
+            .Err(e) => {
+                std.sys.Net.close_quiet(move tcp)
+                if left == 0 { fail e }
+            },
+        }
+    }
+}
+
 priv fn namer_open(way: Way, how: How, text: str) -> Namer needs { std.sys.Net, std.sys.Fs, bquic.native.Native } fails { std.sys.IoError, bquic.Error } {
-    let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let (tcp, udp, port) = local_both()?
     errdefer std.sys.Net.close_quiet(move tcp)
-    std.sys.Net.set_nonblocking(tcp, true)?
-    let port = std.sys.Net.local_port(tcp)?
-    let udp = local_udp(port)?
     errdefer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(tcp, true)?
     let other = local_udp(0)?
     errdefer std.sys.Net.close_quiet(move other)
     let tls: Vec<bquic.ServerTlsCtx> = Vec.new_linear()
