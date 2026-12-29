@@ -138,6 +138,8 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an example](../examples/ios/build.sh) for both. It is not run there.
 
+**Not tried on a real iPhone:** that the system tells the endpoint when the network changes. If your app watches the network itself, for example with `NWPathMonitor`, call `network_changed` when it reports a change.
+
 - `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL in `ios/lib` (or `ios-sim/lib`) of the folder that `blood pkg info bquic.native` names.
 - There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
 - `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
