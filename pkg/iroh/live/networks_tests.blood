@@ -205,6 +205,13 @@ test "a socket that died comes back at another port when somebody has taken its 
     } } }
 }
 
+priv fn is_port_taken(port: u16) -> bool needs { std.sys.Net } {
+    let made = try std.sys.bind_udp(std.sys.SocketAddr.localhost(port))
+    let .Ok(fd) = move made else { return true }
+    std.sys.Net.close_quiet(move fd)
+    false
+}
+
 /// The dialler's socket dies and there is no other for three seconds: the relay carries on, and then the way is direct again.
 priv fn starved(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
@@ -227,7 +234,8 @@ priv fn starved(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std
         assert tries >= 10 && tries <= 14
         Fate.starve(false)
         assert both(p.a, p.b, 5_000, { at, e => at == p.a && e is .Address(x) && x.direct.len() == 1 })? is .Some(_)
-        assert port_of(p.a)? == port
+        // For three seconds anybody on this machine could take it.
+        assert port_of(p.a)? == port || is_port_taken(port)
         for _ in 0..500 { if ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) { break } else { let _ = both(p.a, p.b, 10, { _, _ => false })? } }
         assert ways(p.ours.conn)?.any({ w => w.0 != .None && w.1 }) && iroh.Endpoint.report(p.a)?.udp_v4
         talk_on(p)?
