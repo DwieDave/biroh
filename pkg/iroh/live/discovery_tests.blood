@@ -113,6 +113,57 @@ priv fn three_looks(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, 
     [at_first, then, e.socks[0].seen, .Some(std.sys.SocketAddr.localhost(std.sys.Net.local_port(e.socks[0].fd)?))]
 }
 
+/// Whether `e` heard its address while 5,000 first packets came to `a` whose senders never say another word, as from made-up addresses, and
+/// how many places these held at the end.
+priv fn in_a_flood(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer) -> (bool, u64) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, bquic.Error } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let near = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    let ctx = bquic.ClientTlsCtx.new(bquic.ClientConfig { alpn: [DISCOVERY] })?
+    defer ctx.close()
+    let (count, heard): (u64, bool) = (1, false)
+    let packet = std.bytes.Bytes.new()
+    for k in 0..5_000u64 {
+        let now = std.sys.Clock.now()
+        let c = bquic.Connection.client_with_tls(ctx, "localhost", bquic.TransportConfig {}, near, a.addr, now)?
+        packet.clear()
+        let wrote = try c.write_packet(mut packet, now)
+        c.destroy()
+        let _ = wrote?
+        let _ = std.sys.Net.send_to(fd, a.addr, packet.view_of())?
+        // So many fit into its socket.
+        if k % 16 == 15 { a.step(0)? }
+        // The real one comes when all places could be taken, and has to be done before the flood is.
+        if k >= 4_400 && !heard {
+            e.scout_tick(now)
+            a.step(0)?
+            b.step(0)?
+            e.take_in(mut count, now)
+            heard = e.socks[0].seen is .Some(_)
+        }
+    }
+    let held: u64 = 0
+    for id in 0..5_100u64 { if (try a.quic.conn_stats(id)).is_ok() { held += 1 } }
+    (heard, held)
+}
+
+test "a flood of first packets from nowhere does not keep a real client from its address" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        let e = asker(iroh.Relay { url: "https://localhost:1", ca_sha256: .Some(test_pin()?), discovery_port: .Some(a.addr.port()) }, .None)?
+        let near = e.socks[0].near
+        let went: Option<(bool, u64)> = try in_a_flood(mut e, mut a, mut b)
+        let seen = e.socks[0].seen
+        end_close(move e, std.sys.Clock.now() + SECOND)
+        let .Some((heard, held)) = went else { fail std.NotFound {} }
+        assert heard && seen == .Some(near)
+        // And that of 4,096.
+        assert held > 0 && held <= 300
+    }
+}
+
 test "the address of a relay that a link knows already is asked, without another lookup" {
     provide { std.sys.Host, bquic.native.Native } {
         let relay = iroh.Relay { url: "https://relay.example:1", discovery_port: .Some(7) }
