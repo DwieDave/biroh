@@ -1,6 +1,6 @@
 #!/bin/sh
-# CI's steps for macOS, on your own Mac with Apple silicon, for when GitHub has none free. Takes some minutes, needs Blood 0.0.23
-# and Rust, and changes nothing that is committed.
+# CI's steps for macOS, on your own Mac with Apple silicon, for when GitHub has none free. Takes some minutes, needs Blood 0.0.23,
+# Rust and Xcode with the SDK of iOS, and changes nothing that is committed.
 #     tools/check-macos.sh
 set -eu
 cd "$(dirname "$0")/.."

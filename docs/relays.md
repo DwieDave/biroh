@@ -56,7 +56,7 @@ An `https://` relay or lookup server is checked in one of these ways, and nothin
 - against the roots in `iroh.Config.roots`. `iroh.MOZILLA_ROOTS` is the list iroh has built in. If one root can't be read, the whole list is refused
 - against one CA, for a relay, by its SHA-256 in `iroh.Relay.ca_sha256`
 
-On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_CERT_FILE` names. They are not the Keychain's.
+On a Mac, "the system's roots" are OpenSSL's: `/etc/ssl`, or the file that `SSL_CERT_FILE` names. They are not the Keychain's. [On iOS there are none](connections.md#iphone).
 
 An `http://` relay gets a token only if it is on this machine with no proxy in between.
 

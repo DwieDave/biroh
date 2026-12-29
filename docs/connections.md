@@ -92,6 +92,7 @@ For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an 
 - `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL in `ios/lib` (or `ios-sim/lib`) of the folder that `blood pkg info bquic.native` names.
 - There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
 - `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, as [the example](../examples/ios/ios.blood) does.
+- **Name whom to trust.** iOS has no folder of certificates that OpenSSL could read, so with the defaults every relay and lookup server with https is refused. Set `roots: .Some(iroh.MOZILLA_ROOTS)` or your own list in `iroh.Config`, or the relay's `ca_sha256`. `iroh.Config.n0` does it for you. A proxy that is itself spoken to over TLS always needs the system's roots, so it can't be used there.
 
 ## Other limits
 
