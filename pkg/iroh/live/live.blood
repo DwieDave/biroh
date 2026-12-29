@@ -75,6 +75,8 @@ priv linear struct Line {
     mail: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new(),
     mail_told: bool = false,
     mail_held: u64 = 0,
+    /// How much of them may wait, `datagram_receive_buffer`.
+    mail_most: u64,
     /// Streams that ended with `deliver` and are not delivered yet.
     awaited: Vec<u64> = [],
     /// It has been on a direct path.
@@ -740,7 +742,7 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
     e.make_room(from.is_some())
     e.lines.push_linear(Line {
         raw, quic: move c, peer: from, route: if from == .None { .Direct(far) } else { .Relayed }, via, near, incoming: true, proven, up: false, alpn: "",
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch,
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch, mail_most: e.transport.datagram_receive_buffer,
     })
     e.after(e.lines.len_linear() - 1, .None, now)
 }
@@ -758,7 +760,7 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bqu
     if broken == .None && !e.lines[i].quic.is_closed() && !e.lines[i].quic.is_draining() { return }
     let why: iroh.Close = match e.lines[i].quic.close_info() {
         // The TLS alert no_application_protocol.
-        .Some(info) => if !info.is_application && info.code == 0x178 { .NoProtocol } else if info.is_application { .ByPeer { code: info.code, reason: iroh.tidy(info.reason) } } else if info.reason == "" { .Lost { why: "connection error ${info.code}" } } else { .Lost { why: iroh.tidy(info.reason) } },
+        .Some(info) => if !info.is_application && info.code == 0x178 { .NoProtocol } else if info.is_application { .ByPeer { code: info.code, reason: iroh.tidy(info.reason) } } else if info.code == 2 { .Lost { why: "refused" } } else if info.reason == "" { .Lost { why: "connection error ${info.code}" } } else { .Lost { why: iroh.tidy(info.reason) } },
         .None => .Lost { why: broken.clone() ?? "timed out" },
     }
     if !e.lines[i].up && broken != .None {
@@ -827,7 +829,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
                 // With several paths nobody sends offers, so that it is the app's whatever it looks like.
                 if !e.lines[i].quic.is_multipath() && take_offer(mut e, i, message.view_of(), now) { continue }
                 let cost = message.len() + MAIL_COST
-                while e.lines[i].mail_held + cost > e.transport.datagram_receive_buffer && move e.lines[i].mail.pop_front() is .Some(old) { e.lines[i].mail_held -= old.len() + MAIL_COST }
+                while e.lines[i].mail_held + cost > e.lines[i].mail_most && move e.lines[i].mail.pop_front() is .Some(old) { e.lines[i].mail_held -= old.len() + MAIL_COST }
                 e.lines[i].mail_held += cost
                 e.lines[i].mail.push_back(move message)
                 if !e.lines[i].mail_told {

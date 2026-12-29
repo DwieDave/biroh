@@ -70,7 +70,7 @@ priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) needs { bquic
     let early = c.can_send_early()
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(t.peer), route: .Relayed, via: 0, near: made_up(0), incoming: false, proven: false, up: false, alpn: t.alpn.clone(),
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, early, wide: .Some([]),
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most: plan.transport.datagram_receive_buffer, early, wide: .Some([]),
     })
     let i = e.lines.len_linear() - 1
     e.lines[i].cids = e.lines[i].quic.local_scids()

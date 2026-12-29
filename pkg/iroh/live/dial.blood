@@ -75,10 +75,12 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?
-    let c = bquic.Connection.client_with_tls(tls, "", if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }, near, far, now) catch { q => fail of_quic(q) }
+    let how = if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }
+    let mail_most = how.datagram_receive_buffer
+    let c = bquic.Connection.client_with_tls(tls, "", how, near, far, now) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch,
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,
     })
     let i = e.lines.len_linear() - 1
     e.flush(i, now)

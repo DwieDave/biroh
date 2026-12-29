@@ -201,3 +201,37 @@ test "an early dial goes through the relay as well" {
         }
     }
 }
+
+test "a dial's own room for messages counts, not the endpoint's" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
+        let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+        // One of a hundred bytes counts for 164.
+        let conn = iroh.Endpoint.connect_with(a, iroh.Endpoint.address(b)?, iroh.Dial { alpns: [NET.clone()], settings: .Some(iroh.LineSettings { datagram_receive_buffer: 400 }) })?
+        let theirs: Option<iroh.Conn> = .None
+        for _ in 0..500 {
+            if both(a, b, 0, { at, e => at == b && e is .Connected { .. } })? is .Some(.Connected { conn: c, .. }) { theirs = .Some(c) }
+            if theirs is .Some(_) { break }
+        }
+        let .Some(there) = theirs else { fail std.NotFound {} }
+        // One by one: of those that come together QUIC itself drops the oldest.
+        for k in 0..10u8 {
+            assert iroh.Endpoint.send_datagram(there, Vec.filled(100, k), false)?
+            let _ = both(a, b, 20, { _, _ => false })?
+        }
+        let got = std.bytes.Bytes.new()
+        while iroh.Endpoint.read_datagram(conn, mut got)? {}
+        assert got.len() == 200 && got.byte(0) == 8 && got.byte(100) == 9
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "an external address says where, whole" {
+    let config = iroh.Config { alpns: ["x"], external: [std.sys.SocketAddr.localhost(1)] }
+    assert (try config.check()).is_ok()
+    for a in [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.unspecified(1), std.sys.SocketAddr.unspecified_v6(1)] {
+        config.external = [a]
+        assert (try config.check()) is .Err(.Invalid { .. })
+    }
+}
