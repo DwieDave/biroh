@@ -440,6 +440,10 @@ test "a relay answers what is not a client in plain HTTP" {
         let old = ask(mut relay, "GET /relay$tail${upgrade}Sec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v1\r\n\r\n", "")?
         assert old.starts_with("HTTP/1.1 426 ") && old.contains("sec-websocket-protocol: iroh-relay-v3")
         assert ask(mut relay, "GET /relay$tail${upgrade}Sec-WebSocket-Protocol: iroh-relay-v2, iroh-relay-v3\r\n\r\n", "")?.starts_with("HTTP/1.1 101 ")
+        // A proxy may have made several lines of it.
+        for (one, two, status) in [("v2", "v3", 101u64), ("v3 ", "v2", 101), ("v1,iroh-relay-v2", "v4, iroh-relay-v3", 101), ("v1", "v2", 426)] {
+            assert ask(mut relay, "GET /relay$tail${upgrade}Sec-WebSocket-Protocol: iroh-relay-$one\r\nX-Other: iroh-relay-v3\r\nsec-websocket-protocol:iroh-relay-$two\r\n\r\n", "")?.starts_with("HTTP/1.1 $status ")
+        }
         assert ask(mut relay, "GET /relay${tail}Sec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n", "")?.starts_with("HTTP/1.1 400 ")
         assert ask(mut relay, "\u{16}\u{3}\u{1} what is this\r\n\r\n", "")?.starts_with("HTTP/1.1 400 ")
         assert ask(mut relay, "GET /${"a".repeat(20_000)}", "")?.starts_with("HTTP/1.1 4")

@@ -768,7 +768,7 @@ priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { s
             if !s.urls.any({ u => u.target() == path || u.probe_target() == path }) { return s.read_page(i, move rx, head, end, now) }
             if head.method != .Get { s.answer(i, "404 Not Found", "", now) }
             else if s.urls.any({ u => u.target() == path }) {
-                if !value_of(rx, head, "Sec-WebSocket-Protocol").split(",").any({ p => p.trim() == iroh.RELAY_PROTOCOL }) {
+                if !versions_of(rx, head).contains(iroh.RELAY_PROTOCOL) {
                     s.answer(i, "426 Upgrade Required", "upgrade: websocket\r\nsec-websocket-protocol: ${iroh.RELAY_PROTOCOL}\r\n", now)
                     return
                 }
@@ -798,6 +798,20 @@ priv fn RelayServer.read_request(mut s: RelayServer, i: u64, now: u64) needs { s
 priv fn value_of(rx: std.bytes.Bytes, head: http.RequestHead, name: str) -> str {
     let span = http.header(rx.view_of(), head, name) catch { std.NotFound {} => { return "" } }
     std.bytes.to_str(rx.view_span(span)) ?? ""
+}
+
+/// The versions that a client offers, in however many lines.
+priv fn versions_of(rx: std.bytes.Bytes, head: http.RequestHead) -> Vec<str> {
+    let (all, lines): (Vec<str>, std.bytes.Span) = ([], head.headers)
+    let end = lines.off + lines.len
+    loop {
+        let span = http.header_in(rx.view_of(), lines, "Sec-WebSocket-Protocol") catch { std.NotFound {} => { return all } }
+        for p in (std.bytes.to_str(rx.view_span(span)) ?? "").split(",") { all.push(p.trim()) }
+        let next = span.off + span.len
+        while next < end && rx.byte(next.to_u64()) != '\n' { next += 1 }
+        if next == end { return all }
+        lines = std.bytes.Span { off: next + 1, len: end - next - 1 }
+    }
 }
 
 priv fn RelayServer.read_frames(mut s: RelayServer, i: u64, now: u64) needs { Admission } fails { Over } {
