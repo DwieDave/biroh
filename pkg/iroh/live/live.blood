@@ -253,7 +253,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
         } }
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true) catch { e => fail io(e) }
-        if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd) }
+        if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd, false) }
         let port = std.sys.Net.local_port(fd) catch { e => fail io(e) }
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io(e) }
         socks.push_linear(Sock { fd: move fd, near: at.with_port(port), seen: .None, asked: .None, by: .None, open: 0, ask_at: 0, scout: Vec.new_linear(), scouted: 0 })
@@ -357,18 +357,19 @@ fn End.link(e: End, raw: u64) -> Option<u64> { e.links.view_linear().find_index(
 /// Whether packets go through link `raw` now.
 fn End.is_linked(e: End, raw: u64) -> bool { e.link(raw) is .Some(k) && e.links.view_linear()[k].stage == .Ready }
 
-/// Puts one QUIC packet of line `i` on its way. A packet that cannot go now is lost, and QUIC sends it again.
-fn End.send(mut e: End, i: u64, packet: [u8]) needs { std.sys.Net, std.sys.Random } { e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet) }
+/// Puts one QUIC packet of line `i` on its way. False: the socket did not take it.
+fn End.send(mut e: End, i: u64, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } { e.send_by(e.lines[i].route, e.lines[i].via, e.lines[i].peer, packet) }
 
-priv fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
+priv fn End.send_by(mut e: End, route: Route, via: u64, peer: Option<iroh.EndpointId>, packet: [u8]) -> bool needs { std.sys.Net, std.sys.Random } {
     match route {
-        .Direct(to) => send_udp(e, to, packet),
+        .Direct(to) => { return send_udp(e, to, packet) },
         .Relayed => if e.link(via) is .Some(k) && peer is .Some(id) {
             let frame = std.bytes.Bytes.with_capacity(packet.len() + 34)
             iroh.push_packet(mut frame, id.to_bytes(), 0, packet)
             link_send(mut e.links[k], frame.view_of())
         },
     }
+    true
 }
 
 /// Sends what line `i` has to send, each packet on the path QUIC wants it on.
@@ -417,7 +418,7 @@ priv fn End.send_alike(mut e: End, b: bquic.Burst, at: u64, n: u64, i: u64) need
         e.owns[k].broken = true
     }
     if sock_for(e, to) is .Some(s) && std.sys.Net.native_fd(e.socks.view_linear()[s].fd) is .Some(_) { return b.send(e.socks.view_linear()[s].fd, at, n) }
-    for k in at..at + n { send_udp(e, to, b.packet(k)) }
+    for k in at..at + n { let _ = send_udp(e, to, b.packet(k)) }
 }
 
 /// Forgets line `i`. The app hears of it if it knew the connection, or if this was the last way of its dial.
@@ -535,7 +536,7 @@ fn End.keep_leaving(mut e: End, most: u64) needs { bquic.native.Native } { while
 priv fn End.send_goodbye(mut e: End, k: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let out = std.bytes.Bytes.new()
     let n = e.leaving[k].quic.write_packet(mut out, now) ?? 0
-    if n > 0 { e.send_by(e.leaving[k].route, e.leaving[k].via, e.leaving[k].peer, out.view_of()) }
+    if n > 0 && !e.send_by(e.leaving[k].route, e.leaving[k].via, e.leaving[k].peer, out.view_of()) { e.leaving[k].quic.bye_unsent(now) }
 }
 
 /// A packet for one that has left: QUIC knows whether the goodbye is said again.
@@ -620,7 +621,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, via, a, far, known, count, now) }
     } else if !known {
         let retry = std.bytes.Bytes.new()
-        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { send_udp(e, far, retry.view_of()) }
+        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(e, far, retry.view_of()) }
     }
 }
 
@@ -697,7 +698,7 @@ priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bqu
         // Tells a peer whose handshake we refuse, instead of leaving it to its timeout.
         let packet = std.bytes.Bytes.new()
         let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
-        if n > 0 { e.send(i, packet.view_of()) }
+        if n > 0 { let _ = e.send(i, packet.view_of()) }
     }
     e.drop_line(i, .Some(why))
 }
@@ -1159,7 +1160,7 @@ fn End.close_line(mut e: End, i: u64, code: u64, reason: str, now: u64) needs { 
     let packet = std.bytes.Bytes.new()
     e.flush(i, now)
     let n = e.lines[i].quic.close(code, reason, mut packet, now) ?? 0
-    if n > 0 { e.send(i, packet.view_of()) }
+    if n > 0 && !e.send(i, packet.view_of()) { e.lines[i].quic.bye_unsent(now) }
     // Whoever has the poller waits for room, if this needs any.
     if e.link(e.lines[i].via) is .Some(k) && (link_push(mut e.links[k]) ?? true) { e.wake() }
     let conn = iroh.Conn { raw: e.lines[i].raw }

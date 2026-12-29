@@ -1012,6 +1012,17 @@ test "a goodbye that got lost is said again to a peer that still sends, and noth
     }
 }
 
+test "a goodbye that got lost is said again to a peer that says nothing" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let got = try goodbye_lost(mut a, mut b, true)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        let (took, left) = got?
+        assert took < 1_000 && left == 0
+    }
+}
+
 test "10,000 packets to a closed connection get a handful of answers" {
     provide { std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
