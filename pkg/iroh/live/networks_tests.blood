@@ -852,3 +852,105 @@ test "bind fails if an address that has to be there is not, or if none of those 
         assert binds([], []) == .Some(0)
     }
 }
+
+test "after a change of network a relay that no longer answers is given up within seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } { provide { WarpClock } { provide { Live } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }), watch_network: false })?
+        defer iroh.Endpoint.close(at) ?? ()
+        assert gets_in(mut relay, at, 1)?
+        for _ in 0..50 {
+            relay.step(0)?
+            let _ = iroh.Endpoint.next(at, 1)?
+        }
+        // One that answers stays.
+        iroh.Endpoint.network_changed(at)
+        for s in 0..20u64 {
+            if s >= 10 { Warp.skip(1) }
+            for _ in 0..5 {
+                relay.step(0)?
+                assert !(iroh.Endpoint.next(at, 1)? is .Some(.RelayFailed { .. }))
+            }
+        }
+        // As if the way to it were gone: from here on nothing comes back.
+        iroh.Endpoint.network_changed(at)
+        let failed: Option<u64> = .None
+        for s in 1..=60u64 {
+            Warp.skip(1)
+            for _ in 0..3 { if iroh.Endpoint.next(at, 1)? is .Some(.RelayFailed { .. }) && failed is .None { failed = .Some(s) } }
+        }
+        assert failed is .Some(s) && s >= 4 && s <= 10
+    } } }
+}
+
+/// Once `Warp` skipped, this machine has no address any more that a socket could be bound to.
+priv layer HomelessNet: std.sys.Net needs { std.sys.Net, Warp } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if Warp.by() > 0 { fail std.sys.io(.Other { code: if std.os.linux() { 99 } else { 49 } }, "") }
+        std.sys.Net.bind(fd, addr)?
+    }
+    ..
+}
+
+/// The way to the relay loses its address of ours. What went wrong.
+priv fn dials_at_once(mut e: End, mut relay: RelayServer) -> str needs { std.sys.Host, std.tasks.Tasks, bquic.native.Native, Warp, Admission } fails { iroh.Error } {
+    let count: u64 = 0
+    let ups: u64 = 0
+    for _ in 0..5_000 {
+        relay.step(0)?
+        alone(mut e, 1, mut count)?
+        if !e.relay_up { continue }
+        ups += 1
+        if ups == 1 {
+            Warp.skip(1)
+            e.network_changed()
+            // This round finds that the address is gone. An ordinary failure would make it wait for a second.
+            spend(move end_turn(mut e, 1, [], mut count))
+            let l = e.links[0].stage
+            if e.relay_up { return "it stays with what is dead" }
+            if l == .Waiting && e.links[0].due > std.sys.Clock.now() { return "it waits before it dials" }
+        } else { return "" }
+    }
+    "it came in $ups times"
+}
+
+test "after a change of network a relay is dialled again at once if our address on the way to it is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        provide { HomelessNet } {
+            let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+            defer key.wipe()
+            let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: url_of(relay) }), watch_network: false }, 1)?
+            let wrong = try dials_at_once(mut e, mut relay)
+            end_close(move e, std.sys.Clock.now())
+            assert wrong? == ""
+        }
+    }
+}
+
+/// iroh's own relay, before and after a change of network that it does not notice. What went wrong.
+priv fn iroh_answers() -> str needs { std.sys.Host, bquic.native.Native, Warp } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let there = spawn(peer_path()?, ["serve", "--relay"])?
+    defer there.abort()
+    let seen = std.bytes.Bytes.new()
+    let url = said(mut there, mut seen, "relay")?
+    provide { WarpClock } { provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url }), watch_network: false })?
+        defer iroh.Endpoint.close(at) ?? ()
+        if !(wait_for(at, { e => e is .Address(a) && a.relay is .Some(_) })? is .Address(_)) { return "it does not let us in" }
+        iroh.Endpoint.network_changed(at)
+        for _ in 0..100 { let _ = iroh.Endpoint.next(at, 5)? }
+        for _ in 0..10 {
+            Warp.skip(1)
+            for _ in 0..5 { if iroh.Endpoint.next(at, 1)? is .Some(.RelayFailed { why, .. }) { return why.clone() } }
+        }
+    } }
+    ""
+}
+
+@tag("iroh")
+test "iroh's relay says that it is still there after a change of network" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { assert iroh_answers()? == "" }
+}
