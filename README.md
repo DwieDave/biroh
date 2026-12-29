@@ -11,7 +11,7 @@ You need Blood 0.0.23. Put this into `package.blood`, then run `blood pkg lock`:
 deps: [
     Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.0", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
     Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.0", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.5", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
+    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.7", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
 ]
 grants: [
     Grant { via: ["iroh.live", "iroh.portmap"], caps: [.Clock, .Net, .Random] }
