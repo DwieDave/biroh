@@ -115,6 +115,8 @@ struct Rest { s: u64, at: u64, b: bquic.Burst }
 linear struct End {
     raw: u64,
     key: iroh.SecretKey,
+    /// What `key.id()` gives. It takes tens of microseconds, so it is asked for once.
+    id: iroh.EndpointId,
     alpns: Vec<str>,
     transport: bquic.TransportConfig,
     exchange: iroh.KeyExchange,
@@ -288,7 +290,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
+        raw, key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
         ours, survey: Survey {}, trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
@@ -374,7 +376,7 @@ priv fn drop_socks(move socks: Vec<Sock>) needs { bquic.native.Native, std.sys.N
 
 fn End.address(e: End) -> iroh.EndpointAddr needs { std.sys.Net } {
     let relay: Option<str> = if e.relay_up && e.link(e.home) is .Some(k) { .Some(e.links.view_linear()[k].url.text()) } else { .None }
-    iroh.EndpointAddr { id: e.key.id(), relay, direct: all_addrs(e) }
+    iroh.EndpointAddr { id: e.id, relay, direct: all_addrs(e) }
 }
 
 /// The line of a connection that is up.
@@ -792,8 +794,9 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
         match event {
             .HandshakeCompleted => {
                 let .Some(key) = e.lines[i].quic.peer_raw_key() else { return false }
-                let proven = try iroh.EndpointId.from_bytes(key)
-                let .Ok(peer) = proven else { return false }
+                // Whom we dialled, or the relay named, has an id that is known to be a point.
+                let proven = if e.lines[i].peer is .Some(p) && p.to_bytes() == key { e.lines[i].peer } else { (try iroh.EndpointId.from_bytes(key)).ok() }
+                let .Some(peer) = proven else { return false }
                 if (e.lines[i].peer ?? peer) != peer { return false }
                 if e.find(e.lines[i].raw) is .Some(first) {
                     e.came_second(i, first, now)
