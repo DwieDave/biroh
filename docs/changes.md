@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.3
+
+bquic is v0.3.2 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
+
+- **biroh can be built into an iPhone app,** from iOS 17.4 on. [What is different there](connections.md#iphone).
+- **`.Bbr` no longer falls nearly silent** after some round trips in which almost everything was lost. In bquic's simulation what came next waited for up to 1.7 seconds, and now for 64 ms. We have not seen the fault on a real line. The default, `.Cubic`, never had it.
+- For whoever measures: every round of `iroh_speed` takes `port=N` and `key=BYTE`, so that several can run side by side. `leave` shows whether a peer on a relay that was busy hears the goodbye.
+
+What else bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.2/docs/changes.md).
+
 ## 0.3.2
 
 bquic is v0.3.0 now.
@@ -39,7 +49,7 @@ What a program may have to change:
 
 Known:
 
-- **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. bquic 0.3.2 is to mend it.
+- **With `.Bbr` a connection can send nothing for up to about two seconds** after nearly everything was lost for some round trips, and then goes on by itself. We know it from a simulation and have not seen it in a real run. The default, `.Cubic`, does not have this. 0.3.3 mends it.
 - **A short message beside a large transfer waits longer than with 0.3.1's relay** when the relay runs on several threads: more of the transfer may now lie before it. In the median a key press came back after 0.91 ms instead of 0.49, and through iroh's relay after 1.26. 0.3.1's relay kept that wait short by throwing packets away. The transfer beside it now runs at 977 MB/s instead of 593. That was over https on a busy Mac, with nothing but the relay between the two, on 29 December 2026. On a calm Mac an earlier state of 0.3.2 was 1.3 % slower in such a transfer than 0.3.0. We have not measured the final one there.
 
 ## 0.3.1

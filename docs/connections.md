@@ -85,6 +85,15 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 `next` waits and does the work. If your app waits for other sockets too, take the poller with `lend` and call `work` instead. `work` never looks up names, because a resolver can take many seconds. It hands you `Event.LookUp`, and the relay stays down until you pass the answer to `found`.
 
+## iPhone
+
+For iOS 17.4 or later, on arm64, and for its simulator. We have run it in the simulator only.
+
+- `blood build PACKAGE --emit staticlib --target ios-arm64` makes an archive of your package with biroh in it, and `ios-sim-arm64` one for the simulator. Link it with the two libraries of OpenSSL that bquic brings, as [bquic's guide](https://github.com/DwieDave/bquic/blob/v0.3.2/docs/building.md#ios) says.
+- There is no `main`: provide `iroh.live.Live` inside the function that your app calls.
+- `std.sys.Host` isn't there. Provide the services that `Live` needs one by one, and `bquic.native.Native` with them.
+- The system stops an app in the background. When it comes back, close the endpoint and bind a new one with the same key.
+
 ## Other limits
 
 - Our own IPv6 addresses are offered only if `listen` names each of them, or once the relay's host has told us the one that `[::]` has.

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Lets two versions of biroh talk: each calls the other directly, and through the other's relay over https.
 #   tools/against-older.sh OLD NEW
-# Both are programs built from pkg/iroh/speed. It takes about a minute, and the ports 45000 to 45002, which are fixed in
-# those programs. So nothing may be measured with measure.py meanwhile.
+# Both are programs built from pkg/iroh/speed. It takes about a minute, and the ports 45000 to 45002, which programs
+# before 0.3.3 cannot change. So nothing may be measured with measure.py meanwhile.
 set -eu
 whole() { [ -x "$1" ] || { echo "no program: $1" >&2; exit 1; }; dir=$(cd "$(dirname "$1")" && pwd) && echo "$dir/$(basename "$1")"; }
 old=$(whole "$1")
