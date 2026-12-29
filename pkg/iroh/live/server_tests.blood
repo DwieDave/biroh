@@ -1144,3 +1144,27 @@ test "everybody may use a relay but those who are named" {
         assert all[1].news() == [iroh.RelayFrame.Denied { why: "not admitted to this relay" }]
     }
 }
+
+test "a client that is in is counted before it can leave" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        all.push_linear(raw_open(relay, .Some("t"))?)
+        assert until(mut relay, mut all) { _, all => all[0].asked }?
+        all[0].log_in(0x11, url_of(relay))?
+        let n = relay.guests[0].n
+        for _ in 0..1_000 {
+            all[0].turn(false)
+            relay.receive([n], std.sys.Clock.now())
+            if inside(relay, 0x11) == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        // Somebody else may ask now, in the middle of a round.
+        let m = relay.meter()
+        let c = m.read()
+        m.close()
+        assert inside(relay, 0x11) == 1 && c.came == 1 && c.clients == 1
+    }
+}

@@ -721,7 +721,7 @@ fn RelayServer.hands(s: RelayServer, bytes: u64, works: u64) -> u64 {
 }
 
 /// Reads what these clients said, and does it.
-priv fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
+fn RelayServer.receive(mut s: RelayServer, who: [u64], now: u64)
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, Admission }
 {
     let works = s.lend(who, false)
@@ -1093,7 +1093,9 @@ priv fn RelayServer.decide(mut s: RelayServer, i: u64, id: iroh.EndpointId, now:
     s.guests[i].due = std.u64.MAX
     s.guests[i].token = .None
     s.guests[i].id = id.to_bytes()
+    // Before anybody can find it gone.
     s.tally.came += 1
+    s.numbers.add(0, mut s.tally)
     Admission.came(id, s.guests[i].n)
     if s.newest(s.guests[i].id) is .Some(older) {
         answer.clear()
