@@ -1,0 +1,446 @@
+/// What iroh 1.7.0 proves of a relay's server and client in its own tests and ours did not yet. `docs/tests-of-iroh.md` says which
+/// test stands for which.
+namespace iroh.live
+
+test "a relay answers a ping with what it holds, over http and https" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for tls in [false, true] {
+            let relay = RelayServer.bind(if tls { https() } else { plain() })?
+            defer relay.close()
+            let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+            defer raw_close_all(move all)
+            for i in 0..2u8 {
+                let _ = all[i.to_u64()].news()
+                let ping = std.bytes.Bytes.new()
+                iroh.push_ping(mut ping, [i + 1; 8])
+                all[i.to_u64()].put(ping)?
+            }
+            run(mut relay, mut all)?
+            for i in 0..2u8 { assert all[i.to_u64()].news() == [iroh.RelayFrame.Pong([i + 1; 8])] }
+        }
+    }
+}
+
+test "answers that nobody reads take a bounded place, and pings go on being read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let config = plain()
+        config.queue = 20_000
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let all = guests(mut relay, [0x19, 0x33], .Some("t"))?
+        defer raw_close_all(move all)
+        for i in 0..2 { let _ = all[i].news() }
+        all[0].deaf = true
+        let ping = std.bytes.Bytes.new()
+        iroh.push_ping(mut ping, [7; 8])
+        let most: u64 = 0
+        // Of both kinds, 3 MB of answers.
+        for _ in 0..500 {
+            for _ in 0..200 {
+                all[0].put(ping)?
+                all[0].ws.send_ping(b"0123456789", [1, 2, 3, 4])?
+            }
+            while all[0].is_sending() {
+                all[0].turn(true)
+                relay.step(0)?
+            }
+            most = std.num.max(most, relay.guests[0].waiting())
+        }
+        assert most > 10_000 && most <= 20_014
+        all[1].put(ping)?
+        run(mut relay, mut all)?
+        assert all[1].news() == [iroh.RelayFrame.Pong([7; 8])]
+    }
+}
+
+/// Sends all of `text` at once.
+priv fn begun(at: std.sys.SocketAddr, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(at, .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send(fd, std.bytes.of_str(text))?
+    move fd
+}
+
+/// Whether the other side has hung up.
+priv fn is_over(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 65_536) catch { e => { return e.kind != .WouldBlock } }
+    n == 0
+}
+
+test "whoever stops on the way in is let go, however far they came" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+        for tls in [false, true] {
+            let relay = RelayServer.bind(if tls { https() } else { plain() })?
+            defer relay.close()
+            let fds: Vec<std.os.Fd> = Vec.new_linear()
+            defer std.Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+            // Nothing at all, the start of a probe and the start of an upgrade. With TLS the last two are no TLS, and go at once.
+            for text in ["", "GET /ping HTTP/1.1\r\nHost: x\r\n", "GET /relay HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"] {
+                if tls && text != "" { continue }
+                fds.push_linear(begun(relay.addr, text)?)
+                std.sys.Net.set_nonblocking(fds[fds.len_linear() - 1], true)?
+            }
+            let all: Vec<Raw> = Vec.new_linear()
+            defer raw_close_all(move all)
+            // One is asked who it is and says nothing. One begins its answer.
+            for _ in 0..2 { all.push_linear(raw_open(relay, .None)?) }
+            assert until(mut relay, mut all) { _, all => all[0].asked && all[1].asked }?
+            let _ = all[1].wire.write([0x82, 0x8a, 0, 0, 0, 0, 1])?
+            // With TLS, one that has only shaken hands, and one with the start of a request.
+            if tls {
+                for text in ["", "GET /relay HTTP/1.1\r\n"] {
+                    all.push_linear(raw_open(relay, .None)?)
+                    let last = all.len_linear() - 1
+                    let whole = all[last].ws.tx_view().len()
+                    all[last].ws.consume_tx(whole)
+                    for _ in 0..50 {
+                        all[last].turn(true)
+                        relay.step(1)?
+                    }
+                    if text != "" { assert all[last].wire.write(std.bytes.of_str(text))? == text.len() }
+                }
+            }
+            for _ in 0..50 {
+                for i in 0..all.len_linear() { all[i].turn(true) }
+                relay.step(1)?
+            }
+            let n = fds.len_linear() + all.len_linear()
+            assert relay.guests.len_linear() == n
+            Warp.skip(5)
+            for _ in 0..5 { relay.step(1)? }
+            assert relay.guests.len_linear() == n
+            Warp.skip(6)
+            assert until(mut relay, mut all) { relay, _ => relay.guests.is_empty_linear() }?
+            for i in 0..fds.len_linear() {
+                let over = false
+                for _ in 0..1_000 {
+                    over = is_over(fds[i])
+                    if over { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                assert over
+            }
+            assert until(mut relay, mut all) { _, all => all.view_linear().all({ r => r.over }) }?
+        }
+    } }
+}
+
+test "whichever versions a client offers beside ours, in whatever order, ours is taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let head = "GET /relay HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n"
+        for offer in ["iroh-relay-v3,iroh-relay-v2", "iroh-relay-v1,iroh-relay-v3", "baz, iroh-relay-v2, iroh-relay-v3, boo", " , ,iroh-relay-v3 , "] {
+            let said = ask(mut relay, "${head}Sec-WebSocket-Protocol: $offer\r\n\r\n", "")?
+            assert said.starts_with("HTTP/1.1 101 ") && said.contains("Sec-WebSocket-Protocol: iroh-relay-v3\r\n")
+        }
+        for offer in ["", " , ", "iroh-relay-v33", "iroh-relay-v2"] { assert ask(mut relay, "${head}Sec-WebSocket-Protocol: $offer\r\n\r\n", "")?.starts_with("HTTP/1.1 426 ") }
+    }
+}
+
+/// How often a relay asked for a caller while it had no file left for one. Until `free` it has none.
+priv shareable service Files {
+    fn free();
+    fn tried() -> u64;
+    fn has() -> bool;
+}
+
+@derive(Copy)
+priv struct Drawer { tried: u64, has: bool }
+
+priv fn unfile(move state: std.sync.Shared<std.sync.Mutex<Drawer>>) { std.sync.Shared.release_mutex<Drawer>(move state) }
+
+priv layer NoFiles: Files {
+    let state: std.sync.Shared<std.sync.Mutex<Drawer>> = std.sync.Shared.new_mutex<Drawer>(Drawer { tried: 0, has: false })
+    defer unfile(move state)
+    fn free() { std.sync.Shared.with_mutex(state) { mut s => s.has = true } }
+    fn tried() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.tried } }
+    fn has() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if !s.has { s.tried += 1 }
+            s.has
+        }
+    }
+}
+
+priv layer NoFilesNet: std.sys.Net needs { std.sys.Net, Files } {
+    fn accept_nonblocking(fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        // EMFILE.
+        if !Files.has() { fail std.sys.io_of(24, "") }
+        std.sys.Net.accept_nonblocking(fd)?
+    }
+    ..
+}
+
+test "a relay without files for more callers asks again once a second, and takes them when it has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, NoFiles, Admission.Listed([], .Some("t")) } { provide { WarpClock, NoFilesNet } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        all.push_linear(raw_open(relay, .Some("t"))?)
+        for second in 1..=3u64 {
+            for _ in 0..200 {
+                all[0].turn(true)
+                relay.step(0)?
+            }
+            // One more, as the first second begins with the relay.
+            assert Files.tried() >= second && Files.tried() <= second + 1 && relay.guests.is_empty_linear()
+            Warp.skip(1)
+        }
+        Files.free()
+        run(mut relay, mut all)?
+        assert all[0].asked
+    } }
+}
+
+/// An endpoint with IPv4 alone that asks `at` for its address.
+priv fn wonders_at(at: std.sys.SocketAddr) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let e = asker(iroh.Relay { url: "https://localhost:1", ca_sha256: .Some(test_pin()?), discovery_port: .Some(at.port()) }, .None)?
+    e.reflectors = [at]
+    e
+}
+
+/// Lets `e` ask `a` until it knows its address, and says which connection that is at `a`.
+priv fn introduced(mut e: End, mut a: DiscoveryServer) -> Option<u64> needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let (count, who): (u64, Option<u64>) = (1, .None)
+    for _ in 0..500 {
+        let now = std.sys.Clock.now()
+        e.scout_tick(now)
+        a.quic.drive_once(2)?
+        while a.quic.next_event() is .Some(x) { if x is .PeerConnected { conn_id, .. } { who = .Some(conn_id) } }
+        e.take_in(mut count, now)
+        if who is .Some(_) && e.socks[0].seen is .Some(_) { return who }
+    }
+    .None
+}
+
+/// The longest message that whoever answers takes, and the group the keys came from.
+priv fn agreed_there(mut e: End, mut a: DiscoveryServer) -> (u64, Option<str>) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.NotFound } {
+    if introduced(mut e, mut a)? is .None { fail std.NotFound {} }
+    let c = e.socks.view_linear()[0].scout.view_linear()
+    (c[0].max_datagram_size(), c[0].negotiated_group())
+}
+
+test "the keys of a question for our address hold against a quantum computer, and whoever answers takes no messages" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        let e = wonders_at(a.addr)?
+        let got: Option<(u64, Option<str>)> = try agreed_there(mut e, mut a)
+        end_close(move e, std.sys.Clock.now())
+        assert got == .Some((0, .Some("X25519MLKEM768")))
+    }
+}
+
+test "an answer to the question for our address counts although it comes two seconds late" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        let e = wonders_at(a.addr)?
+        // The questions wait in the server's socket meanwhile.
+        for _ in 0..20 {
+            e.scout_tick(std.sys.Clock.now())
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        let (early, tried) = (e.socks[0].seen, e.socks[0].scouted)
+        let who = try introduced(mut e, mut a)
+        let (near, seen, again) = (e.socks[0].near, e.socks[0].seen, e.socks[0].scouted)
+        end_close(move e, std.sys.Clock.now())
+        assert early == .None && who? is .Some(_) && seen == .Some(near) && tried == 1 && again == 1
+    }
+}
+
+test "a question for our address that nobody answers does not hold up closing" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move mute)
+        let e = wonders_at(std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?))?
+        e.scout_tick(std.sys.Clock.now())
+        let asked = !e.socks[0].scout.is_empty_linear()
+        let began = std.sys.Clock.now()
+        end_close(move e, began)
+        assert asked && std.sys.Clock.now() < began + SECOND
+    }
+}
+
+/// While `a` dials peers at a relay that refuses it and at one that says nothing, it talks to `b`.
+priv fn talks_beside_dead_relays(url: str) needs { iroh.Endpoint, std.sys.Net, std.sys.Clock, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed, std.sys.IoError } {
+    let mute = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move mute)
+    let (a, b) = (relay_only(0x33, url)?, relay_only(0x77, url)?)
+    let (ours, _) = joined(a, b)?
+    let k: u8 = 0x50
+    for dead in ["http://127.0.0.1:1", "http://127.0.0.1:${std.sys.Net.local_port(mute)?}"] {
+        for _ in 0..5 {
+            k += 1
+            let _ = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(k), relay: .Some(dead.clone()) }, NET)?
+        }
+    }
+    let began = std.sys.Clock.now()
+    to_and_fro(a, b, ours, 20)?
+    assert std.sys.Clock.now() < began + 3 * SECOND
+}
+
+test "relays that cannot be reached do not hold up what goes through another" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Live, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        beside_relay() { url => try talks_beside_dead_relays(url) }?
+    }
+}
+
+test "a relay does not start where another one listens" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let relay = RelayServer.bind(plain())?
+        let second = try RelayServer.bind(RelayServerConfig { listen: relay.addr })
+        relay.close()
+        match move second {
+            .Ok(other) => {
+                other.close()
+                assert false
+            },
+            .Err(e) => { assert e is .Io { .. } },
+        }
+    }
+}
+
+test "a client that breaks the rules of a WebSocket or of the relay is let go, and nobody else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all = guests(mut relay, [1, 2, 3, 4], .Some("t"))?
+        defer raw_close_all(move all)
+        // Text, a frame without a mask, and a message of a kind there is not.
+        let _ = all[0].wire.write([0x81, 0x80, 0, 0, 0, 0])?
+        let _ = all[1].wire.write([0x82, 0])?
+        let _ = all[2].wire.write([0x82, 0x81, 0, 0, 0, 0, 0x63])?
+        assert until(mut relay, mut all) { _, all => all[0].over && all[1].over && all[2].over }?
+        run(mut relay, mut all)?
+        assert !all[3].over && relay.guests.len_linear() == 1
+    }
+}
+
+/// Who may use a relay changes while it runs.
+priv shareable service Tokens {
+    fn allow(token: str);
+    fn revoke(token: str);
+}
+
+priv struct Book { tokens: Vec<str>, came_with: Vec<(iroh.EndpointId, str)> }
+
+priv fn shut_book(move state: std.sync.Shared<std.sync.Mutex<Book>>) { std.sync.Shared.release_mutex<Book>(move state) }
+
+priv layer ByTheBook: Tokens, Admission {
+    let state: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book { tokens: [], came_with: [] })
+    defer shut_book(move state)
+    fn allow(token: str) { std.sync.Shared.with_mutex(state) { mut b => b.tokens.push(token.clone()) } }
+    fn revoke(token: str) { std.sync.Shared.with_mutex(state) { mut b => b.tokens = b.tokens.filter({ t => t != token }) } }
+    fn admit(id: iroh.EndpointId, token: Option<str>) fails { Refused } {
+        let given = token ?? ""
+        let known = std.sync.Shared.with_mutex(state) { mut b =>
+            let known = b.tokens.contains(given)
+            if known { b.came_with.push((id, given.clone())) }
+            known
+        }
+        if !known { fail Refused { why: "not authorized" } }
+    }
+    fn stays(id: iroh.EndpointId) -> bool { std.sync.Shared.with_mutex(state) { mut b => b.came_with.any({ c => c.0 == id && b.tokens.contains(c.1) }) } }
+}
+
+/// One more client, as `seed` with `token`, and whether it got in.
+priv fn comes(mut relay: RelayServer, mut all: Vec<Raw>, seed: u8, token: str) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.os.Errno, http.WsError, std.NotFound }
+{
+    all.push_linear(raw_open(relay, .Some(token.clone()))?)
+    let last = all.len_linear() - 1
+    run(mut relay, mut all)?
+    all[last].log_in(seed, url_of(relay))?
+    run(mut relay, mut all)?
+    let news = all[last].news()
+    assert news == [iroh.RelayFrame.Confirmed] || news == [iroh.RelayFrame.Denied { why: "not authorized" }]
+    news == [iroh.RelayFrame.Confirmed]
+}
+
+test "a token counts from when it is given out until it is taken back, and then ends whoever came with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, ByTheBook } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let all: Vec<Raw> = Vec.new_linear()
+        defer raw_close_all(move all)
+        Tokens.allow("b")
+        assert comes(mut relay, mut all, 2, "b")?
+        assert !comes(mut relay, mut all, 1, "a")?
+        Tokens.allow("a")
+        assert comes(mut relay, mut all, 1, "a")?
+        Tokens.revoke("a")
+        assert until(mut relay, mut all) { _, all => all[2].over }?
+        run(mut relay, mut all)?
+        assert !all[0].over && inside(relay, 1) == 0 && inside(relay, 2) == 1
+        assert !comes(mut relay, mut all, 1, "a")?
+        assert comes(mut relay, mut all, 3, "b")?
+    }
+}
+
+test "a relay that has frozen does not hold up closing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Live, Admission.Listed([id_of(0x33)], .None) } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }) })?
+        let up = false
+        for _ in 0..5_000 {
+            relay.step(0)?
+            if iroh.Endpoint.next(at, 1)? is .Some(.Address(x)) && x.relay != .None {
+                up = true
+                break
+            }
+        }
+        assert up
+        // From here on nobody serves it.
+        let began = std.sys.Clock.now()
+        iroh.Endpoint.close(at)?
+        assert std.sys.Clock.now() < began + 2 * SECOND
+    }
+}
+
+/// A frame for `seed` of `len` bytes with its type and all: one packet, or several of 1,200 bytes each.
+priv fn frame_of(seed: u8, len: u64, many: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if many { 5 } else { 4 })
+    out.push_bytes(id_of(seed).to_bytes())
+    out.push_byte(0)
+    if many { out.push_u16_be(1_200) }
+    while out.len() < len { out.push_byte(7) }
+    out
+}
+
+test "a frame may be empty or 65,536 bytes long, and a longer one costs nobody but its sender the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .Some("t")) } {
+        for many in [false, true] {
+            let head: u64 = if many { 36 } else { 34 }
+            let relay = RelayServer.bind(plain())?
+            defer relay.close()
+            let all = guests(mut relay, [0x19, 0x33, 0x42], .Some("t"))?
+            defer raw_close_all(move all)
+            for i in 0..3 { let _ = all[i].news() }
+            for len in [head, 65_536] {
+                all[0].put(frame_of(0x33, len, many))?
+                run(mut relay, mut all)?
+                let got = all[1].news()
+                assert got.len() == 1 && is_packet_from(got[0], 0x19)
+                all[1].put(frame_of(0x19, len, many))?
+                run(mut relay, mut all)?
+                let back = all[0].news()
+                assert back.len() == 1 && is_packet_from(back[0], 0x33)
+            }
+            all[0].put(frame_of(0x33, 65_537, many))?
+            assert until(mut relay, mut all) { _, all => all[0].over }?
+            run(mut relay, mut all)?
+            assert !all[1].over && !all[1].news().any({ f => f is .Packets { .. } })
+            all[2].put(packet_to(0x33, "still here"))?
+            run(mut relay, mut all)?
+            let last = all[1].news()
+            assert last.len() == 1 && is_packet_from(last[0], 0x42)
+        }
+    }
+}

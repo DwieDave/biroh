@@ -1,0 +1,106 @@
+/// What iroh's own tests prove of its address lookups, here with stand-ins for the servers on this machine.
+namespace iroh.live
+
+/// Lets `a` and `b` and the servers go on for `ms` at most, until `n` of the dials in `wanted` are connected, and says how many are.
+/// `over` gets why each connection of `a` ended.
+priv fn come_up(mut servers: Vec<Pkarr>, a: iroh.Binding, b: iroh.Binding, wanted: Vec<iroh.Conn>, ms: u64, mut over: Vec<(iroh.Conn, iroh.Close)>) -> u64
+    needs { iroh.Endpoint, std.sys.Net, std.sys.Clock } fails { iroh.Error }
+{
+    let (end, up) = (std.sys.Clock.now() + ms * MILLI, 0u64)
+    while std.sys.Clock.now() < end {
+        for k in 0..servers.len_linear() { servers[k].turn() }
+        let _ = iroh.Endpoint.next(b, 1)?
+        match iroh.Endpoint.next(a, 1)? {
+            .Some(.Connected { conn, .. }) => if wanted.contains(conn) { up += 1 },
+            .Some(.Closed { conn, why }) => over.push((conn, why.clone())),
+            _ => (),
+        }
+        if up > 0 && up == wanted.len() { break }
+    }
+    up
+}
+
+/// Servers that answer after so many nanoseconds.
+priv fn servers_after(slow: Vec<u64>) -> Vec<Pkarr> needs { std.sys.Net } fails { std.sys.IoError } {
+    let all: Vec<Pkarr> = Vec.new_linear()
+    errdefer Vec.drain_with(move all) { move s => pkarr_close(move s) }
+    for ns in slow { all.push_linear(pkarr_open(ns)?) }
+    all
+}
+
+/// One that is told by the first of these servers where it is, and one that asks them all.
+priv fn teller_and_seeker(servers: Vec<Pkarr>) -> (iroh.Binding, iroh.Binding) needs { iroh.Endpoint } fails { iroh.Error } {
+    let urls: Vec<str> = []
+    for s in servers.view_linear() { urls.push(s.url.clone()) }
+    let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: urls[0].clone(), direct: true }) }
+    let b = bind_as(0x77, config)?
+    config.lookup = .None
+    config.lookups = urls.map({ url => iroh.Lookup { url: url.clone(), publish: false } })
+    config.lookups.push(iroh.Lookup { url: "http://127.0.0.1:1", publish: false })
+    (bind_as(0x33, config)?, b)
+}
+
+test "an old address, and servers that know an old one, refuse or say nothing, do not keep a dial from the server that knows" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        // Takes packets and says nothing.
+        let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move mute)
+        let dead = std.sys.Net.local_port(mute)?
+        let servers = servers_after([200 * MILLI, 100 * MILLI, 600 * SECOND])?
+        defer Vec.drain_with(move servers) { move s => pkarr_close(move s) }
+        servers[1].kept = record_at(0x77, dead.to_u64(), 1, 1, .None)?
+        let (a, b) = teller_and_seeker(servers)?
+        let over: Vec<(iroh.Conn, iroh.Close)> = []
+        let _ = come_up(mut servers, a, b, [], 500, mut over)?
+        assert servers[0].puts == 1
+        for has_old in [false, true] {
+            let to = iroh.EndpointAddr { id: id_of(0x77) }
+            if has_old { to.direct.push(std.sys.SocketAddr.localhost(dead)) }
+            let conn = iroh.Endpoint.connect(a, to, "x")?
+            assert come_up(mut servers, a, b, [conn], 3_000, mut over)? == 1
+        }
+        assert over.is_empty() && servers[1].gets == 2 && servers[2].gets == 0
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    }
+}
+
+test "a peer that nobody finds holds up no other dial, two at once to one peer both connect, and the first ends after ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let servers = servers_after([200 * MILLI, 600 * SECOND])?
+        defer Vec.drain_with(move servers) { move s => pkarr_close(move s) }
+        let (a, b) = teller_and_seeker(servers)?
+        let over: Vec<(iroh.Conn, iroh.Close)> = []
+        let _ = come_up(mut servers, a, b, [], 500, mut over)?
+        let nobody = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x42) }, "x")?
+        let _ = come_up(mut servers, a, b, [], 300, mut over)?
+        let there = iroh.EndpointAddr { id: id_of(0x77) }
+        let one = iroh.Endpoint.connect(a, there, "x")?
+        let _ = come_up(mut servers, a, b, [], 10, mut over)?
+        let two = iroh.Endpoint.connect(a, there, "x")?
+        assert come_up(mut servers, a, b, [one, two], 2_000, mut over)? == 2 && over.is_empty()
+        Warp.skip(10)
+        let _ = come_up(mut servers, a, b, [], 100, mut over)?
+        assert over == [(nobody, iroh.Close.Lost { why: "looking up where it is takes too long" })]
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "a lookup server is asked through the proxy that is named for it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let hello = "CONNECT pkarr.invalid:443 HTTP/1.1\r\n\r\n"
+        let lookup = iroh.Lookup { url: "https://pkarr.invalid/pkarr", publish: false, proxy: .Some(iroh.Proxy { host: "127.0.0.1", port: std.sys.Net.local_port(door)?, hello: hello.clone() }) }
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(lookup) }, 1)?
+        let dialled = try end_connect(mut e, iroh.EndpointAddr { id: id_of(0x77) }, "x", 5, std.sys.Clock.now())
+        let asked = asked_at(mut e, door, 1)
+        end_close(move e, std.sys.Clock.now())
+        let _ = dialled?
+        assert asked == [hello]
+    }
+}
