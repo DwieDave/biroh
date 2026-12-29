@@ -223,6 +223,12 @@ pub fn push_replaced(mut out: std.bytes.Bytes, replaced: bool) {
     out.push_byte(if replaced { 1 } else { 0 })
 }
 
+/// The client says more than it may.
+pub fn push_rate_limited(mut out: std.bytes.Bytes) {
+    out.push_byte(13)
+    out.push_byte(2)
+}
+
 /// One QUIC packet for `to`. `ecn` is the IP header's two bits.
 pub fn push_packet(mut out: std.bytes.Bytes, to: [u8; 32], ecn: u8, packet: [u8]) {
     out.push_byte(4)
