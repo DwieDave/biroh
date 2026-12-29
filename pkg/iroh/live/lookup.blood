@@ -204,13 +204,13 @@ priv fn End.answer_to(mut e: End, k: u64, now: u64) -> Option<Vec<str>> needs { 
         let got = try std.sys.Net.recv_from(e.questions.view_linear()[k].fd, mut buf, 4_096)
         let .Ok(info) = got else { break }
         if !e.questions[k].servers.contains(info.addr) { continue }
-        if iroh.read_answer(buf, e.questions[k].number, e.questions[k].name) is .Some(texts) { return .Some(texts) }
+        if iroh.read_answer(buf, e.questions[k].number, e.questions[k].name, .Text) is .Found(texts) { return .Some(texts) }
     }
     let n = e.questions[k].sent
     if now < e.questions[k].began + ASK_AT[n] { return .None }
     if n + 1 == ASK_AT.len() { return .Some([]) }
     let packet = std.bytes.Bytes.new()
-    if (try iroh.push_question(mut packet, e.questions[k].number, e.questions[k].name)).is_err() { return .Some([]) }
+    if (try iroh.push_question(mut packet, e.questions[k].number, e.questions[k].name, .Text)).is_err() { return .Some([]) }
     // Each time another one.
     let to = e.questions[k].servers[n % e.questions[k].servers.len()]
     let _ = std.sys.Net.send_to(e.questions.view_linear()[k].fd, to, packet.view_of()) ?? 0
