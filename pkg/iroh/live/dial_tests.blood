@@ -469,3 +469,245 @@ test "of many relays that an address or a stranger's record names four are tried
         for by_record in [false, true] { assert tried(many.slice(0, 5), by_record)? == (3, 3) }
     }
 }
+
+/// Lets the relays and both ends of `p` work for so many seconds of the test's clock. True when what `stream` reads ends with `text` by then.
+/// `closed` counts the ends that heard their connection is over.
+priv fn arrives(mut relays: Vec<RelayServer>, ends: Vec<iroh.Binding>, stream: iroh.Stream, text: str, seconds: u64, mut closed: u64) -> bool
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint } fails { iroh.Error, std.Malformed }
+{
+    let got = std.bytes.Bytes.new()
+    for _ in 0..seconds {
+        Warp.skip(1)
+        for _ in 0..8 {
+            for i in 0..relays.len_linear() { relays[i].step(0)? }
+            for at in ends { if iroh.Endpoint.next(at, 1)? is .Some(.Closed { .. }) { closed += 1 } }
+        }
+        if text != "" {
+            let _ = iroh.Endpoint.read(stream, mut got, 65_536)?
+            if got.to_str()? == text { return true }
+        }
+    }
+    false
+}
+
+/// A connection through the first of these relays, which both ends call their own, and whose caller knows that its peer may be at the second.
+/// Nobody is there now.
+priv fn at_first(mut relays: Vec<RelayServer>, idle_ms: u64, listen: Vec<std.sys.SocketAddr> = []) -> Pair
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed }
+{
+    let (one, two) = (url_of(relays[0]), url_of(relays[1]))
+    let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: one.clone() }), idle_ms, listen: listen.clone() }
+    let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
+    let (ours, theirs): (Option<iroh.Stream>, Option<iroh.Stream>) = (.None, .None)
+    let up: u64 = 0
+    for _ in 0..3_000 {
+        for i in 0..2 { relays[i].step(0)? }
+        for at in [a, b] {
+            match iroh.Endpoint.next(at, 1)? {
+                .Some(.Address(x)) => if x.relay != .None {
+                    up += 1
+                    if up == 2 { let _ = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(one.clone()), more_relays: [two.clone()], direct: iroh.Endpoint.address(b)?.direct }, NET)? }
+                },
+                .Some(.Connected { conn, incoming: false, .. }) => {
+                    let s = iroh.Endpoint.open(conn)?
+                    say(s, "one")?
+                    ours = .Some(s)
+                },
+                .Some(.Opened { stream }) => theirs = .Some(stream),
+                _ => (),
+            }
+        }
+        if theirs is .Some(_) { break }
+    }
+    let (.Some(s), .Some(t)) = (ours, theirs) else { fail std.NotFound {} }
+    let closed: u64 = 0
+    assert arrives(mut relays, [a, b], t, "one", 5, mut closed)?
+    // The link to the second one is given back.
+    let _ = arrives(mut relays, [a, b], t, "", 65, mut closed)?
+    assert inside(relays[1], 0x33) == 0 && closed == 0
+    Pair { a, b, ours: s, theirs: t }
+}
+
+test "a connection goes on through the peer's next relay when its relay is gone, and the called side follows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        // Who has something to say first: the called side, which cannot know where to, and then the caller.
+        for called_first in [true, false] {
+            let relays: Vec<RelayServer> = Vec.new_linear()
+            defer std.Vec.drain_with(move relays) { move r => r.close() }
+            for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+            let two = url_of(relays[1])
+            let p = at_first(mut relays, 30_000)?
+            defer iroh.Endpoint.close(p.a) ?? ()
+            defer iroh.Endpoint.close(p.b) ?? ()
+            let last = relays.pop_linear()?
+            RelayServer.close(std.mem.replace(mut relays[0], move last))
+            iroh.Endpoint.add_relay(p.b, iroh.Relay { url: two })?
+            let closed: u64 = 0
+            for from_b in [called_first, !called_first] {
+                let (from, to) = if from_b { (p.theirs, p.ours) } else { (p.ours, p.theirs) }
+                say(from, "still here")?
+                assert arrives(mut relays, [p.a, p.b], to, "still here", 12, mut closed)?
+            }
+            assert closed == 0 && inside(relays[0], 0x33) == 1 && inside(relays[0], 0x77) == 1
+        }
+    } } }
+}
+
+test "a relay that only restarts keeps its connections, and nobody goes to another" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        let relays: Vec<RelayServer> = Vec.new_linear()
+        defer std.Vec.drain_with(move relays) { move r => r.close() }
+        for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+        let p = at_first(mut relays, 30_000)?
+        defer iroh.Endpoint.close(p.a) ?? ()
+        defer iroh.Endpoint.close(p.b) ?? ()
+        let config = plain()
+        config.listen = relays[0].addr
+        let last = relays.pop_linear()?
+        RelayServer.close(std.mem.replace(mut relays[0], move last))
+        relays.push_linear(RelayServer.bind(config)?)
+        let closed: u64 = 0
+        for (from, to) in [(p.theirs, p.ours), (p.ours, p.theirs)] {
+            say(from, "still here")?
+            assert arrives(mut relays, [p.a, p.b], to, "still here", 12, mut closed)?
+        }
+        assert closed == 0 && inside(relays[0], 0x33) == 0 && inside(relays[1], 0x33) == 1
+    } } }
+}
+
+test "with all its relays gone a connection ends once, when its time is up, and they are dialled ever more slowly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        let relays: Vec<RelayServer> = Vec.new_linear()
+        defer std.Vec.drain_with(move relays) { move r => r.close() }
+        for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+        let p = at_first(mut relays, 100_000)?
+        defer iroh.Endpoint.close(p.a) ?? ()
+        defer iroh.Endpoint.close(p.b) ?? ()
+        let there = relays[1].addr
+        while !relays.is_empty_linear() { relays.pop_linear()?.close() }
+        // Whoever comes to the second one now is hung up on.
+        let door = std.sys.Net.listen(there, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let (closed, calls, early, late): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for second in 0..260 {
+            let _ = arrives(mut relays, [p.a, p.b], p.ours, "", 1, mut closed)?
+            if second == 85 { early = closed }
+            loop {
+                let got = try std.sys.Net.accept_nonblocking(door)
+                match move got {
+                    .Ok(fd) => {
+                        std.sys.Net.close_quiet(move fd)
+                        calls += 1
+                        if second > 160 { late += 1 }
+                    },
+                    .Err(_) => { break },
+                }
+            }
+        }
+        // Pauses of 1, 2, 4, 8, 16 and 30 seconds. Once for each end. And then nobody needs that relay.
+        assert early == 0 && closed == 2 && calls >= 3 && calls <= 9 && late == 0
+    } } }
+}
+
+test "a connection that is direct changes to the peer's next relay as well, and goes on there when UDP is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Plug, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock, CutNet } { provide { Live } {
+        let relays: Vec<RelayServer> = Vec.new_linear()
+        defer std.Vec.drain_with(move relays) { move r => r.close() }
+        for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+        let two = url_of(relays[1])
+        let p = at_first(mut relays, 30_000, [std.sys.SocketAddr.localhost(0)])?
+        defer iroh.Endpoint.close(p.a) ?? ()
+        defer iroh.Endpoint.close(p.b) ?? ()
+        let last = relays.pop_linear()?
+        RelayServer.close(std.mem.replace(mut relays[0], move last))
+        iroh.Endpoint.add_relay(p.b, iroh.Relay { url: two })?
+        let closed: u64 = 0
+        let m = relays[0].meter()
+        defer m.close()
+        let _ = arrives(mut relays, [p.a, p.b], p.ours, "", 12, mut closed)?
+        // Direct all the while: of the app's nothing goes by the relay, only what keeps that path awake, as by the one before.
+        let much = ""
+        for _ in 0..2_000 { much.push("0123456789") }
+        say(p.ours, much)?
+        assert arrives(mut relays, [p.a, p.b], p.theirs, much, 5, mut closed)?
+        assert inside(relays[0], 0x33) == 1 && m.read().bytes < 2_000
+        Cable.cut(true)
+        for (from, to) in [(p.ours, p.theirs), (p.theirs, p.ours)] {
+            say(from, "still here")?
+            assert arrives(mut relays, [p.a, p.b], to, "still here", 25, mut closed)?
+        }
+        assert closed == 0
+    } } }
+}
+
+test "an app that ends a connection whose relays are gone waits for none of them, and they are not dialled again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        let relays: Vec<RelayServer> = Vec.new_linear()
+        defer std.Vec.drain_with(move relays) { move r => r.close() }
+        for _ in 0..2 { relays.push_linear(RelayServer.bind(plain())?) }
+        let p = at_first(mut relays, 100_000)?
+        defer iroh.Endpoint.close(p.b) ?? ()
+        while !relays.is_empty_linear() { relays.pop_linear()?.close() }
+        let closed: u64 = 0
+        let _ = arrives(mut relays, [p.a, p.b], p.ours, "", 12, mut closed)?
+        // Its own and the peer's other one.
+        assert iroh.Endpoint.relays(p.a)?.len() == 2
+        iroh.Endpoint.close_conn(iroh.Conn { raw: p.ours.conn.raw }, 0, "")?
+        let _ = arrives(mut relays, [p.a], p.ours, "", 1, mut closed) ?? false
+        assert iroh.Endpoint.relays(p.a)?.len() == 1
+        let began = std.sys.Clock.now()
+        iroh.Endpoint.close(p.a)?
+        assert std.sys.Clock.now() - began < SECOND
+    } } }
+}
+
+/// What went wrong with the relays of a connection from `a` to `b`, or "fine".
+priv fn goes_round(mut a: End, mut b: End) -> str needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let (here, there) = (a.key.id(), b.key.id())
+    // Who dialled keeps what the app says of its peer's relays, each once and four at most. Who was called keeps none.
+    let more: Vec<str> = []
+    for n in 1..6u64 { more.push("http://127.0.0.1:$n") }
+    let _ = a.add_address(5, iroh.EndpointAddr { id: there, relay: .Some("http://127.0.0.1:1/"), more_relays: more.clone() }, 0)?
+    let _ = b.add_address(b.lines[0].raw, iroh.EndpointAddr { id: here, more_relays: more.clone() }, 0)?
+    if a.lines[0].relays.len() != 4 || !b.lines[0].relays.is_empty() { return "kept: ${a.lines[0].relays} ${b.lines[0].relays}" }
+    a.lines[0].relays.truncate(2)
+    a.ours.push(iroh.Relay { url: "http://127.0.0.1:9" })
+    // It is on the second one, which breaks, and the first one is there.
+    let (first, second) = (a.link_to("http://127.0.0.1:1", SECOND)?, a.link_to("http://127.0.0.1:2", SECOND)?)
+    a.lines[0].via = second
+    a.links[0].stage = .Ready
+    a.links[1].fails = 1
+    a.change_relays(SECOND)
+    if a.lines[0].via != second { return "it left before the relay was dialled again" }
+    a.links[1].fails = 5
+    a.links[1].due = 100 * SECOND
+    a.change_relays(2 * SECOND)
+    if a.lines[0].via != first { return "it stayed" }
+    // The one it left keeps its pause, also past it, and does not make it dial sooner.
+    for now in [3 * SECOND, 90 * SECOND, 101 * SECOND] { a.drop_links(now) }
+    if a.links.len_linear() != 2 || a.links[1].fails != 5 || a.links[1].due != 100 * SECOND { return "its pause is forgotten" }
+    a.links[0].stage = .Waiting
+    a.links[0].fails = 2
+    a.change_relays(102 * SECOND)
+    if a.lines[0].via != first || a.links.len_linear() != 2 { return "both are gone, and it went" }
+    a.links[1].stage = .Ready
+    a.change_relays(103 * SECOND)
+    if a.lines[0].via != second { return "it did not go back" }
+    // The connection is over: nobody needs the one that is broken.
+    a.close_line(0, 0, "", 104 * SECOND)
+    a.drop_links(104 * SECOND)
+    if a.link(first) is .Some(_) { return "a broken link is left" }
+    "fine"
+}
+
+test "a connection that goes from relay to relay gets around no pause, keeps four at most, and lets go of them when it ends" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let said = try goes_round(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert said? == "fine"
+    }
+}
