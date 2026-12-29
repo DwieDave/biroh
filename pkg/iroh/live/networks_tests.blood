@@ -692,6 +692,49 @@ priv fn uses_gate(mut e: End, mut g: Gate) -> str needs { std.sys.Host, bquic.na
     ""
 }
 
+/// Rounds of both until the gate has heard this, or for two seconds.
+priv fn hears(mut e: End, mut g: Gate, what: str) -> bool needs { std.sys.Host, bquic.native.Native } {
+    let count: u64 = 0
+    for _ in 0..2_000 {
+        spend(move end_turn(mut e, 0, [], mut count))
+        g.work()
+        if g.heard.contains(what) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// The socket gets another port, and then the endpoint begins to close. What went wrong.
+priv fn moves_on(mut e: End, mut g: Gate) -> str needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError } {
+    let wrong = uses_gate(mut e, mut g)?
+    if wrong != "" { return wrong }
+    let mine = e.socks[0].near.port()
+    let other = if mine == 5000 { 5001u16 } else { 5000 }
+    if !hears(mut e, mut g, "$mine for 3600") { return "not asked" }
+    e.socks[0].near = e.socks[0].near.with_port(other)
+    if !hears(mut e, mut g, "$mine for 0") { return "the old port is not given back" }
+    if !hears(mut e, mut g, "$other for 3600") { return "the new port is not asked for" }
+    e.unmap(std.sys.Clock.now())
+    if !hears(mut e, mut g, "$other for 0") { return "not given back at the end" }
+    if !e.mapper.is_empty_linear() || e.mapped() is .Some(_) { return "still there" }
+    ""
+}
+
+test "with another socket the router's port follows, and an endpoint that closes gives it back in its rounds" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let g = gate()?
+        errdefer g.shut()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false }, 1)?
+        let wrong = try moves_on(mut e, mut g)
+        end_close(move e, std.sys.Clock.now())
+        g.shut()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(x) => "${x.kind}" }
+        assert said == ""
+    } }
+}
+
 test "the router's port counts as an address of ours while we have it, and is given back at the end" {
     provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])

@@ -165,7 +165,7 @@ priv fn pass(mut m: Mapper, mut r: Router, mut now: u64, to: u64) -> u64 needs {
 priv const HOUR: u64 = 3_600 * SECOND
 
 /// What a router of this kind hears in the first seconds, in the next six minutes and at the end, and what we have after the first.
-priv fn story(ways: Ways) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+priv fn story(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     let r = router(ways)?
     errdefer r.drop()
     let m = Mapper.new(5000, r.rules()?)?
@@ -192,7 +192,7 @@ priv fn tell(mut m: Mapper, mut r: Router, mut now: u64) -> str needs { std.sys.
 }
 
 test "each protocol gets us a port, asks for it again every five minutes and gives it back" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
         assert story(Ways { pcp: true, pmp: true, upnp: true })? == "search, pcp 3600 | 1 203.0.113.7:7000 | pcp 3600 | pcp 0"
         assert story(Ways { pmp: true, upnp: true })? == "search, pcp 3600, pmp 5000 7200, pmp ip | 1 203.0.113.7:7000 | pmp 7000 7200, pmp ip | pmp 0 0"
         assert story(Ways { upnp: true })? == "search, pcp 3600, pcp 3600, pmp 5000 7200, pmp 5000 7200, describe, add 5000 5000 127.0.0.1 UDP 7200, ip | 1 203.0.113.7:5000 | add 5000 5000 127.0.0.1 UDP 7200, ip | delete 5000 UDP"
@@ -200,20 +200,20 @@ test "each protocol gets us a port, asks for it again every five minutes and giv
 }
 
 /// The first part of a story: what the router heard in ten seconds, and what we had then.
-priv fn start(ways: Ways) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+priv fn start(ways: Ways) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     let parts = story(ways)?.split(" | ")
     "${parts[0]} | ${parts[1]}"
 }
 
 test "a lost question is asked again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
         assert start(Ways { pcp: true, deaf: 1 })? == "search, search, pcp 3600 | 1 203.0.113.7:7000"
         assert start(Ways { pcp: true, deaf: 2 })? == "search, search, search, pcp 3600 | 1 203.0.113.7:7000"
     }
 }
 
 test "UPnP's refusals lead to another port, a port without an end, or none" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
         let before = "search, pcp 3600, pcp 3600, pmp 5000 7200, pmp 5000 7200, describe"
         let taken = start(Ways { upnp: true, no: [718] })?
         let tries = taken.split(", add ")
@@ -228,7 +228,7 @@ test "UPnP's refusals lead to another port, a port without an end, or none" {
 }
 
 test "what does not come from the router, or leads away from it, counts for nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
         assert start(Ways { trick: .OtherHost, pcp: true })?.ends_with("| 0 none")
         for trick in [Trick.OtherSocket, .OtherNonce] {
             let heard = start(Ways { trick, pcp: true })?
@@ -303,6 +303,38 @@ test "a port is asked for again from a router that restarted, withdrawn when its
         errdefer r.drop()
         let m = Mapper.new(5000, r.rules()?)?
         let wrong = try hard_times(mut m, mut r)
+        Mapper.close_quietly(move m)
+        r.drop()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(_) => "failed" }
+        assert said == ""
+    }
+}
+
+/// Gives a port back to a router that has stopped to answer. What went wrong.
+priv fn leaves_mute(mut m: Mapper, mut r: Router) -> str needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = SECOND
+    let _ = pass(mut m, mut r, mut now, 10 * SECOND)?
+    if m.mapped().is_none() { return "no port" }
+    r.ways.trick = .Mute
+    m.give_back(now)
+    if m.mapped().is_some() || m.is_back() { return "it does not wait for the router" }
+    let _ = pass(mut m, mut r, mut now, now + BACK_NS / 2)?
+    if m.is_back() { return "it gives up early" }
+    // Another network makes no new start of it, either.
+    m.start_over()
+    let _ = pass(mut m, mut r, mut now, now + BACK_NS)?
+    if !m.is_back() { return "it waits for ever" }
+    let _ = r.said()
+    let _ = pass(mut m, mut r, mut now, now + HOUR)?
+    r.said()
+}
+
+test "giving a port back ends even if the router says nothing, and no other is asked for" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let r = router(Ways { upnp: true })?
+        errdefer r.drop()
+        let m = Mapper.new(5000, r.rules()?)?
+        let wrong = try leaves_mute(mut m, mut r)
         Mapper.close_quietly(move m)
         r.drop()
         let said = match wrong { .Ok(text) => text.clone(), .Err(_) => "failed" }

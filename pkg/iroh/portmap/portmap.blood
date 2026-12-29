@@ -38,7 +38,7 @@ pub struct Rules {
 pub const SEARCH: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
 
 @derive(Copy, Eq)
-priv enum Stage { Rest, Search, Pcp, PmpPort, PmpIp, Describe, Map, Ip }
+priv enum Stage { Rest, Search, Pcp, PmpPort, PmpIp, Describe, Map, Ip, Back }
 
 @derive(Copy, Eq)
 priv struct Held { by: Stage, port: u16, ip: std.sys.Ipv4Addr, until: u64 }
@@ -50,7 +50,7 @@ pub linear struct Mapper {
     priv stage: Stage = .Rest, priv at: u64 = 0, priv again: u64 = 0, priv wait: u64 = 0,
     priv fd: Vec<std.os.Fd>, priv dialling: bool = false, priv tx: std.bytes.Bytes, priv sent: u64 = 0, priv rx: std.bytes.Bytes,
     priv router: std.sys.Ipv4Addr, priv ours: std.sys.Ipv4Addr, priv page: Page, priv service: Option<Service> = .None,
-    priv want: u16, priv lease: u64 = 0, priv tries: u64 = 0, priv forever: bool = false, priv renewing: bool = false,
+    priv want: u16, priv lease: u64 = 0, priv tries: u64 = 0, priv forever: bool = false, priv renewing: bool = false, priv leaving: bool = false,
     /// What others may use, and what is to be given back.
     priv had: Option<Held> = .None, priv taken: Option<(Stage, u16)> = .None,
 }
@@ -77,6 +77,7 @@ pub fn Mapper.due(m: Mapper, now: u64) -> u64 {
 
 /// The network is another: what the old router gave is worth nothing, and the search begins anew.
 pub fn Mapper.start_over(mut m: Mapper) needs { std.sys.Net } {
+    if m.leaving { return }
     m.hang_up()
     m.had = .None
     m.stage = .Rest
@@ -114,12 +115,13 @@ priv fn Mapper.enter(mut m: Mapper, stage: Stage, now: u64) needs { std.sys.Net 
     m.rx.clear()
     m.tx.clear()
     // As long as iroh waits.
-    m.at = now + (if is_datagram(stage) { 500 * MILLI } else if stage == .Search { SECOND } else { 2 * SECOND })
+    m.at = now + (if is_datagram(stage) { 500 * MILLI } else if stage == .Search { SECOND } else if stage == .Back { BACK_NS } else { 2 * SECOND })
     match stage {
         .Search => m.tx.push_str(search(m.rules.search)),
         .Describe => m.tx.push_str(get(m.page)),
         .Map => m.tx.push_str(m.order("AddPortMapping")),
         .Ip => m.tx.push_str(m.order("GetExternalIPAddress")),
+        .Back => m.tx.push_str(m.order("DeletePortMapping")),
         _ => m.tx.push_bytes(m.question(stage, m.want, if stage == .Pcp { PCP_LEASE } else { LEASE }).view_of()),
     }
     let opened = try { if stage == .Search || is_datagram(stage) { open_udp(m.rules.loopback)? } else { m.dial()? } }
@@ -173,6 +175,7 @@ priv fn Mapper.next(mut m: Mapper, now: u64) needs { std.sys.Net } {
         .Pcp => m.enter(.PmpPort, now),
         .PmpPort => m.enter(.Describe, now),
         .PmpIp => m.enter(.Describe, now),
+        .Back => m.rest(std.u64.MAX),
         _ => {
             m.wait = if m.wait == 0 { REST_NS } else { std.num.min(2 * m.wait, REST_MOST_NS) }
             m.rest(now + m.wait)
@@ -296,7 +299,7 @@ priv fn Mapper.read(mut m: Mapper, text: str, now: u64) needs { std.sys.Net } {
     if m.stage == .Describe {
         m.service = try service(text, m.page)
         if m.service.is_some() { m.enter(.Map, now) } else { m.next(now) }
-    } else if m.stage == .Map {
+    } else if m.stage == .Back { m.rest(std.u64.MAX) } else if m.stage == .Map {
         // It does not say how long. If it keeps the port for ever, we still ask again.
         m.lease = LEASE.to_u64()
         m.taken = .Some((.Map, m.want))
@@ -325,34 +328,41 @@ priv fn Mapper.refused(mut m: Mapper, code: u64, now: u64) needs { std.sys.Net, 
     } else { m.next(now) }
 }
 
-/// So long closing waits at most, twice: for the router to take the connection, and for its answer. Only UPnP needs that.
-priv const PART_NS: u64 = 300 * MILLI
+/// So long a router has to take back a port that it gave by UPnP. The others are told, and do not answer that we wait for.
+priv const BACK_NS: u64 = 600 * MILLI
 
-/// Gives the port back.
-pub fn Mapper.close(move m: Mapper) needs { std.sys.Net, std.sys.Poll } {
-    if m.taken is .Some((by, port)) {
-        m.want = port
-        if by == .Map { m.take_back() ?? () } else {
-            let gone = m.question(by, 0, 0)
-            let opened = try open_udp(m.rules.loopback)
-            if move opened is .Ok(fd) {
-                let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(m.router, m.rules.service), gone.view_of()) ?? 0
-                std.sys.Net.close_quiet(move fd)
-            }
-        }
+/// Begins to give the port back, and asks for no other. `step` does the rest, until `is_back`.
+pub fn Mapper.give_back(mut m: Mapper, now: u64) needs { std.sys.Net } {
+    if m.leaving { return }
+    m.leaving = true
+    m.had = .None
+    m.renewing = false
+    // What was just asked for may be ours before we hear of it.
+    let asked: Option<(Stage, u16)> = if m.stage == .Pcp || m.stage == .PmpPort || m.stage == .Map { .Some((m.stage, m.want)) } else { m.taken }
+    m.rest(std.u64.MAX)
+    let .Some((by, port)) = asked else { return }
+    m.want = port
+    if by == .Map {
+        m.enter(.Back, now)
+        return
+    }
+    let opened = try open_udp(m.rules.loopback)
+    if move opened is .Ok(fd) {
+        let _ = std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(m.router, m.rules.service), m.question(by, 0, 0).view_of()) ?? 0
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Whether `give_back` was called and nothing is left to do.
+pub fn Mapper.is_back(m: Mapper) -> bool { m.leaving && m.stage == .Rest }
+
+/// Gives the port back if that is not done yet, and waits for it.
+pub fn Mapper.close(move m: Mapper) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    m.give_back(std.sys.Clock.now())
+    while !m.is_back() {
+        let _ = m.step(std.sys.Clock.now())
+        if !m.is_back() { std.sys.Clock.sleep(std.time.millis(5)) }
     }
     let Mapper { fd, .. } = move m
     drop_all(move fd)
-}
-
-priv fn Mapper.take_back(m: Mapper) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let .Some(s) = m.service else { return }
-    let fd = std.sys.Net.connect(s.page.host, .Some(std.os.Timespec { sec: 0, nsec: PART_NS.to_i64() }))?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.send(fd, std.bytes.of_str(m.order("DeletePortMapping")))?
-    let poller = std.sys.Poll.open()?
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let ready: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(PART_NS))?
 }

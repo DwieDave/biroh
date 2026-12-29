@@ -258,17 +258,25 @@ priv fn proxy_at(url: str, to: iroh.RelayUrl) -> iroh.Proxy fails { std.Malforme
 fn End.mapped(e: End) -> Option<std.sys.SocketAddr> { if e.mapper.is_empty_linear() { .None } else { e.mapper.view_linear()[0].mapped() } }
 
 /// Asks the router for a port that leads to our first IPv4 socket, if the app wants one. As iroh does for one socket alone.
-fn End.map_tick(mut e: End, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let .Some(rules) = e.port_rules else { return }
+fn End.map_tick(mut e: End, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
     let port: u16 = 0
     for s in e.socks.view_linear() { if port == 0 && s.near.is_v4() && is_everywhere(s.near) { port = s.near.port() } }
     let before = e.mapped()
-    // Without a socket the port is worth nothing, and with another it leads nowhere.
-    if !e.mapper.is_empty_linear() && e.mapper.view_linear()[0].port() != port { Vec.drain_with(move std.mem.replace(mut e.mapper, Vec.new_linear())) { move m => m.close() } }
-    if e.mapper.is_empty_linear() && port != 0 {
+    if !e.mapper.is_empty_linear() {
+        // Without a socket the port is worth nothing, and with another it leads nowhere.
+        if e.mapper[0].port() != port { e.mapper[0].give_back(now) }
+        let _ = e.mapper[0].step(now)
+        if e.mapper[0].is_back() { Vec.drain_with(move std.mem.replace(mut e.mapper, Vec.new_linear())) { move m => m.close() } }
+    }
+    if e.mapper.is_empty_linear() && port != 0 && e.port_rules is .Some(rules) {
         let made = try iroh.portmap.Mapper.new(port, rules)
         if move made is .Ok(m) { e.mapper.push_linear(move m) }
     }
-    if !e.mapper.is_empty_linear() { let _ = e.mapper[0].step(now) }
     if e.mapped() != before { e.tell_address() }
+}
+
+/// Begins to give the router's port back, and asks for no other.
+fn End.unmap(mut e: End, now: u64) needs { std.sys.Net } {
+    e.port_rules = .None
+    for k in 0..e.mapper.len_linear() { e.mapper[k].give_back(now) }
 }
