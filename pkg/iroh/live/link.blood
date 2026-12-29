@@ -46,6 +46,11 @@ priv linear struct Link {
     fd: Option<std.os.Fd>,
     ws: http.WsClient,
     proxy: Option<iroh.Proxy>,
+    /// It may be asked for older versions, and the version this try asks for.
+    is_old: bool,
+    version: u64,
+    /// It said no to that one, so the next is asked for at once.
+    older: bool,
     /// Around `ws` while there is a connection. A list, because an Option's payload cannot be changed in
     /// place.
     wire: Vec<Wire>,
@@ -90,7 +95,7 @@ priv linear struct Link {
 priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     let url = relay.check()?
     Link {
-        raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, fd: .None, ws: http.WsClient.closed(),
+        raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
         stage: .Waiting, due: 0, heard: 0, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
@@ -102,6 +107,8 @@ fn link_set(mut l: Link, relay: iroh.Relay) {
     let far = link_far(l)
     l.token = relay.token.clone()
     l.ca_sha256 = relay.ca_sha256
+    l.is_old = relay.is_old
+    if !l.is_old && l.stage != .Ready { l.version = 3 }
     l.proxy = relay.proxy.clone()
     if link_far(l) == far { return }
     // The address known is another host's.
@@ -264,6 +271,14 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
         // Letting us in is not enough: one that hangs up right after would be dialled every second for good.
         if l.stage == .Ready && now >= l.since + STEADY_NS { l.fails = 0 }
         l.hang_up(mut poller)
+        if std.mem.replace(mut l.older, false) {
+            l.version -= 1
+            l.named = true
+            l.due = now
+            return
+        }
+        // Whoever is new by now gets the new login again.
+        l.version = 3
         if absent && l.turn + 1 < l.homes.len() {
             l.turn += 1
             l.due = now
@@ -360,7 +375,7 @@ priv fn Link.dial(mut l: Link, mut poller: std.sys.Poller, trusted: [bquic.Clien
     let random = nonce() catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
     let headers: Vec<(str, str)> = []
     if l.token is .Some(token) { headers.push(("Authorization", "Bearer $token")) }
-    if !l.is_page { l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(iroh.RELAY_PROTOCOL), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } } }
+    if !l.is_page { l.ws = http.WsClient.connect(l.url.authority(), l.url.target(), random, headers, .Some(if l.version == 3 { iroh.RELAY_PROTOCOL } else { iroh.OLD_RELAY_PROTOCOLS[l.version - 1] }), http.WsClientConfig {}) catch { e => fail Broken { why: std.text.show(e) } } }
     l.end_wire()
     l.wire.push_linear(Wire.new(l.url, l.ca_sha256, l.proxy, trusted)?)
     let started = std.sys.Net.connect_start(l.homes[l.turn]) catch { e => fail l.blame(.Unreachable { detail: "${e.kind}" }, io_broken(e)) }
@@ -452,7 +467,11 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
         if l.is_page { if n < 65_536 { return } else { continue } }
         events.clear()
         l.ws.receive(bytes.view_of(), mut events) catch {
-            http.WsError.BadUpgrade { status, .. } => fail Broken { why: "the relay refused the connection (HTTP $status)" },
+            http.WsError.BadUpgrade { status, .. } => {
+                // What relays answer to a version they do not know.
+                l.older = l.is_old && l.version > 1 && (status == 400 || status == 426)
+                fail Broken { why: "the relay refused the connection (HTTP $status)" }
+            },
             e => fail Broken { why: std.text.show(e) },
         }
         while l.ws.has_pending_reply() {
@@ -477,7 +496,7 @@ fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes:
     let frame = iroh.RelayFrame.decode(message) catch { std.Malformed { .. } => fail Broken { why: "the relay sent nonsense" } }
     let answer = std.bytes.Bytes.new()
     match frame {
-        .Challenge(challenge) => if l.stage == .Upgrading { iroh.push_login(mut answer, key, challenge, l.url) },
+        .Challenge(challenge) => if l.stage == .Upgrading { if l.version == 3 { iroh.push_login(mut answer, key, challenge, l.url) } else { iroh.push_old_login(mut answer, key, challenge) } },
         .Confirmed => if l.stage == .Upgrading {
             l.stage = .Ready
             l.since = l.heard
