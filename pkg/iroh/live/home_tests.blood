@@ -297,3 +297,80 @@ test "a relay that is named while we have none is dialled at once, and measured 
         assert said? == "fine"
     }
 }
+
+/// One round in which every relay answers a second after it was asked by HTTPS, but number `mute` not at all, and `a` and `b` answer by QUIC.
+/// How many connections by QUIC there were at most.
+priv fn one_round(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, mute: u64) -> u64 needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+    let (count, most): (u64, u64) = (1, 0)
+    e.survey.due = 0
+    e.survey_tick(std.sys.Clock.now())
+    // Nobody steps the links here, so they have not asked for the name themselves.
+    for k in 0..e.links.len_linear() { e.links[k].asked = true }
+    end_found(mut e, "localhost", ["127.0.0.1", "::1"])
+    for _ in 0..60 {
+        e.survey_tick(std.sys.Clock.now())
+        e.scout_tick(std.sys.Clock.now())
+        most = std.num.max(most, e.gauges.len_linear())
+        a.step(1)?
+        b.step(1)?
+        e.take_in(mut count, std.sys.Clock.now())
+    }
+    for (via, i) in e.survey.asking.clone() { let _ = e.take_survey(via, if i == mute { .Err("silent") } else { .Ok(SECOND) }, std.sys.Clock.now()) }
+    most
+}
+
+test "a relay whose host answers by QUIC is as near as that says, if it is there by HTTPS, too" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let (port, pin) = (a.addr.port(), test_pin()?)
+        let relays: Vec<iroh.Relay> = [
+            iroh.Relay { url: "https://127.0.0.1:1", ca_sha256: .Some(pin) },
+            iroh.Relay { url: "https://127.0.0.1:2", ca_sha256: .Some(pin), discovery_port: .Some(port) },
+            iroh.Relay { url: "https://localhost:3", ca_sha256: .Some(pin), discovery_port: .Some(port) },
+            // Somebody else's certificate, and one that is only there by QUIC.
+            iroh.Relay { url: "https://127.0.0.1:4", ca_sha256: .Some([7u8; 32]), discovery_port: .Some(port) },
+            iroh.Relay { url: "https://127.0.0.1:5", ca_sha256: .Some(pin), discovery_port: .Some(port) },
+        ]
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relays, listen: [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, 1)?
+        let most = try one_round(mut e, mut a, mut b, 4)
+        let (first, left, at) = (e.survey.took.clone(), e.gauges.len_linear(), e.survey.at)
+        // Now there is one that is ours, whose host is also asked for our address.
+        let again = try one_round(mut e, mut a, mut b, 4)
+        let (second, seen) = (e.survey.took.clone(), e.socks[0].seen)
+        end_close(move e, std.sys.Clock.now())
+        assert most? == 4 && again? == 4 && left == 0
+        for took in [first, second] {
+            assert took[0] == SECOND && took[1] > 0 && took[1] < SECOND && took[2] > 0 && took[2] < SECOND && took[3] == SECOND && took[4] == 0
+        }
+        assert (at == .Some(1) || at == .Some(2)) && seen is .Some(_)
+    }
+}
+
+test "no more than five relays are measured by QUIC, and a round leaves nothing of it behind" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = tellers()?
+        defer a.close()
+        defer b.close()
+        // Takes packets and says nothing.
+        let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move mute)
+        let port = std.sys.Net.local_port(mute)?
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let relays: Vec<iroh.Relay> = []
+        for k in 1..8u64 { relays.push(iroh.Relay { url: "https://127.0.0.1:$k", discovery_port: .Some(port) }) }
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relays, listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let most = try one_round(mut e, mut a, mut b, 9)
+        let (left, took) = (e.gauges.len_linear(), e.survey.took.clone())
+        // The endpoint may also end in the middle of a round.
+        e.survey.due = 0
+        for _ in 0..2 { e.survey_tick(std.sys.Clock.now()) }
+        let open = e.gauges.len_linear()
+        end_close(move e, std.sys.Clock.now())
+        assert most? == 5 && left == 0 && open == 5 && took.all({ ns => ns == SECOND })
+    }
+}
