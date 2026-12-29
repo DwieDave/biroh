@@ -1027,3 +1027,22 @@ test "a client over its rate costs an idle relay nothing, and does not count as 
         assert !all[0].over && all[0].news().filter({ f => f == iroh.RelayFrame.RateLimited }).is_empty()
     } }
 }
+
+test "a client that says far more than its rate and falls silent does not keep its place for the whole pause" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([], .Some("t")) } { provide { WarpClock } {
+        let config = plain()
+        config.rate = .Some(Rate { bytes_per_second: 10, burst: .Some(10_000) })
+        let relay = RelayServer.bind(config)?
+        defer relay.close()
+        let all = guests(mut relay, [0x19], .Some("t"))?
+        defer raw_close_all(move all)
+        // More than an hour's worth.
+        all[0].put(packet_to(0x33, "x".repeat(50_000)))?
+        assert until(mut relay, mut all) { relay, _ => relay.guests[0].paused }?
+        for (skip, there) in [(50u64, 1u64), (25, 1), (25, 0)] {
+            Warp.skip(skip)
+            for _ in 0..3 { relay.step(1)? }
+            assert relay.guests.len_linear() == there
+        }
+    } }
+}

@@ -207,7 +207,7 @@ pub struct RelayCert {
 /// lost at the relay, and its own system holds it back.
 @derive(Copy)
 pub struct Rate {
-    /// At least 10.
+    /// At least 10. Below about 1000 a client that says much at once pauses for longer than a minute, and may lose its connection for that.
     pub bytes_per_second: u64
     /// What it may say at once after a pause. Without it a tenth of a second's worth.
     pub burst: Option<u64> = .None
@@ -778,8 +778,8 @@ fn Guest.pause(mut g: Guest, mut pauses: Pauses, mut poller: std.sys.Poller) -> 
     !std.mem.replace(mut g.toll.told, true)
 }
 
-/// When it last said something, or could have.
-fn Guest.last(g: Guest) -> u64 { std.num.max(g.heard, g.toll.until) }
+/// When it last said something, or could have. A pause excuses it for a minute only, or one that has left would keep its place for hours.
+fn Guest.last(g: Guest) -> u64 { std.num.max(g.heard, std.num.min(g.toll.until, g.heard + 60 * SECOND)) }
 
 /// What waits for it.
 fn Guest.waiting(g: Guest) -> u64 { g.tx.len() + g.sealed.len() - g.sealed_at }
