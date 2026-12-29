@@ -740,7 +740,8 @@ test "with threads, too, a client waits until somebody has decided about it" {
             assert all_until(mut all) { all => all[0].owed == 0 }
             assert all[1].news().is_empty() && all[0].packets.is_empty()
             Verdict.say(1)
-            assert all_until(mut all) { all => all[0].packets == ["hello"] }
+            // Two workers send these, in either order.
+            assert all_until(mut all) { all => all[0].packets == ["hello"] && !all[1].heard.is_empty() }
             assert all[1].news() == [iroh.RelayFrame.Confirmed]
         }
     }
