@@ -241,13 +241,24 @@ priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bo
     false
 }
 
+/// Where the peer was that `me` last had a connection to. There is no time here, so that counts for as long as the network lives, and not only
+/// for the minute that `Live` gives it.
+priv fn Network.met(n: Network, me: u64, id: EndpointId) -> Option<EndpointAddr> {
+    let was: Option<EndpointAddr> = .None
+    for c in n.conns {
+        for side in 0..2 { if c.up && c.ends[side] == me && n.ends[c.ends[1 - side]].addr.id == id { was = .Some(n.ends[c.ends[1 - side]].addr.clone()) } }
+    }
+    was
+}
+
 /// `Connected` is there at once, so an early dial has nothing to win here. Its events come all the same.
 priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial) -> Conn fails { Error } {
     let from = n.end(at)?
     check_alpns(how.alpns)?
     if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.is_nowhere() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
+    let was: Option<EndpointAddr> = if to.is_nowhere() { n.met(from, to.id) } else { .None }
+    if to.is_nowhere() && was == .None && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
     for l in n.ends[from].finds.servers.clone() {
         let named = n.ends.any({ e => e.open && e.addr.id == to.id && e.finds.servers.any({ s => s.url == l.url && (s.publish || e.finds.chosen.any({ c => c.0 == s.url })) }) })
@@ -255,10 +266,10 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     }
     let conn = Conn { raw: n.conns.len() * 2 }
     n.conns.push(MemConn { ends: [from, from], open: false, up: false, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
-    if n.ends[from].finds.own && known.is_nowhere() {
-        n.ends[from].finds.seeks.push(Sought { conn, to: to.clone(), how: how.clone() })
-        n.tell(conn, .Seek { peer: to.id })
-    } else { n.join(from, conn, to, known, how) }
+    let asks = n.ends[from].finds.own && known.is_nowhere()
+    if asks { n.tell(conn, .Seek { peer: to.id }) }
+    if was is .Some(addr) { known.gain(addr) }
+    if asks && was == .None { n.ends[from].finds.seeks.push(Sought { conn, to: to.clone(), how: how.clone() }) } else { n.join(from, conn, to, known, how) }
     conn
 }
 
