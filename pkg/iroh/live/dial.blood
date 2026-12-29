@@ -171,10 +171,10 @@ fn End.link_to(mut e: End, relay: str, now: u64) -> u64 needs { bquic.native.Nat
     let text = url.canonical()
     for l in e.links.view_linear() { if l.text == text && !l.is_page { return l.raw } }
     for r in e.ours { if (try iroh.RelayUrl.parse(r.url)) is .Ok(u) && u.canonical() == text { return e.add_link(link_new(r)?, now) } }
-    // Nobody told us what to say to our proxy for this one, and going past it is not what it is there for. And a peer
+    // Our relay's own proxy is not said to be for this one, and going past it is not what it is there for. And a peer
     // does not get us to speak in the clear when our own relay does not.
-    if e.ours.any({ r => r.proxy is .Some(_) }) || (!url.tls && !e.ours.any({ r => r.url.starts_with("http:") || r.url.starts_with("ws:") })) { return 0 }
-    e.add_link(link_new(iroh.Relay { url: relay.clone() })?, now)
+    if e.proxy is .None && e.ours.any({ r => r.proxy is .Some(_) }) || (!url.tls && !e.ours.any({ r => r.url.starts_with("http:") || r.url.starts_with("ws:") })) { return 0 }
+    e.add_link(link_new((iroh.Relay { url: relay.clone() }).by(e.proxy)?)?, now)
 }
 
 /// Gives a link its number.
