@@ -171,7 +171,7 @@ fn End.drop_links(mut e: End, now: u64) {
     let k: u64 = 0
     while k < e.links.len_linear() {
         let raw = e.links[k].raw
-        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) || e.told.via == raw || e.seeks.any({ s => s.via == raw }) { e.links[k].needed = now }
+        if raw == e.home || e.lines.view_linear().any({ l => l.via == raw }) || e.dials.any({ d => d.via == raw }) || e.survey.asking.any({ a => a.0 == raw }) || e.is_lookup_page(raw) { e.links[k].needed = now }
         if now >= e.links[k].needed + KEEP_NS || (e.links[k].needed < now && e.links[k].stage != .Ready) { e.leave(k) } else { k += 1 }
     }
 }

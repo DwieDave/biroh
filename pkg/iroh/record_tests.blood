@@ -252,7 +252,19 @@ test "of what a server said the last record counts, and of the texts the newest"
     let (id, book) = (someone(0x42), Book {})
     book.hear(Record { addr: EndpointAddr { id, direct: [port(1)] }, about: .Some("new"), micros: 20 }, "a")
     book.hear(Record { addr: EndpointAddr { id, direct: [port(2)] }, about: .Some("old"), micros: 10 }, "b")
-    assert book.about(id) == .Some("new") && book.addr(id) == .Some(EndpointAddr { id, direct: [port(2), port(1)] })
+    assert book.about(id) == .Some("new") && book.addr(id) == .Some(EndpointAddr { id, direct: [port(1), port(2)] })
     book.hear(Record { addr: EndpointAddr { id, direct: [port(3)] }, about: .None, micros: 30 }, "a")
     assert book.about(id) == .None && book.addr(id) == .Some(EndpointAddr { id, direct: [port(3), port(2)] })
+    // An old one with many addresses takes no newer one's place.
+    let many = EndpointAddr { id }
+    for n in 100..116 { many.direct.push(port(n)) }
+    book.hear(Record { addr: many, micros: 5 }, "c")
+    assert book.places(id).len() == 16 && book.source_of(id, .Some(port(3)), .None) == "a"
+}
+
+test "a record has room for 14 addresses beside a relay and the longest text" {
+    let id = someone(0x42)
+    let addr = EndpointAddr { id, relay: .Some("https://relay.example/") }
+    for n in 0..14 { addr.direct.push(std.sys.SocketAddr.parse("255.255.255.255:${65_000 + n}")?) }
+    assert read_signed(id, recorded(addr, 0x42, .Some(std.text.repeat("t", 245)))?)?.addr == addr
 }

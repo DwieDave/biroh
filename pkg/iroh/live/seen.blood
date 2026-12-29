@@ -89,7 +89,7 @@ fn End.peer(e: End, id: iroh.EndpointId) -> Option<iroh.PeerStatus> needs { bqui
         for a in l.wide ?? [] { note_address(mut all, .Some(a), .None, false) }
         if e.link(l.via) is .Some(k) { note_address(mut all, .None, .Some(e.links.view_linear()[k].text.clone()), relayed) }
     }
-    if known { .Some(iroh.PeerStatus { id, addresses: all }) } else { .None }
+    e.status_of(id, move all, known)
 }
 
 priv fn note_address(mut all: Vec<iroh.PeerAddress>, direct: Option<std.sys.SocketAddr>, relay: Option<str>, in_use: bool) {

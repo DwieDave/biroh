@@ -24,6 +24,25 @@ pub fn EndpointId.dns_name(id: EndpointId) -> str { "_iroh.${id.to_z32()}" }
 /// What `bind` and `set_about` refuse, on every layer.
 pub fn check_about(about: Option<str>) fails { Error } { if about is .Some(text) && text.len() > ABOUT_MAX { fail .Invalid { why: "about has at most $ABOUT_MAX bytes" } } }
 
+/// What `bind` and `set_lookups` refuse, on every layer.
+pub fn check_lookups(all: Vec<Lookup>) fails { Error } {
+    for i in 0..all.len() {
+        let l = all[i].clone()
+        let _ = (Relay { url: l.url.clone(), ca_sha256: l.ca_sha256, proxy: l.proxy.clone() }).check()?
+        if l.dns is .Some(domain) && (try push_name(mut std.bytes.Bytes.new(), bare("_iroh.${std.text.repeat("x", 52)}.$domain"))).is_err() { fail .Invalid { why: "no name server can have the domain $domain" } }
+        // What each says is told apart by its URL.
+        for k in 0..i { if all[k].url == l.url { fail .Invalid { why: "the lookup server ${l.url} is there twice" } } }
+    }
+}
+
+/// The servers a config names.
+pub fn Config.all_lookups(c: Config) -> Vec<Lookup> {
+    let all: Vec<Lookup> = []
+    if c.lookup is .Some(l) { all.push(l.clone()) }
+    for l in c.lookups { all.push(l.clone()) }
+    all
+}
+
 /// What a name server is asked for.
 @derive(Copy, Eq, Show)
 pub enum DnsKind { Text, V4, V6 }
@@ -43,8 +62,11 @@ priv fn push_name(mut out: std.bytes.Bytes, name: str) fails { std.Malformed } {
     out.push_byte(0)
 }
 
+/// Where the first name in a packet without a question is. The others point there, as in iroh's records, or a third as many entries would fit.
+priv const FIRST_NAME: u64 = 12
+
 priv fn push_txt(mut out: std.bytes.Bytes, name: str, text: str) fails { std.Malformed } {
-    push_name(mut out, name)?
+    if out.len() == FIRST_NAME { push_name(mut out, name)? } else { out.push_u16_be(0xc000 | FIRST_NAME.to_u16()) }
     out.push_u16_be(TXT)
     out.push_u16_be(1)
     out.push_u32_be(TTL)
@@ -299,6 +321,8 @@ priv struct Page { id: EndpointId, places: Vec<PeerAddress> = [], about: Option<
 // ponytail: looks through all of them, 1,024 at most. A map when a book gets larger.
 pub struct Book { priv pages: Vec<Page> = [] }
 
+pub fn Book.new() -> Book { Book {} }
+
 pub fn Book.len(b: Book) -> u64 { b.pages.len() }
 
 priv fn Book.find(b: Book, id: EndpointId) -> Option<u64> { b.pages.find_index({ p => p.id == id }) }
@@ -322,21 +346,29 @@ pub fn Book.add(mut b: Book, addr: EndpointAddr, source: str) {
         i -= 1
         all.push(PeerAddress { direct: .Some(addr.direct[i]), relay: .None, in_use: false, source: source.clone() })
     }
-    for a in all {
-        b.pages[k].places.retain() { p => p != a }
-        b.pages[k].places.push(a.clone())
-        if b.pages[k].places.len() > MOST_PLACES { let _ = b.pages[k].places.try_remove(0) }
-    }
+    for a in all { b.pages[k].put(a) }
 }
 
-/// What a lookup server said: this instead of what it said before. The text counts if no newer record brought another.
+/// The address that was named last.
+priv fn Page.put(mut p: Page, a: PeerAddress) {
+    p.places.retain() { x => x != a }
+    p.places.push(a.clone())
+    if p.places.len() > MOST_PLACES { let _ = p.places.try_remove(0) }
+}
+
+/// What a lookup server said. The newest record so far takes the place of what that server said before, and its text counts.
 pub fn Book.hear(mut b: Book, r: Record, source: str) {
     let k = b.open(r.addr.id)
-    b.pages[k].places.retain() { p => p.source != source }
-    if r.micros >= b.pages[k].micros {
-        b.pages[k].about = r.about.clone()
-        b.pages[k].micros = r.micros
+    if r.micros < b.pages[k].micros {
+        // What is newer stays before it, and stays when there is no room for both.
+        let newer = b.pages[k].places.clone()
+        b.add(r.addr, source)
+        for p in newer { b.pages[k].put(p) }
+        return
     }
+    b.pages[k].places.retain() { p => p.source != source }
+    b.pages[k].about = r.about.clone()
+    b.pages[k].micros = r.micros
     b.add(r.addr, source)
 }
 
@@ -373,6 +405,20 @@ pub fn Book.source_of(b: Book, id: EndpointId, direct: Option<std.sys.SocketAddr
 
 /// The peer's own text.
 pub fn Book.about(b: Book, id: EndpointId) -> Option<str> { if b.find(id) is .Some(k) { b.pages[k].about.clone() } else { .None } }
+
+/// What `Endpoint.peer` answers. `all`: the addresses that a connection or a dial has to do with, if there is one (`seen`). To
+/// these come those that the app and the lookup servers named.
+pub fn status_of(id: EndpointId, move all: Vec<PeerAddress>, seen: bool, said: Book, heard: Book) -> Option<PeerStatus> {
+    for book in [said.places(id), heard.places(id)] {
+        for p in book {
+            if all.find_index({ a => a.direct == p.direct && a.relay == p.relay }) is .Some(k) {
+                if all[k].source == "" { all[k].source = p.source.clone() }
+            } else { all.push(p.clone()) }
+        }
+    }
+    let about = heard.about(id)
+    if seen || !all.is_empty() || about is .Some(_) { .Some(PeerStatus { id, addresses: move all, about }) } else { .None }
+}
 
 /// The spelling by which relays are compared.
 priv fn spelled(url: str) -> str { match try RelayUrl.parse(url) { .Ok(u) => u.canonical(), .Err(_) => url.clone() } }

@@ -27,7 +27,11 @@ priv struct MemStream { ways: Vec<Pipe>, opener: u64, shown: bool }
 /// `mail[side]` is what that side was sent, and `told[side]` whether it knows. `left[side]`: it is over, and that side has not read everything yet.
 priv struct MemConn { ends: [u64; 2], open: bool, up: bool, streams: Vec<MemStream>, mail: Vec<std.VecDeque<std.bytes.Bytes>>, told: [bool; 2], left: [bool; 2] }
 
-priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, lookup: Option<Lookup>, take_early: bool, tickets: u64 }
+priv struct MemEnd { addr: EndpointAddr, alpns: Vec<str>, open: bool, events: Vec<Event>, finds: Finds, take_early: bool, tickets: u64 }
+
+/// How an endpoint is found and finds others, and its dials that wait for `known`.
+priv struct Finds { servers: Vec<Lookup>, own: bool, about: Option<str>, said: Book = Book {}, heard: Book = Book {}, seeks: Vec<Sought> = [] }
+priv struct Sought { conn: Conn, to: EndpointAddr, how: Dial }
 
 priv struct Network { ends: Vec<MemEnd>, conns: Vec<MemConn>, port: u16 }
 
@@ -66,6 +70,8 @@ priv fn url_of(relay: Option<Relay>) -> Option<str> {
 
 priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding fails { Error } {
     config.check()?
+    check_about(config.about)?
+    check_lookups(config.all_lookups())?
     let direct: Vec<std.sys.SocketAddr> = []
     for a in config.listen {
         if a.port() == 0 {
@@ -75,7 +81,7 @@ priv fn Network.bind(mut n: Network, id: EndpointId, config: Config) -> Binding 
     }
     // Nothing is measured here: the first is the nearest.
     let relay: Option<str> = if config.relays.is_empty() { url_of(config.relay) } else { .Some(config.relays[0].url.clone()) }
-    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], lookup: config.lookup.clone(), take_early: config.take_early, tickets: config.tickets })
+    n.ends.push(MemEnd { addr: EndpointAddr { id, relay, direct }, alpns: config.alpns.clone(), open: true, events: [], finds: Finds { servers: config.all_lookups(), own: config.own_lookup, about: config.about.clone() }, take_early: config.take_early, tickets: config.tickets })
     Binding { raw: n.ends.len() - 1 }
 }
 
@@ -92,18 +98,66 @@ priv fn Network.next(mut n: Network, at: Binding) -> Option<Event> fails { Error
     n.ends[i].events.try_remove(0)
 }
 
-/// `to`, with what the lookup server that `from` asks has heard from it.
-priv fn Network.found(n: Network, from: u64, to: EndpointAddr) -> EndpointAddr {
+/// `to`, with what the app said and what the lookup servers that `from` asks have heard from it.
+priv fn Network.found(mut n: Network, from: u64, to: EndpointAddr) -> EndpointAddr {
     let all = to.clone()
-    let .Some(asked) = n.ends[from].lookup.clone() else { return all }
-    for e in n.ends {
-        if !e.open || e.addr.id != to.id { continue }
-        if e.lookup is .Some(l) && l.publish && l.url == asked.url {
-            if all.relay == .None { all.relay = e.addr.relay.clone() }
-            if l.direct { for a in e.addr.direct { all.direct.push(a) } }
+    if n.ends[from].finds.said.addr(to.id) is .Some(addr) { all.gain(addr) }
+    for asked in n.ends[from].finds.servers.clone() {
+        for e in n.ends.clone() {
+            if !e.open || e.addr.id != to.id { continue }
+            for l in e.finds.servers {
+                if !l.publish || l.url != asked.url { continue }
+                let addr = e.addr.clone()
+                if !l.direct { addr.direct = [] }
+                all.gain(addr)
+                n.ends[from].finds.heard.hear(Record { addr, about: e.finds.about.clone() }, l.url)
+            }
         }
     }
     all
+}
+
+priv fn EndpointAddr.gain(mut a: EndpointAddr, more: EndpointAddr) {
+    if a.relay == .None { a.relay = more.relay.clone() }
+    for x in more.direct { a.direct.push(x) }
+}
+
+priv fn Network.set_lookups(mut n: Network, at: Binding, lookups: Vec<Lookup>) fails { Error } {
+    let i = n.end(at)?
+    check_lookups(lookups)?
+    n.ends[i].finds.servers = lookups.clone()
+}
+
+priv fn Network.set_about(mut n: Network, at: Binding, about: Option<str>) fails { Error } {
+    let i = n.end(at)?
+    check_about(about)?
+    n.ends[i].finds.about = about.clone()
+}
+
+/// Dials that waited for this go on.
+priv fn Network.known(mut n: Network, at: Binding, addr: EndpointAddr, source: str) fails { Error } {
+    let i = n.end(at)?
+    if addr.relay is .Some(url) { let _ = RelayUrl.parse(url)? }
+    let nobody = addr.relay == .None && addr.direct.is_empty()
+    if nobody { n.ends[i].finds.said.forget(addr.id, source) } else { n.ends[i].finds.said.add(addr, source) }
+    let waiting = n.ends[i].finds.seeks.filter({ s => s.to.id == addr.id })
+    n.ends[i].finds.seeks.retain() { s => s.to.id != addr.id }
+    for s in waiting {
+        if nobody { n.tell(s.conn, .Closed { conn: s.conn, why: .Lost { why: "no address for it: nobody knows where it is" } }) } else {
+            let there = n.found(i, s.to)
+            n.join(i, s.conn, s.to, there, s.how)
+        }
+    }
+}
+
+/// Gives up a dial that waits. False when `conn` is none.
+priv fn Network.end_seek(mut n: Network, conn: Conn) -> bool {
+    for i in 0..n.ends.len() {
+        let had = n.ends[i].finds.seeks.len()
+        n.ends[i].finds.seeks.retain() { s => s.conn != conn }
+        if n.ends[i].finds.seeks.len() < had { return true }
+    }
+    false
 }
 
 priv fn reaches(from: EndpointAddr, to: EndpointAddr, there: EndpointAddr) -> bool {
@@ -120,9 +174,19 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     check_alpns(how.alpns)?
     if how.settings is .Some(s) { s.config(how.alpns, 8_940).check()? }
     if to.id == n.ends[from].addr.id { fail .Invalid { why: "connecting to ourselves" } }
-    if to.relay == .None && to.direct.is_empty() && n.ends[from].lookup is .None { fail .Invalid { why: "no address to connect to" } }
+    if to.relay == .None && to.direct.is_empty() && n.ends[from].finds.servers.is_empty() && !n.ends[from].finds.own && n.ends[from].finds.said.addr(to.id) == .None { fail .Invalid { why: "no address to connect to" } }
     let known = n.found(from, to)
     let conn = Conn { raw: n.conns.len() * 2 }
+    n.conns.push(MemConn { ends: [from, from], open: false, up: false, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
+    if n.ends[from].finds.own && known.relay == .None && known.direct.is_empty() {
+        n.ends[from].finds.seeks.push(Sought { conn, to: to.clone(), how: how.clone() })
+        n.tell(conn, .Seek { peer: to.id })
+    } else { n.join(from, conn, to, known, how) }
+    conn
+}
+
+/// The dial `conn` of `from` gets there, or not. `known`: where the peer may be.
+priv fn Network.join(mut n: Network, from: u64, conn: Conn, to: EndpointAddr, known: EndpointAddr, how: Dial) {
     let target: Option<u64> = .None
     for i in 0..n.ends.len() {
         if n.ends[i].open && n.ends[i].addr.id == to.id && reaches(n.ends[from].addr, known, n.ends[i].addr) { target = .Some(i) }
@@ -130,11 +194,8 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     let there = target ?? from
     let refused: Option<Close> = if target == .None { .Some(.Lost { why: "timed out" }) } else if !how.alpns.any({ a => n.ends[there].alpns.contains(a) }) { .Some(.NoProtocol) } else { .None }
     let early = how.early && n.ends[from].tickets > 0 && n.ends[there].take_early && n.conns.any({ c => c.up && c.ends == [from, there] })
-    n.conns.push(MemConn { ends: [from, there], open: refused is .None, up: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] })
-    if refused is .Some(why) {
-        n.tell(conn, .Closed { conn, why: why.clone() })
-        return conn
-    }
+    n.conns[conn.index()] = MemConn { ends: [from, there], open: refused is .None, up: refused is .None, streams: [], mail: [std.VecDeque.new(), std.VecDeque.new()], told: [false; 2], left: [false; 2] }
+    if refused is .Some(why) { return n.tell(conn, .Closed { conn, why: why.clone() }) }
     let peer = n.ends[from].addr.id
     let alpn = ""
     for a in how.alpns { if alpn == "" && n.ends[there].alpns.contains(a) { alpn = a.clone() } }
@@ -144,7 +205,6 @@ priv fn Network.connect(mut n: Network, at: Binding, to: EndpointAddr, how: Dial
     }
     n.tell(conn, .Connected { conn, peer: to.id, alpn: alpn.clone(), incoming: false, post_quantum: true })
     n.tell(conn.other(), .Connected { conn: conn.other(), peer, alpn: alpn.clone(), incoming: true, post_quantum: true })
-    conn
 }
 
 priv fn Network.peer(n: Network, at: Binding, id: EndpointId) -> Option<PeerStatus> fails { Error } {
@@ -156,10 +216,10 @@ priv fn Network.peer(n: Network, at: Binding, id: EndpointId) -> Option<PeerStat
             let all: Vec<PeerAddress> = []
             for a in there.direct { all.push(PeerAddress { direct: .Some(a), relay: .None, in_use: false, source: "" }) }
             if there.relay is .Some(r) { all.push(PeerAddress { direct: .None, relay: .Some(r.clone()), in_use: false, source: "" }) }
-            return .Some(PeerStatus { id, addresses: all })
+            return status_of(id, move all, true, n.ends[me].finds.said, n.ends[me].finds.heard)
         }
     }
-    .None
+    status_of(id, [], n.ends[me].finds.seeks.any({ s => s.to.id == id }), n.ends[me].finds.said, n.ends[me].finds.heard)
 }
 
 priv fn Network.relays(n: Network, at: Binding) -> Vec<RelayStatus> fails { Error } {
@@ -175,6 +235,7 @@ priv fn Network.counters(n: Network, at: Binding) -> Counters fails { Error } {
         if c.ends[0] == me && !c.up { all.failed += 1 }
         if c.ends[1] == me && c.up { all.accepted += 1 }
     }
+    all.failed -= n.ends[me].finds.seeks.len()
     all
 }
 
@@ -191,6 +252,7 @@ priv fn Network.has_left(n: Network, conn: Conn) -> bool {
 priv fn Network.is_past(n: Network, conn: Conn) -> bool { conn.index() < n.conns.len() && n.conns[conn.index()].left[conn.side()] }
 
 priv fn Network.close_conn(mut n: Network, conn: Conn, code: u64, reason: str) fails { Error } {
+    if n.end_seek(conn) { return }
     let end = if conn.index() < n.conns.len() { n.conns[conn.index()].ends[conn.side()] } else { fail .NotOpen }
     if n.is_past(conn) {
         n.conns[conn.index()].left[conn.side()] = false
@@ -386,6 +448,9 @@ pub layer Endpoint.Test: Endpoint needs { std.sys.Poll } {
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(ns)) catch { e => fail .Io { why: "${e.kind}" } }
     }
     fn found(_at: Binding, _host: str, _addrs: Vec<str>) fails { Error } {}
+    fn set_lookups(at: Binding, lookups: Vec<Lookup>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_lookups(at, lookups)? } }
+    fn known(at: Binding, addr: EndpointAddr, source: str) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.known(at, addr, source)? } }
+    fn set_about(at: Binding, about: Option<str>) fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.set_about(at, about)? } }
     fn connect(at: Binding, to: EndpointAddr, alpn: str) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, Dial { alpns: [alpn.clone()] })? } }
     fn connect_with(at: Binding, to: EndpointAddr, how: Dial) -> Conn fails { Error } { std.sync.Shared.with_mutex(net) { mut n => n.connect(at, to, how)? } }
     /// Nothing is packed into frames here.
