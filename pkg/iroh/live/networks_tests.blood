@@ -310,6 +310,76 @@ test "a socket that calls again and again and has nothing is made anew" {
     }
 }
 
+/// How a stranger may try to make us give up a good socket.
+@derive(Copy, Eq, Show)
+priv enum Trick { Empty, Rubbish, Refused, Slow }
+
+priv fn calls_soon(fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = move opened else { return false }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(20 * MILLI)) ?? 0
+    !ready.is_empty()
+}
+
+/// Whether the socket of `e` is still the same after sixteen of them.
+priv fn keeps_socket(mut e: End, trick: Trick) -> bool needs { std.sys.Host, bquic.native.Native, Fate } fails { iroh.Error, std.sys.IoError } {
+    let count: u64 = 0
+    let call: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
+    let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move sock)
+    e.socks[0].scouted = 7
+    let real = std.sys.Net.native_fd(e.socks[0].fd) is .Some(_)
+    // Nobody is at port 9. Without a peer a socket is not told.
+    if trick == .Refused { if real { std.sys.Net.connect_fd(e.socks[0].fd, std.sys.SocketAddr.localhost(9))? } else { Fate.kill(e.socks[0].near.port(), if std.os.linux() { 111 } else { 61 }) } }
+    let called: u64 = 0
+    for k in 0..400u64 {
+        if called == 2 * CALLS_MOST { break }
+        if trick == .Slow {
+            called += 1
+            let poller = e.poller.share()
+            e.calls += 1
+            std.sync.Shared.with_mutex(poller) { mut p => e.lose(mut p, (k + 1) * 200 * MILLI) }
+            poller_release(move poller)
+            continue
+        }
+        if trick == .Refused {
+            if real {
+                let _ = try std.sys.Net.send(e.socks[0].fd, b"x")
+                // macOS does not say so every time.
+                if !calls_soon(e.socks[0].fd) { continue }
+            }
+        } else {
+            let _ = std.sys.Net.send_to(sock, e.socks[0].near, std.bytes.of_str(if trick == .Empty { "" } else { "rubbish" }))?
+            until_there(e.socks[0].fd)?
+        }
+        spend(move end_turn(mut e, 0, call, mut count))
+        called += 1
+    }
+    called == 2 * CALLS_MOST && e.socks.len_linear() == 1 && e.socks[0].scouted == 7
+}
+
+priv fn keeps_all() -> str needs { std.sys.Host, bquic.native.Native, Fate } fails { iroh.Error } {
+    let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+    defer key.wipe()
+    for trick in [Trick.Empty, .Rubbish, .Refused, .Slow] {
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let kept: Option<bool> = try keeps_socket(mut e, trick)
+        end_close(move e, std.sys.Clock.now())
+        if kept != .Some(true) { return "$trick: $kept" }
+    }
+    ""
+}
+
+test "empty packets, rubbish, bad news and a few calls for nothing in a quiet night do not cost us a good socket" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } {
+        assert keeps_all()? == ""
+        provide { FateNet } { assert keeps_all()? == "" }
+    }
+}
+
 test "sockets that are shut down below a connection are made anew" {
     provide { std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))

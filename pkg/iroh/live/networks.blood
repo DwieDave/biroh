@@ -29,8 +29,10 @@ struct Lost { near: std.sys.SocketAddr, seen: Option<std.sys.SocketAddr>, at: u6
 /// From one try to the next: twice as long each time.
 priv const RETRY_NS: u64 = 50 * MILLI
 priv const RETRY_MOST_NS: u64 = 30 * SECOND
-/// A socket that calls so many times in a row and has nothing is gone: some systems say it no other way, and it would call for ever.
+/// A socket that calls so many times within `CALLS_NS` and has nothing is gone: some systems say it no other way, and it would call for
+/// ever. A packet that is empty or that nobody wants is something, and so is an old one's bad news: a stranger must not get us here.
 priv const CALLS_MOST: u64 = 8
+priv const CALLS_NS: u64 = SECOND
 
 /// What the reason of a failed call says about the socket itself. That it did not take a packet, or an old packet's bad news, says nothing.
 priv fn verdict(kind: std.sys.IoKind) -> Mend {
@@ -43,19 +45,29 @@ priv fn verdict(kind: std.sys.IoKind) -> Mend {
 }
 
 /// A call on shared socket `s` failed.
-fn End.blame(mut e: End, s: u64, kind: std.sys.IoKind) { if e.socks[s].mend == .Fine { e.socks[s].mend = verdict(kind) } }
+fn End.blame(mut e: End, s: u64, kind: std.sys.IoKind) {
+    let refused: i32 = if std.os.linux() { 111 } else { 61 }
+    if kind is .Other { code } && code == refused { e.calls = 0 }
+    if e.socks[s].mend == .Fine { e.socks[s].mend = verdict(kind) }
+}
 
 /// Reading socket `s` failed, and only the system knows why. A packet that comes just now is lost.
 fn End.ask_why(mut e: End, s: u64) needs { std.sys.Net } {
-    if (try std.sys.Net.recv_from(e.socks.view_linear()[s].fd, mut std.bytes.Bytes.new(), 2_048)) is .Err(x) { e.blame(s, x.kind) }
+    let then = try std.sys.Net.recv_from(e.socks.view_linear()[s].fd, mut std.bytes.Bytes.new(), 2_048)
+    // Told once and over: an old packet's bad news.
+    if then is .Ok(_) || then is .Err(x) && x.kind == .WouldBlock { e.calls = 0 }
+    if then is .Err(x) { e.blame(s, x.kind) }
 }
 
 /// Has every shared socket made anew at the next round.
 fn End.renew(mut e: End) { for s in 0..e.socks.len_linear() { if e.socks[s].mend == .Fine { e.socks[s].mend = .Anew } } }
 
 /// Takes out the shared sockets that are gone. Those for one address are on the same port and have to go before `mend` can have it.
-fn End.lose(mut e: End, mut poller: std.sys.Poller) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
-    if e.calls >= CALLS_MOST {
+fn End.lose(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+    if e.calls <= 1 || now >= e.called + CALLS_NS {
+        e.calls = std.num.min(e.calls, 1)
+        e.called = now
+    } else if e.calls >= CALLS_MOST {
         e.calls = 0
         e.renew()
     }

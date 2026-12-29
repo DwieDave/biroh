@@ -167,9 +167,10 @@ linear struct End {
     logs: Vec<(u64, std.bytes.Bytes)> = [],
     /// Our addresses that the app named by hand.
     external: Vec<std.sys.SocketAddr>,
-    /// Shared sockets that are gone and not made anew yet, and how often in a row one called and had nothing.
+    /// Shared sockets that are gone and not made anew yet, and how often in a row one called and had nothing, since when.
     lost: Vec<Lost> = [],
     calls: u64 = 0,
+    called: u64 = 0,
     resets: bquic.Resets,
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
@@ -1003,7 +1004,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
         e.take_own(mut count, now)
         e.more = true
     }
-    e.lose(mut poller)
+    e.lose(mut poller, now)
     plug(mut e, mut poller, now)
     e.mend(mut poller, now)
     // What the lines just queued for the relays.
