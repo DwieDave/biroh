@@ -523,6 +523,26 @@ test "an endpoint notices by itself that the machine is elsewhere, unless it is 
     } } }
 }
 
+test "an app that says itself that the network changed hears once of each new address, without a relay too" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } { provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false })?
+        // Nothing is new, or only the order.
+        for order in [false, true] {
+            Place.move_to(if order { ["10.0.0.5", "127.0.0.1"] } else { ["127.0.0.1", "10.0.0.5"] })
+            iroh.Endpoint.network_changed(at)
+            assert iroh.Endpoint.next(at, 50)? == .None
+        }
+        for ip in ["192.168.1.9", "10.0.0.5", "10.0.0.6"] {
+            Place.move_to(["127.0.0.1", ip.clone()])
+            // Twice in a row is still one piece of news.
+            for _ in 0..2 { iroh.Endpoint.network_changed(at) }
+            assert iroh.Endpoint.next(at, 2_000)? is .Some(.Address(x)) && x.direct.len() == 1 && x.direct[0].ip().text() == ip
+            assert iroh.Endpoint.next(at, 50)? == .None
+        }
+        iroh.Endpoint.close(at)?
+    } } }
+}
+
 test "the system says from which address it would send, and sends nothing" {
     provide { std.sys.Host, bquic.native.Native } {
         assert way_out(std.sys.SocketAddr.localhost(9)) == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
