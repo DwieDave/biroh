@@ -881,8 +881,9 @@ test "bind fails if an address that has to be there is not, or if none of those 
     }
 }
 
-test "after a change of network a relay that no longer answers is given up within seconds" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } { provide { WarpClock } { provide { Live } {
+test "a relay that no longer answers is given up after 20 seconds, and after a change of network after 5" {
+    // It was last heard ten seconds before it goes silent, so of the 20 half are left.
+    for (changed, least, most) in [(true, 4u64, 7u64), (false, 9, 12)] { provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } { provide { WarpClock } { provide { Live } {
         let relay = RelayServer.bind(plain())?
         defer relay.close()
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }), watch_network: false })?
@@ -902,14 +903,14 @@ test "after a change of network a relay that no longer answers is given up withi
             }
         }
         // As if the way to it were gone: from here on nothing comes back.
-        iroh.Endpoint.network_changed(at)
+        if changed { iroh.Endpoint.network_changed(at) }
         let failed: Option<u64> = .None
         for s in 1..=60u64 {
             Warp.skip(1)
             for _ in 0..3 { if iroh.Endpoint.next(at, 1)? is .Some(.RelayFailed { .. }) && failed is .None { failed = .Some(s) } }
         }
-        assert failed is .Some(s) && s >= 4 && s <= 10
-    } } }
+        assert failed != .None && "${failed ?? 0}" == "${std.num.clamp(failed ?? 0, least, most)}"
+    } } } }
 }
 
 /// Once `Warp` skipped, this machine has no address any more that a socket could be bound to.
@@ -1043,4 +1044,44 @@ test "the endpoint's proxy leads to every relay and lookup server, a peer's rela
             assert asks_for(config, "http://theirs.example", asked, [own.clone(), found.clone(), theirs.clone()])? == [own.clone(), found.clone(), theirs.clone()]
         }
     }
+}
+
+/// `secs` seconds, one at a time, in which nobody has anything to say: how often we ask the relay, how often it asks us, and whether we stay.
+priv fn quiet_time(mut e: End, mut relay: RelayServer, secs: u64) -> (u64, u64, bool) needs { std.sys.Host, std.tasks.Tasks, bquic.native.Native, Warp, Admission } fails { iroh.Error } {
+    let count: u64 = 0
+    for _ in 0..500 {
+        if e.relay_up { break }
+        relay.step(0)?
+        alone(mut e, 1, mut count)?
+    }
+    let (ours, theirs, had, had_theirs): (u64, u64, Doubt, u64) = (0, 0, .None, 0)
+    for _ in 0..secs {
+        Warp.skip(1)
+        for _ in 0..3 {
+            alone(mut e, 1, mut count)?
+            if !e.relay_up { return (ours, theirs, false) }
+            if e.links[0].doubt != had && had == .None { ours += 1 }
+            had = e.links[0].doubt
+            relay.step(0)?
+            if relay.guests.is_empty_linear() { return (ours, theirs, false) }
+            if relay.guests[0].asked != had_theirs { theirs += 1 }
+            had_theirs = relay.guests[0].asked
+        }
+    }
+    (ours, theirs, true)
+}
+
+test "in ten quiet minutes the relay stays, and one of the two asks every 15 seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } { provide { WarpClock } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: url_of(relay) }), watch_network: false }, 1)?
+        let ten = try quiet_time(mut e, mut relay, 600)
+        end_close(move e, std.sys.Clock.now())
+        let (ours, theirs, stays) = ten?
+        // Every 15 seconds one of them.
+        assert stays && ours + theirs >= 38 && ours + theirs <= 41
+    } }
 }

@@ -1138,7 +1138,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for l in e.ended { next = std.num.min(next, if l.until == 0 { now + ENDED_NS } else { l.until }) }
     if !e.reflectors.is_empty() { for s in e.socks.view_linear() { next = std.num.min(next, scout_due(s)) } }
     for l in e.links.view_linear() {
-        next = std.num.min(next, if l.stage != .Ready { l.due } else if l.doubt is .Asked { until } { std.num.min(until, l.heard + QUIET_NS) } else { l.heard + QUIET_NS })
+        next = std.num.min(next, if l.stage != .Ready { l.due } else if l.doubt is .Asked { until } { until } else { l.heard + PING_NS })
         if l.raw != e.home { next = std.num.min(next, l.needed + KEEP_NS) }
     }
     for d in e.dials { next = std.num.min(next, d.until) }
