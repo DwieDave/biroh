@@ -2,7 +2,7 @@
 
 ## 0.3.4
 
-Change the tags of `iroh` and `iroh.live`; your code can stay as it is, and bquic is still v0.3.2.
+bquic is v0.3.3 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`; your code can stay as it is.
 
 - **Whoever receives a lot over a relay needs less memory at the peak.** One turn takes less from the relay's connection before QUIC reads it, and no message is copied on the way. Nothing changes for whoever sends, nor over a direct path.
 - For whoever measures: `take` and `keys` of `iroh-interop` take `--at URL` and then go only over the relay there, so that iroh's two ends and ours can be compared over the same one.
