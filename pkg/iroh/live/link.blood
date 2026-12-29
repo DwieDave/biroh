@@ -68,8 +68,9 @@ priv linear struct Link {
     sealed: std.bytes.Bytes,
     sealed_at: u64,
     stage: Stage,
-    /// When to dial again, or when to give up on the current try.
+    /// When to dial again, or when to give up on the current try. And before when it does not dial at all.
     due: u64,
+    hold: u64,
     heard: u64,
     doubt: Doubt,
     /// Rounds that failed since it last held for a while. A round goes through every address of the relay's name.
@@ -112,7 +113,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        stage: .Waiting, due: 0, heard: 0, doubt: .None, fails: 0, why: "", replaced: false, ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
+        stage: .Waiting, due: 0, hold: 0, heard: 0, doubt: .None, fails: 0, why: "", replaced: false, ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, head_only: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
 }
@@ -324,6 +325,10 @@ priv fn Link.try_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretK
     if l.stage == .Waiting {
         if now < l.due { return }
         if l.turn == 0 && !l.named && !l.knows_homes(now, mut notes) { return }
+        if now < l.hold {
+            l.due = l.hold
+            return
+        }
         l.dial(mut poller, trusted, now)?
     }
     if l.stage == .Naming {
