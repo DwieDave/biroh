@@ -442,7 +442,9 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
             let m = link_mask(mut l) catch { std.os.Errno { .. } => fail Broken { why: "no randomness" } }
             if !l.ws.encode_next_reply(m) { break }
         }
-        while move events.try_remove(0) is .Some(event) {
+        // From the back, since taking the first of many moves all the others.
+        events.reverse()
+        while move (try events.pop()).ok() is .Some(event) {
             match move event {
                 .Message(.Binary(message)) => l.take(move message, key, mut notes)?,
                 .Closed(_) => fail Broken { why: "the relay closed the connection" },
