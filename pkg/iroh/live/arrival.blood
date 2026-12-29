@@ -11,6 +11,8 @@ priv const KNOCK_BYTES: u64 = 65_536
 priv const KNOCKS_BYTES: u64 = 16_777_216
 /// Those of one host that proved its address, or of one id on the relay: four dials at once, each with 16 ways.
 priv const KNOCKS_OF_ONE: u64 = 64
+/// What `bquic` counts for each packet of a caller, beside its bytes.
+priv const PACKET_COST: u64 = 64
 /// So many answers are said again to whoever did not hear them. After that a caller that still asks knocks anew.
 priv const TOLD: u64 = 1_024
 /// Added to the steady clock for `bquic`, which refuses to make tokens with a time before 2020. Ours end with the binding, as their secret
@@ -63,10 +65,18 @@ fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Op
 {
     if !e.door.asks { return e.comes_by_token(packet, head, from, near, far, mut count, now) }
     // note: walks over all that wait, and over the answers, for each such packet.
-    if e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) is .Some(k) {
+    if e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) is .Some(found) {
+        let k = found
         // An early dial sends the same to every address we have. The first that arrives counts.
         if e.door.waiting[k].peer != from { return true }
         let there = if from == .None { far } else { e.door.waiting[k].who.remote_addr() }
+        // The rest of a first message counts as a new caller does, or one that made its way in would never be shown.
+        let size = packet.len() + PACKET_COST
+        if !e.door.waiting[k].shown && there == e.door.waiting[k].who.remote_addr() && e.held_at_door() + size > KNOCKS_BYTES && (from != .None || e.door.waiting[k].who.is_proven()) {
+            let goes = e.who_goes(e.door.waiting[k].holder(), from.is_some(), 0, size) ?? []
+            e.push_out(goes, now)
+            k = e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) ?? k
+        }
         let most = std.num.min(KNOCK_BYTES, e.door.waiting[k].who.size() + std.u64.saturating_sub(KNOCKS_BYTES, e.held_at_door()))
         if e.door.waiting[k].who.add(packet, .NotEct, there, most) { e.show_knock(k) }
         return true
@@ -147,7 +157,7 @@ fn End.take_token(mut e: End, peer: iroh.EndpointId, at: Option<std.sys.SocketAd
 
 priv fn Answered.awaits(t: Answered, dcid: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>) -> bool { from != .None && t.peer == from && t.next is .Some((id, _)) && id == dcid }
 
-priv fn End.held_at_door(e: End) -> u64 {
+fn End.held_at_door(e: End) -> u64 {
     let n: u64 = 0
     for w in e.door.waiting { n += w.who.size() }
     n
@@ -155,6 +165,86 @@ priv fn End.held_at_door(e: End) -> u64 {
 
 priv fn End.tell_caller(mut e: End, peer: Option<iroh.EndpointId>, via: u64, far: std.sys.SocketAddr, packet: [u8]) needs { std.sys.Net, std.sys.Random } {
     let _ = e.send_by(if peer == .None { .Direct(far) } else { .Relayed }, via, peer, packet)
+}
+
+/// As whom `w` counts when it is full: its id on the relay, or its host if that is proved. All others count as one, whose name is empty: anybody
+/// can name the address of a host, and is not to have it pushed out by that.
+priv fn Waiting.holder(w: Waiting) -> Vec<u8> {
+    if w.peer is .Some(id) { return key_of(id.to_bytes()) }
+    if !w.who.is_proven() { return [] }
+    let out: Vec<u8> = []
+    match w.who.remote_addr().ip() {
+        .V4(a) => out.push_bytes(a.octets()),
+        // As in `is_one_host`.
+        .V6(a) => out.push_bytes(if a.octets()[0..8] == [0u8; 8] { a.octets()[0..16] } else { a.octets()[0..8] }),
+    }
+    out
+}
+
+/// Which of those that wait have to go so that `holder` gets `places` and `bytes` more, by their numbers. None: nobody goes for it.
+///
+/// Those on the relay are sure of half of all together, and so are those that come directly. Whose kind stays within its half takes from the other,
+/// which has more. Else it takes from its own, and only from who will still hold more than it, so that coming often gets nobody more. It is
+/// always the oldest of whoever holds the most.
+// note: many ids on the relay with one knock each fill its half, as an id costs nothing there. Then the next id is refused until the app answers.
+priv fn End.who_goes(e: End, holder: Vec<u8>, relayed: bool, places: u64, bytes: u64) -> Option<Vec<u64>> needs { std.sys.Random } {
+    let mine: u64 = if relayed { 1 } else { 0 }
+    let (want, most) = ([places, bytes], [e.door.most, KNOCKS_BYTES])
+    // The places of those that come directly and on the relay, then the bytes of both.
+    let used = [0u64; 4]
+    for l in e.lines.view_linear() { if l.incoming && !l.up { used[if l.route == .Relayed { 1 } else { 0 }] += 1 } }
+    let made = try std.SecureMap.new<Vec<u8>, u64>()
+    let .Ok(known) = move made else { return .None }
+    // Who holds each knock, and the places and bytes of each holder.
+    let (whose, sums): (Vec<u64>, Vec<u64>) = ([], [])
+    for w in e.door.waiting {
+        let name = w.holder()
+        let at = known.get_cloned(name) ?? sums.len()
+        if at == sums.len() {
+            known.insert(move name, at)
+            sums.push(0)
+            sums.push(0)
+        }
+        sums[at] += 1
+        sums[at + 1] += w.who.size()
+        whose.push(at)
+        let kind: u64 = if w.peer.is_some() { 1 } else { 0 }
+        used[kind] += 1
+        used[2 + kind] += w.who.size()
+    }
+    let own = known.get_cloned(holder)
+    let goes: Vec<u64> = []
+    loop {
+        let m: u64 = 0
+        while m < 2 && used[2 * m] + used[2 * m + 1] + want[m] <= most[m] { m += 1 }
+        if m == 2 { return .Some(goes) }
+        let within = (used[2 * m + mine] + want[m]) * 2 <= most[m]
+        let least: u64 = if within { 0 } else if own is .Some(at) { sums[at + m] + want[m] } else { want[m] }
+        let first: Option<u64> = .None
+        for k in 0..whose.len() {
+            if (e.door.waiting[k].peer.is_some() == relayed) != within && sums[whose[k] + m] > least && !goes.contains(e.door.waiting[k].raw) {
+                least = sums[whose[k] + m]
+                first = .Some(k)
+            }
+        }
+        let .Some(k) = first else { return .None }
+        let (size, kind) = (e.door.waiting[k].who.size(), if within { 1 - mine } else { mine })
+        sums[whose[k]] -= 1
+        sums[whose[k] + 1] -= size
+        used[kind] -= 1
+        used[2 + kind] -= size
+        goes.push(e.door.waiting[k].raw)
+    }
+}
+
+/// Refuses those with these numbers, to make room.
+priv fn End.push_out(mut e: End, raws: Vec<u64>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    for raw in raws {
+        let .Some(k) = e.door.waiting.find_index({ w => w.raw == raw }) else { continue }
+        let out = std.bytes.Bytes.new()
+        let _ = e.door.waiting[k].who.refuse(mut out)
+        e.turn_away(k, move out, now)
+    }
 }
 
 /// Lets a new caller wait, if it may.
@@ -165,21 +255,25 @@ priv fn End.take_caller(mut e: End, move w: Waiting, now: u64) needs { bquic.nat
     let out = std.bytes.Bytes.new()
     let taken = e.door.waiting.len()
     for l in e.lines.view_linear() { if l.incoming && !l.up { taken += 1 } }
-    if e.door.shut || taken >= e.door.most || e.held_at_door() + w.who.size() > KNOCKS_BYTES {
-        let _ = w.who.refuse(mut out)
-        return e.tell_caller(w.peer, w.via, far, out.view_of())
-    }
+    let full = taken >= e.door.most || e.held_at_door() + w.who.size() > KNOCKS_BYTES
+    let proven = w.peer != .None || w.who.is_proven()
     let (alike, same) = (0u64, 0u64)
     for o in e.door.waiting {
         if o.peer.is_some() != w.peer.is_some() || (w.peer == .None && o.who.is_proven() != w.who.is_proven()) { continue }
         alike += 1
         if if w.peer == .None { is_one_host(o.who.remote_addr(), far) } else { o.peer == w.peer } { same += 1 }
     }
-    if w.peer != .None || w.who.is_proven() {
+    let goes: Option<Vec<u64>> = if e.door.shut || (full && same >= KNOCKS_OF_ONE) { .None } else if full && proven { e.who_goes(w.holder(), w.peer.is_some(), 1, w.who.size()) } else { .Some([]) }
+    let .Some(gone) = goes else {
+        let _ = w.who.refuse(mut out)
+        return e.tell_caller(w.peer, w.via, far, out.view_of())
+    }
+    if proven {
         // It asks again by itself.
         if same >= KNOCKS_OF_ONE { return }
-    } else if alike >= MAX_UNPROVEN || same >= MAX_OF_ONE {
-        // So that made-up addresses never fill all places. Nothing is kept of it, and the app is not asked.
+        e.push_out(gone, now)
+    } else if full || alike >= MAX_UNPROVEN || same >= MAX_OF_ONE {
+        // So that made-up addresses never fill all places, nor push anybody out. Nothing is kept of it, and the app is not asked.
         if (try w.who.retry(e.door.rules, YEAR_2020 + now, mut out)) is .Ok(_) { e.tell_caller(.None, 0, far, out.view_of()) }
         return
     }

@@ -232,15 +232,8 @@ test "nobody waits longer than a handshake may take" {
     }
 }
 
-priv fn takes_real_one(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed, std.sys.IoError } {
-    let tls = caller_tls(e)?
-    defer tls.close()
-    let now = std.sys.Clock.now()
-    for n in 0..20 { hear_from(mut e, hello_from(tls, made_up_host(0)?, now)?, .None, made_up_host(0)?, now) }
-    assert e.door.waiting.len() == MAX_OF_ONE
-    for n in 1..10_000 { hear_from(mut e, hello_from(tls, made_up_host(n)?, now)?, .None, made_up_host(n)?, now) }
-    assert e.door.waiting.len() == MAX_UNPROVEN && e.events.len() == MAX_UNPROVEN && e.door.answers.is_empty()
-    // One that can answer: it is asked where it is, and then knocks.
+/// Whether somebody new on this machine, who has no token, gets to knock. It is asked where it is, and answers.
+priv fn honest_knocks(mut e: End, tls: bquic.ClientTlsCtx, now: u64) -> bool needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -253,9 +246,21 @@ priv fn takes_real_one(mut e: End) -> bool needs { std.sys.Host, bquic.native.Na
         if (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { c.read_packet(packet.view_of(), far, e.socks.view_linear()[0].near, std.sys.Clock.now())? }
         packet.clear()
         if c.write_packet(mut packet, std.sys.Clock.now())? > 0 { hear_from(mut e, [packet.clone()], .None, far, now) } else { std.sys.Clock.sleep(std.time.nanos(MILLI)) }
-        if e.events.len() > MAX_UNPROVEN { break }
+        if e.events.any({ x => x is .Knocking { proved: true, from, .. } && from == .Some(far) }) { return true }
     }
-    e.events.len() == MAX_UNPROVEN + 1 && e.events[MAX_UNPROVEN] is .Knocking { proved: true, from, .. } && from == .Some(far)
+    false
+}
+
+priv fn takes_real_one(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed, std.sys.IoError } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for n in 0..20 { hear_from(mut e, hello_from(tls, made_up_host(0)?, now)?, .None, made_up_host(0)?, now) }
+    assert e.door.waiting.len() == MAX_OF_ONE
+    for n in 1..10_000 { hear_from(mut e, hello_from(tls, made_up_host(n)?, now)?, .None, made_up_host(n)?, now) }
+    assert e.door.waiting.len() == MAX_UNPROVEN && e.events.len() == MAX_UNPROVEN && e.door.answers.is_empty()
+    // One that can answer still gets a place.
+    honest_knocks(mut e, tls, now)? && e.events.len() == MAX_UNPROVEN + 1
 }
 
 test "made-up addresses take few places, and whoever is where it says still gets one" {
@@ -953,5 +958,144 @@ test "whoever answered a Retry through the relay counts among the 64 of its id, 
         let r: Option<(u64, u64, bool)> = try comes_when_there_is_room(mut e)
         end_close(move e, std.sys.Clock.now())
         assert r == .Some((64, 64, true))
+    }
+}
+
+/// The first message of somebody new: of peer `id` on the relay, or of made-up host `n`, which has proved its address by a token of ours or not.
+priv fn knocks_as(mut e: End, tls: bquic.ClientTlsCtx, id: Option<u8>, n: u64, proven: bool, now: u64) -> Vec<std.bytes.Bytes>
+    needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed }
+{
+    let far = if id == .None { made_up_host(n)? } else { made_up(0) }
+    let token = if proven && id == .None { bquic.address_token(e.door.rules, far, YEAR_2020 + now)? } else { std.bytes.Bytes.new() }
+    let all = hello_with(tls, token.view_of(), if id == .None { far } else { made_up(1) }, now)?
+    hear_from(mut e, all, if id is .Some(k) { .Some(id_of(k)) } else { .None }, far, now)
+    all
+}
+
+/// Five hosts, or five ids on the relay, fill all bytes with 64 callers each. Whether somebody honest still gets to knock, and how many went for it.
+priv fn past_five(mut e: End, relayed: bool) -> (bool, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed, std.sys.IoError } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for n in 0..320 {
+        let id: Option<u8> = if relayed { .Some((n / 64).to_u8()) } else { .None }
+        let all = knocks_as(mut e, tls, id, n / 64, true, now)?
+        for _ in 0..60 { hear_from(mut e, [all[0].clone()], if id is .Some(k) { .Some(id_of(k)) } else { .None }, if relayed { made_up(0) } else { made_up_host(n / 64)? }, now) }
+    }
+    assert e.held_at_door() <= 16_777_216 && e.held_at_door() > 16_700_000
+    let before: Vec<(u64, bquic.wire.ConnectionId)> = []
+    for w in e.door.waiting { before.push((w.raw, w.who.dcid())) }
+    let came = if relayed {
+        let _ = knocks_as(mut e, tls, .Some(9), 0, true, now)?
+        e.events.any({ x => x is .Knocking { peer, .. } && peer == .Some(id_of(9)) })
+    } else { honest_knocks(mut e, tls, now)? }
+    assert e.held_at_door() <= 16_777_216
+    let gone: u64 = 0
+    for (raw, dcid) in before {
+        if e.door.waiting.any({ w => w.raw == raw }) { continue }
+        gone += 1
+        // It hears a refusal, and for the app it has left.
+        assert e.door.answers.any({ a => a.dcid == dcid && !a.packet.is_empty() }) && !e.events.any({ x => x is .Knocking { knock, .. } && knock.raw == raw })
+        assert (try e.answer_knock(iroh.Knock { raw }, yes(), now)) == .Err(iroh.Error.NotOpen)
+    }
+    (came, gone)
+}
+
+test "five that fill the door shut nobody out, neither directly nor through the relay" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for relayed in [false, true] {
+            let e = end_with(asking())?
+            let r: Option<(bool, u64)> = try past_five(mut e, relayed)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some((true, 1))
+        }
+    }
+}
+
+/// Five ids fill all bytes. A sixth gets its first packet in, and they take the room that is left again before its second one comes. Whether it
+/// still gets to knock.
+priv fn is_shown_in_two(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed, std.sys.IoError } {
+    let _ = past_five(mut e, true)?
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let new = hello_from(tls, made_up(1), now)?
+    hear_from(mut e, [new[0].clone()], .Some(id_of(10)), made_up(0), now)
+    for id in 0..5u8 {
+        let all = knocks_as(mut e, tls, .Some(id), 0, true, now)?
+        for _ in 0..60 { hear_from(mut e, [all[0].clone()], .Some(id_of(id)), made_up(0), now) }
+    }
+    assert e.held_at_door() + 1_264 > 16_777_216 && !e.events.any({ x => x is .Knocking { peer, .. } && peer == .Some(id_of(10)) })
+    hear_from(mut e, [new[1].clone()], .Some(id_of(10)), made_up(0), now)
+    e.held_at_door() <= 16_777_216 && e.events.any({ x => x is .Knocking { peer, .. } && peer == .Some(id_of(10)) })
+}
+
+test "whoever got in with its first packet gets in with its second, too" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<bool> = try is_shown_in_two(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some(true)
+    }
+}
+
+/// How many wait: of peer `id` on the relay, or of made-up host `n` with a proved address.
+priv fn wait_as(e: End, id: Option<u8>, n: u64) -> u64 fails { std.Malformed } {
+    let far = made_up_host(n)?
+    let peer: Option<iroh.EndpointId> = if id is .Some(k) { .Some(id_of(k)) } else { .None }
+    let count: u64 = 0
+    for w in e.door.waiting { if w.peer == peer && (peer != .None || (w.who.is_proven() && w.who.remote_addr() == far)) { count += 1 } }
+    count
+}
+
+priv fn pushes_by_rule(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for id in [0u8, 0, 1, 2, 3, 4, 5, 6, 7, 8] { let _ = knocks_as(mut e, tls, .Some(id), 0, true, now)? }
+    let _ = knocks_as(mut e, tls, .Some(20), 0, true, now)?
+    assert wait_as(e, .Some(0), 0)? == 1 && wait_as(e, .Some(20), 0)? == 1
+    // Now all are level, and coming again helps neither who was pushed nor anybody new.
+    for id in [0u8, 21, 0, 21] { let _ = knocks_as(mut e, tls, .Some(id), 0, true, now)? }
+    assert wait_as(e, .Some(0), 0)? == 1 && wait_as(e, .Some(21), 0)? == 0 && e.door.waiting.len() == 10
+    // Those that come directly are sure of half, and get no more of what is taken.
+    for _ in 0..7 { let _ = knocks_as(mut e, tls, .None, 1, true, now)? }
+    assert wait_as(e, .None, 1)? == 5 && e.door.waiting.len() == 10
+    // And so are those on the relay, but any number of ids gets them no more.
+    for id in 30..40u8 { let _ = knocks_as(mut e, tls, .Some(id), 0, true, now)? }
+    assert wait_as(e, .None, 1)? == 5 && e.door.waiting.len() == 10
+    // Whoever has not proved its address pushes nobody.
+    let _ = knocks_as(mut e, tls, .None, 2, false, now)?
+    assert wait_as(e, .None, 1)? == 5 && e.door.waiting.all({ w => w.peer != .None || w.who.is_proven() })
+    let _ = knocks_as(mut e, tls, .None, 2, true, now)?
+    wait_as(e, .None, 1)? == 4 && wait_as(e, .None, 2)? == 1 && e.door.waiting.len() == 10
+}
+
+/// Strangers at seven addresses, one of them that of a host which has three knocks itself. How many of either wait after two others came.
+priv fn strangers_go_first(mut e: End) -> (u64, u64, u64) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for _ in 0..3 { let _ = knocks_as(mut e, tls, .None, 1, true, now)? }
+    for n in 1..8 { let _ = knocks_as(mut e, tls, .None, n, false, now)? }
+    let _ = knocks_as(mut e, tls, .None, 10, true, now)?
+    let _ = knocks_as(mut e, tls, .None, 11, true, now)?
+    let made_up: u64 = 0
+    for w in e.door.waiting { if !w.who.is_proven() { made_up += 1 } }
+    (wait_as(e, .None, 1)?, made_up, e.door.waiting.len())
+}
+
+test "when all places are taken whoever holds the most makes room, and nobody gets more by coming often" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let few = asking()
+        few.max_waiting = 10
+        let e = end_with(few)?
+        let r: Option<bool> = try pushes_by_rule(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some(true)
+        let s = end_with(few)?
+        let left: Option<(u64, u64, u64)> = try strangers_go_first(mut s)
+        end_close(move s, std.sys.Clock.now())
+        assert left == .Some((3, 5, 10))
     }
 }
