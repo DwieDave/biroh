@@ -68,6 +68,8 @@ priv struct Punch {
     early: u64,
     /// An address of the peer's that has proved to be right. For the accepting side: where its packets come from.
     known: Option<std.sys.SocketAddr>,
+    /// This machine's network is another, and the paths have not been asked since whether they still work.
+    moved: bool = false,
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -246,6 +248,9 @@ priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { 
 
 /// Does what is due for line `i`, which is up.
 priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    // As iroh does, whoever of the two called. A path that went with the old network still has its good time, and a quiet one would keep it
+    // until QUIC next has something to say. Asked, it answers or is given up after a few tries, and then `settle` has us look for another.
+    if std.mem.replace(mut e.lines[i].punch.moved, false) { e.lines[i].quic.network_changed([], now) ?? () }
     if now < e.lines[i].punch.at { return }
     if e.lines[i].quic.is_multipath() { return roam(mut e, i, now) }
     if e.socks.is_empty_linear() || e.lines[i].quic.max_datagram_size() == 0 {

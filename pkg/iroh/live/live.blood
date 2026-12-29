@@ -1260,6 +1260,7 @@ fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
     e.look_around()
     e.look_again()
+    for i in 0..e.lines.len_linear() { e.lines[i].punch.moved = true }
     e.wake()
 }
 
