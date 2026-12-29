@@ -36,7 +36,7 @@ A connection has several paths at once, as in iroh. Both ends exchange their add
 - `add_address` names more addresses of a peer that you found out yourself, during a dial or later.
 - Endpoints before 0.3 have messages of their own for this (`punch.blood`), which begin with `ff-offer` and `ff-probe`. We still speak them with those, and with everybody if `max_paths` is 1.
 - An iroh app that echoes datagrams keeps a biroh 0.2 endpoint on the relay: it sends those messages back too.
-- An endpoint notices within about 5 seconds that the machine moved to another network. Call `network_changed` if the system tells you sooner, or if you turned `watch_network` off. Call it once per change, not on a timer: each call starts the count of tries on every path anew, so a dead path is never given up if you call it again and again.
+- An endpoint notices within about half a second that the machine moved to another network, or within about 5 where the system refuses to tell. Call `network_changed` if the system tells you sooner, or if you turned `watch_network` off. Call it once per change, not on a timer: each call starts the count of tries on every path anew, so a dead path is never given up if you call it again and again.
 - Behind home routers (NAT), somebody outside has to tell each endpoint its public address. See [public addresses](relays.md#public-addresses).
 - The connection stays on the relay between two symmetric NATs, between a symmetric and a port-restricted one, and where UDP is blocked.
 - We have tried all of this on one machine only, never across real routers.
@@ -76,7 +76,7 @@ We have tried this section against 127.0.0.1 and our own test routers only: no r
 - **A socket that dies** is made anew on its port, or on another if somebody has taken that one. `Event.Address` says so. Meanwhile the relay carries on.
 - **With several sockets of one family** an answer leaves by the one that the question came to. To a new address, the one sends from which the system would.
 - **`external`** names addresses at which others reach you and that nobody here can find out, as with a port you forwarded by hand. `add_external` and `remove_external` change them later. Peers and lookup servers hear of them. Nobody checks whether they work.
-- **`watch_network`** is on unless you turn it off. Every 5 seconds the endpoint looks at the machine's addresses, without sending anything. After a change or a sleep it makes its sockets anew, looks for peers and relays again and asks the router again. The app gets an `Event.Address` if the addresses are others than before.
+- **`watch_network`** is on unless you turn it off. The system tells the endpoint when an address or a route changes; where it refuses, the endpoint looks at the machine's addresses every 5 seconds. Nothing is sent for it. After a change or a sleep it makes its sockets anew, looks for peers and relays again and asks the router again. The app gets an `Event.Address` if the addresses are others than before.
 - **`port_mapping`** is off unless you turn it on. It asks your router to pass one UDP port on to the endpoint, with UPnP, PCP or NAT-PMP, for the first IPv4 socket at `0.0.0.0`. The router sees your local address, the port and the name "biroh". The endpoint gives the port back when it closes. Any machine in your network can answer in the router's place. biroh finds the router by UPnP's search, so one that has it switched off isn't found.
 - **`report`** says what is known of the network: whether UDP gets through, your public address, the router's port, and whether a login page answers in the place of others (`captive`). Behind a proxy `captive` is always `.None`.
 
@@ -157,7 +157,7 @@ On macOS the resident size (RSS) stays near its peak, because the system leaves 
 | One key in two places | don't, except during a move | possible |
 | A peer after the other side restarted | hears at once that its connection is gone | waits until it times out |
 | Port mapping | off, finds the router by UPnP's search | on, asks the gateway directly |
-| A change of network | noticed within about 5 seconds | the system tells it at once |
+| A change of network | the system tells it; where it refuses, noticed within about 5 seconds | the system tells it |
 | IPv6 addresses offered | one | all |
 | Which relay is ours | measured every 5 minutes, to spare the battery | every 20 to 26 seconds |
 | A relay that only QUIC reaches | never taken | taken |

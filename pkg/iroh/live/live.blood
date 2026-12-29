@@ -186,6 +186,8 @@ linear struct End {
     calls: u64 = 0,
     called: u64 = 0,
     watch: Watch,
+    /// Where the system tells of other addresses and routes. One or none.
+    news: Vec<std.os.Fd>,
     /// Set if the app wants a port of the router's, and who gets it.
     port_rules: Option<iroh.portmap.Rules>,
     mapper: Vec<iroh.portmap.Mapper>,
@@ -318,10 +320,11 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     }
     if !named.is_empty() && socks.is_empty_linear() { fail .Io { why: "none of the addresses to listen on is to be had" } }
     let waker = poller.waker(std.sys.Token { raw: iroh.WAKE }) catch { e => fail io(e) }
+    let news = news_from(if config.watch_network { bquic.network_news() } else { .None }, mut poller)
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
+        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
         ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
@@ -1010,6 +1013,7 @@ priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mu
 
 /// Does what is due, and sends what there is to send.
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    if e.watch.rang { e.hear_news(mut poller, now) }
     e.watch_tick(now)
     // Nearly every turn finds nothing to do for most of these. That is asked here, since the call alone costs more than the question.
     if e.port_rules is .Some(_) || !e.mapper.is_empty_linear() { e.map_tick(now) }
@@ -1190,6 +1194,7 @@ priv enum Turn {
 /// The wait found something at these sockets. Tells the links among them.
 priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
     if ready.any({ r => r.token.raw == 1 }) { e.calls += 1 }
+    if ready.any({ r => r.token.raw == NEWS }) { e.watch.rang = true }
     for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } else if r.token.raw >= iroh.OURS { e.wake_talk(r.token.raw - iroh.OURS) } }
 }
 
@@ -1258,6 +1263,7 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
     s.ends[i].waiting = false
     if ready.any({ r => r.token.raw == 1 }) || !s.ends[i].rests.is_empty() { s.ends[i].take_in(mut count, now) }
     if ready.any({ r => r.token.raw == OWN }) { s.ends[i].take_own(mut count, now) }
+    if ready.any({ r => r.token.raw == NEWS }) { s.ends[i].watch.rang = true }
     if ready.any({ r => r.token.raw >= iroh.OURS }) {
         s.ends[i].notice(ready)
         s.ends[i].step_links(mut poller, mut count, now)
@@ -1344,7 +1350,8 @@ priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
     e.shut_door(now)
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, news, .. } = move e
+    std.Vec.drain_with(move news) { move x => std.sys.Net.close_quiet(move x) }
     drop_gauges(move gauges)
     key.wipe()
     tls.close()

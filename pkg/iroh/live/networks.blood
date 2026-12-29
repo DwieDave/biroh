@@ -147,8 +147,14 @@ fn End.report_networks(e: End, mut r: iroh.NetReport) {
     r.mapped = e.mapped()
 }
 
-/// How often we look whether the machine's network is another. The system could tell at once, but not without calls that Blood does not have.
+/// How often we look whether the machine's network is another, where the system does not tell us.
 priv const LOOK_OUT_NS: u64 = 5 * SECOND
+/// The first look comes after so long: right after `bind` it would make the first handshake wait.
+priv const FIRST_LOOK_NS: u64 = SECOND
+/// After news from the system we look at once and so many times more, a second apart: a new IPv6 address is of use only a little later.
+priv const LOOKS_AFTER: u64 = 3
+/// In the poller: the system's news of addresses and routes.
+const NEWS: u64 = 0
 /// So long after the first sign of a change it has to be the same still, as in iroh.
 priv const SETTLED_NS: u64 = 250 * MILLI
 /// While there is no address at all, the next one is not to wait long.
@@ -160,8 +166,71 @@ priv const SLEPT_NS: i64 = 7_500_000_000
 @derive(Eq)
 priv struct Whereabouts { v4: Vec<u32>, out_v4: Option<std.sys.IpAddr>, out_v6: Option<std.sys.IpAddr> }
 
-/// `v6` is our IPv6 address, asked for at `bind` and whenever the network changes. `had` is where it was at the last look, `next` where it seems to be now, `ahead` how far the wall clock is before the other, and `told` the machine's addresses when the app last heard of ours.
-struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, ahead: i64 = 0, told: Vec<std.sys.SocketAddr> = [] }
+/// `v6` is our IPv6 address, asked for at `bind` and whenever the network changes. `had` is where it was at the last look, `next` where it seems to be now, `ahead` how far the wall clock was before the other at `checked`, and `told` the machine's addresses when the app last heard of ours.
+/// `rang`: the system has news. `more`: so many looks are to follow.
+struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, looked: u64 = 0, checked: u64 = 0, ahead: i64 = 0, told: Vec<std.sys.SocketAddr> = [], rang: bool = false, more: u64 = 0 }
+
+/// Whether a message of the system says that an address or a route came or went. On a Mac its type is the fourth byte, on Linux the fifth
+/// and sixth, and there one packet may hold several. The way to a single machine says nothing about where we are, and there are many of those.
+priv fn tells_of_move(all: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 16 <= all.len() {
+        let len = if std.os.linux() { std.bytes.load_u32_le(all, at).to_u64() } else { std.bytes.load_u16_le(all, at).to_u64() }
+        if len < 16 || len > all.len() - at { return false }
+        if std.os.linux() {
+            let kind = std.bytes.load_u16_le(all, at + 4)
+            if kind == 20 || kind == 21 || kind == 24 || kind == 25 { return true }
+        } else {
+            let kind = all[at + 3]
+            if kind == 12 || kind == 13 || (kind >= 1 && kind <= 3 && std.bytes.load_u32_le(all, at + 8) & 4 == 0) { return true }
+        }
+        at += (len + 3) / 4 * 4
+    }
+    false
+}
+
+/// The socket on which the system tells. None if it has none for us: then we look by the clock.
+fn news_from(move fd: Option<std.os.Fd>, mut poller: std.sys.Poller) -> Vec<std.os.Fd> needs { std.sys.Net, std.sys.Poll } {
+    let news: Vec<std.os.Fd> = Vec.new_linear()
+    if move fd is .Some(x) {
+        let watched = try std.sys.Poll.register_fd(mut poller, x.borrow(), std.sys.Token { raw: NEWS }, std.sys.Interest.of(.Readable))
+        if watched.is_ok() { news.push_linear(move x) } else { std.sys.Net.close_quiet(move x) }
+    }
+    news
+}
+
+/// Reads what the system told, and has us look if it is about where we are.
+fn End.hear_news(mut e: End, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    e.watch.rang = false
+    let (message, moved, failed) = (std.bytes.Bytes.new(), false, 0u64)
+    for _ in 0..1_000 {
+        if e.news.is_empty_linear() || failed > 1 { break }
+        message.clear()
+        match try std.sys.Net.recv(e.news.view_linear()[0], mut message) {
+            .Ok(n) => {
+                failed = if n == 0 { 2 } else { 0 }
+                moved = moved || tells_of_move(message.view_of())
+            },
+            .Err(x) => {
+                if x.kind is .WouldBlock { break }
+                // Once it says that there was more than it could keep.
+                failed += 1
+                moved = true
+            },
+        }
+    }
+    if failed > 1 {
+        std.Vec.drain_with(move std.mem.replace(mut e.news, Vec.new_linear())) { move x =>
+            std.sys.Poll.deregister_fd(mut poller, x.borrow()) ?? ()
+            std.sys.Net.close_quiet(move x)
+        }
+        moved = true
+    }
+    if !moved { return }
+    e.watch.more = LOOKS_AFTER
+    // Any program can have the system talk, so much news is still no more than one look in a while.
+    e.watch.at = std.num.min(e.watch.at, std.num.max(now, e.watch.looked + SETTLED_NS))
+}
 
 /// From which address of ours the system would send to `far`. Nothing is sent.
 priv fn way_out(far: std.sys.SocketAddr) -> Option<std.sys.IpAddr> needs { bquic.native.Native, std.sys.Net } {
@@ -174,9 +243,9 @@ priv fn way_out(far: std.sys.SocketAddr) -> Option<std.sys.IpAddr> needs { bquic
 
 /// Our IPv6 address, if others can reach us there: the one from which the system would send. Of several it is one alone, and it may be a
 /// temporary one.
-fn our_v6() -> Option<std.sys.Ipv6Addr> needs { bquic.native.Native, std.sys.Net } {
-    if way_out(std.sys.SocketAddr.v6(FAR_V6, 9)) is .Some(.V6(ip)) && is_for_others(ip) { .Some(ip) } else { .None }
-}
+fn our_v6() -> Option<std.sys.Ipv6Addr> needs { bquic.native.Native, std.sys.Net } { v6_of(way_out(std.sys.SocketAddr.v6(FAR_V6, 9))) }
+
+priv fn v6_of(out: Option<std.sys.IpAddr>) -> Option<std.sys.Ipv6Addr> { if out is .Some(.V6(ip)) && is_for_others(ip) { .Some(ip) } else { .None } }
 
 /// Not one that means nothing without its interface (fe80::/10), nor loopback, a group, nobody or IPv4.
 priv fn is_for_others(ip: std.sys.Ipv6Addr) -> bool {
@@ -219,14 +288,22 @@ priv fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
 
 /// Looks whether the machine is on another network or has slept, and does what the app would with `network_changed`.
 fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
-    if now < e.watch.at { return }
-    e.watch.at = now + LOOK_OUT_NS
+    if e.watch.at == 0 { e.watch.at = now + FIRST_LOOK_NS }
+    let due = now >= e.watch.at
+    // Nobody tells of a sleep. For that alone we do not wake up: whoever has a connection or a relay does so anyway.
+    if !due && (e.news.is_empty_linear() || now < e.watch.checked + SECOND) { return }
     let ahead = std.sys.Clock.wall().ns - now.to_i64()
     let slept = e.watch.had is .Some(_) && ahead - e.watch.ahead > SLEPT_NS
     e.watch.ahead = ahead
+    e.watch.checked = now
+    if !due && !slept { return }
+    e.watch.looked = now
     let there = here()
-    if there.v4.is_empty() && there.out_v6 == .None { e.watch.at = now + NOWHERE_NS }
-    let moved = e.watch.had is .Some(h) && h != there
+    let nowhere = there.v4.is_empty() && there.out_v6 == .None
+    e.watch.at = if e.news.is_empty_linear() { now + (if nowhere { NOWHERE_NS } else { LOOK_OUT_NS }) } else if e.watch.more > 0 { now + SECOND } else { NEVER }
+    if e.watch.more > 0 { e.watch.more -= 1 }
+    // What it was at `bind` counts for the first look.
+    let moved = if e.watch.had is .Some(h) { h != there } else { e.watch.v6 != v6_of(there.out_v6) || !e.is_where_told() }
     let settled = e.watch.next is .Some(n) && n == there
     if moved && !slept && !settled {
         e.watch.next = .Some(move there)
@@ -239,10 +316,15 @@ fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net
     e.network_changed()
 }
 
+/// Whether the machine has the addresses that it had when the app last heard of ours.
+priv fn End.is_where_told(e: End) -> bool needs { std.sys.Net } {
+    let own = local_addrs(e)
+    own.len() == e.watch.told.len() && own.all({ a => e.watch.told.contains(a) })
+}
+
 /// The app hears of our address if the machine has others than when it last did.
 fn End.tell_moved(mut e: End) needs { std.sys.Net } {
-    let own = local_addrs(e)
-    if own.len() == e.watch.told.len() && own.all({ a => e.watch.told.contains(a) }) { e.retell() } else { e.tell_address() }
+    if e.is_where_told() { e.retell() } else { e.tell_address() }
 }
 
 /// Whether a socket there is at every address of the machine.

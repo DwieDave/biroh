@@ -76,7 +76,7 @@ pub fn main() -> u8 fails { iroh.Error, std.os.Errno, std.Malformed } {
 | Run your own relay | yes |
 | Direct paths through real home routers | not tried yet |
 | Datagrams, one-way streams | yes |
-| Notice by itself that the machine changed networks | yes, within about 5 seconds |
+| Notice by itself that the machine changed networks | yes, within about half a second |
 | Port mapping at the router | yes, with `port_mapping`. Tried with our own test routers only |
 | Offer our own IPv6 address by itself | yes, one of them |
 | [Decide who may connect](docs/connections.md#who-may-come-in) before the handshake | yes, with `ask_first` |

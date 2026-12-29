@@ -16,7 +16,7 @@ Most apps need no other change. Yours does if:
 Two defaults are others now, which matters on a battery:
 
 - `keep_alive_ms` is 5,000 and was 12,000. That is as often as iroh asks.
-- `watch_network` is on: the endpoint looks at the machine's addresses every 5 seconds.
+- `watch_network` is on: the system tells the endpoint when an address or a route changes, and until then it does nothing.
 
 New for endpoints:
 

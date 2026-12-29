@@ -421,9 +421,15 @@ priv shareable service Place {
     fn addrs() -> Vec<str>;
     fn sleep(ns: i64);
     fn slept() -> i64;
+    /// What the system says next, and whether it says anything ever.
+    fn say(message: [u8]);
+    fn word() -> Option<Vec<u8>>;
+    fn has_word() -> bool;
+    fn refuse();
+    fn refuses() -> bool;
 }
 
-priv struct Placed { addrs: Vec<str>, slept: i64 }
+priv struct Placed { addrs: Vec<str>, slept: i64, words: Vec<Vec<u8>> = [], refuses: bool = false }
 
 priv fn drop_place(move all: std.sync.Shared<std.sync.Mutex<Placed>>) { std.sync.Shared.release_mutex<Placed>(move all) }
 
@@ -434,6 +440,29 @@ priv layer Place.Told: Place {
     fn addrs() -> Vec<str> { std.sync.Shared.with_mutex(all) { mut s => s.addrs.clone() } }
     fn sleep(ns: i64) { std.sync.Shared.with_mutex(all) { mut s => s.slept += ns } }
     fn slept() -> i64 { std.sync.Shared.with_mutex(all) { mut s => s.slept } }
+    fn say(message: [u8]) {
+        let own = message.to_vec()
+        std.sync.Shared.with_mutex(all) { mut s => s.words.push(own.clone()) }
+    }
+    fn word() -> Option<Vec<u8>> { std.sync.Shared.with_mutex(all) { mut s => s.words.try_remove(0) } }
+    fn has_word() -> bool { std.sync.Shared.with_mutex(all) { mut s => !s.words.is_empty() } }
+    fn refuse() { std.sync.Shared.with_mutex(all) { mut s => s.refuses = true } }
+    fn refuses() -> bool { std.sync.Shared.with_mutex(all) { mut s => s.refuses } }
+}
+
+/// Whether the system has something to tell. `refuses`: it does not even let us ask.
+priv layer PlacePoll: std.sys.Poll needs { std.sys.Poll, Place } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if token.raw == NEWS && Place.refuses() { fail std.sys.io(.Invalid, "") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut out, if Place.has_word() { .Some(0) } else { timeout_ns })?
+        if !Place.has_word() { return n }
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: NEWS }, readable: true, writable: false, hangup: false, error: false })
+        n + 1
+    }
+    ..
 }
 
 /// The machine's real way out is not asked for.
@@ -444,6 +473,12 @@ priv layer PlaceNet: std.sys.Net needs { std.sys.Net, Place } {
         all
     }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    /// Of all that this could read the tests here have only the system's news.
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let .Some(m) = Place.word() else { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        into.push_bytes(m)
+        m.len()
+    }
     ..
 }
 
@@ -501,15 +536,176 @@ test "another network and a long sleep are noticed once each, and nothing else i
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        // As where the system refuses to tell.
+        std.Vec.drain_with(move std.mem.replace(mut e.news, Vec.new_linear())) { move x => std.sys.Net.close_quiet(move x) }
         let wrong = travels(mut e)
         end_close(move e, std.sys.Clock.now())
         assert wrong == ""
     } }
 }
 
-test "an endpoint notices by itself that the machine is elsewhere, unless it is told not to" {
-    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } { provide { Live } {
+/// What the system says of an address that came, of a route to everybody, and of one to a single machine, and what it says that is no news.
+priv enum Notice { Address, Route, Host, Asked }
+
+priv fn message_of(said: Notice) -> [u8; 92] {
+    let m: [u8; 92] = [0u8; 92]
+    if std.os.linux() {
+        std.bytes.store_u32_le_slice(mut m, 0, 92)
+        std.bytes.store_u16_le_slice(mut m, 4, match said { .Address => 20, .Route => 24, .Host | .Asked => 16 })
+    } else {
+        m[0] = 92
+        m[3] = match said { .Address => 12, .Route | .Host => 1, .Asked => 4 }
+        if said is .Host { m[8] = 4 }
+    }
+    m
+}
+
+test "of what the system says only addresses and routes that came or went count, wherever they stand in it" {
+    assert tells_of_move(message_of(.Address)) && tells_of_move(message_of(.Route))
+    assert !tells_of_move(message_of(.Host)) && !tells_of_move(message_of(.Asked))
+    let two = std.bytes.Bytes.new()
+    for one in [Notice.Asked, .Address] { two.push_bytes(message_of(one)) }
+    assert tells_of_move(two)
+    let whole = message_of(.Address)
+    for n in 0..whole.len() { assert !tells_of_move(whole[0..n]) }
+    for wrong in [0u8, 15, 255] {
+        let bad = message_of(.Address)
+        bad[0] = wrong
+        assert !tells_of_move(bad)
+    }
+}
+
+/// An endpoint at work, whose news comes from `from`: how often it looked, and how often that was another network.
+priv struct Seen { looks: u64 = 0, changes: u64 = 0, last: u64 = 0 }
+
+/// Has `e` work for `ms`.
+priv fn works(mut e: End, mut seen: Seen, ms: u64) needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError } {
+    let end = std.perf.now_ns() + ms * MILLI
+    let (before, count) = (e.counts.network_changes, 0u64)
+    let ready: Vec<std.sys.PollEvent> = []
+    let poller = e.poller.share()
+    let r = try { std.sync.Shared.with_mutex(poller) { mut p =>
+        while std.perf.now_ns() < end {
+            std.sys.Poll.wait(mut p, mut ready, .Some(5 * MILLI))?
+            if ready.any({ r => r.token.raw == NEWS }) { e.watch.rang = true }
+            let now = std.sys.Clock.now()
+            e.tend(mut p, mut count, now)
+            if e.watch.looked != seen.last {
+                seen.looks += 1
+                seen.last = e.watch.looked
+            }
+        }
+    } }
+    poller_release(move poller)
+    seen.changes += e.counts.network_changes - before
+    r?
+}
+
+/// From now on `e` hears the news from `source` and nobody else.
+priv fn use_source(mut e: End, move source: std.os.Fd) needs { std.sys.Host } {
+    std.sys.Net.set_nonblocking(source, true) ?? ()
+    let old = std.mem.replace(mut e.news, Vec.new_linear())
+    let poller = e.poller.share()
+    let news = std.sync.Shared.with_mutex(poller) { mut p =>
+        std.Vec.drain_with(move old) { move x =>
+            std.sys.Poll.deregister_fd(mut p, x.borrow()) ?? ()
+            std.sys.Net.close_quiet(move x)
+        }
+        news_from(.Some(move source), mut p)
+    }
+    poller_release(move poller)
+    std.Vec.drain_with(move std.mem.replace(mut e.news, move news)) { move x => std.sys.Net.close_quiet(move x) }
+}
+
+/// The same with a socket of ours, at the address that this answers.
+priv fn told_by_us(mut e: End) -> std.sys.SocketAddr needs { std.sys.Host } fails { std.sys.IoError } {
+    let ours = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(ours) ?? 0)
+    use_source(mut e, move ours)
+    at
+}
+
+/// The machine moves twice: once nobody says so, then the system does. What went wrong.
+priv fn hears_system(mut e: End) -> str needs { std.sys.Host, bquic.native.Native, Place } fails { std.sys.IoError } {
+    let at = told_by_us(mut e)?
+    if e.news.is_empty_linear() { return "no source" }
+    let system = std.sys.dial_udp(at)?
+    defer std.sys.Net.close_quiet(move system)
+    let seen = Seen {}
+    works(mut e, mut seen, 200)?
+    if seen.looks != 0 { return "it looks in the first moments" }
+    works(mut e, mut seen, 1_200)?
+    if seen.looks != 1 || seen.changes != 0 || e.watch.at != NEVER { return "the first look: ${seen.looks}, ${seen.changes}" }
+    // A flood about nothing is one look, and three more later.
+    for _ in 0..500 { std.sys.Net.send(system, message_of(.Address)) ?? () }
+    works(mut e, mut seen, 200)?
+    if seen.looks != 2 { return "a flood: ${seen.looks - 1} looks" }
+    works(mut e, mut seen, 3_800)?
+    if seen.looks != 5 || seen.changes != 0 || e.watch.at != NEVER { return "after a flood: ${seen.looks}, ${seen.changes}" }
+    // Nobody says that the machine moved, or it is no news.
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    for said in [Notice.Host, .Asked] { std.sys.Net.send(system, message_of(said))? }
+    works(mut e, mut seen, 5_500)?
+    if seen.looks != 5 || e.watch.at != NEVER { return "it looks by the clock: ${seen.looks}" }
+    // Now it does, in many words.
+    let start = std.perf.now_ns()
+    for _ in 0..20 { std.sys.Net.send(system, message_of(.Address))? }
+    while seen.changes == 0 && std.perf.now_ns() < start + 5 * SECOND { works(mut e, mut seen, 5)? }
+    let took = (std.perf.now_ns() - start) / MILLI
+    if seen.changes != 1 || took < 250 || took > 900 { return "it hears of the change after $took ms: ${seen.changes}" }
+    // A few more looks, and then none.
+    works(mut e, mut seen, 4_500)?
+    if seen.changes != 1 || seen.looks > 12 || e.watch.at != NEVER { return "afterwards: ${seen.looks} looks, ${seen.changes} changes" }
+    ""
+}
+
+test "the system says that the network is another, and without a word from it nobody looks" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        let wrong = try hears_system(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong? == ""
+    } }
+}
+
+/// A sleep, which nobody tells, and a source that dies: from then on we look by the clock. What went wrong.
+priv fn goes_deaf(mut e: End) -> str needs { std.sys.Host, bquic.native.Native, Place } fails { std.sys.IoError } {
+    let _ = told_by_us(mut e)?
+    let seen = Seen {}
+    works(mut e, mut seen, 1_300)?
+    Place.sleep(60_000_000_000)
+    works(mut e, mut seen, 1_300)?
+    if seen.changes != 1 || e.watch.at != NEVER { return "a sleep: ${seen.changes}" }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let ours = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    use_source(mut e, move ours)
+    std.sys.Net.close_quiet(std.sys.Net.accept(door)?)
+    works(mut e, mut seen, 600)?
+    if !e.news.is_empty_linear() || e.watch.at == NEVER || seen.changes != 1 { return "a source that died" }
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    works(mut e, mut seen, 6_000)?
+    if seen.changes != 2 { return "the clock: ${seen.changes}" }
+    ""
+}
+
+test "a sleep is noticed though nobody tells of it, and when the system stops telling we look ourselves" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        let wrong = try goes_deaf(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong? == ""
+    } }
+}
+
+test "an endpoint notices by itself that the machine is elsewhere, unless it is told not to, though the system is silent" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock, PlacePoll } { provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)] }
+        Place.refuse()
         let a = bind_as(0x33, config)?
         config.watch_network = false
         let b = bind_as(0x77, config)?
@@ -521,6 +717,29 @@ test "an endpoint notices by itself that the machine is elsewhere, unless it is 
         assert iroh.Endpoint.counters(a)?.network_changes == 1 && iroh.Endpoint.counters(b)?.network_changes == 0
         iroh.Endpoint.close(a)?
         iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "an app hears within a moment that the machine is elsewhere when the system says so, and by itself nobody looks" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock, PlacePoll } { provide { Live } {
+        let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.unspecified(0)] })?
+        assert iroh.Endpoint.next(at, 1_500)? == .None
+        Place.move_to(["127.0.0.1", "192.168.1.9"])
+        for said in [Notice.Host, .Asked] { Place.say(message_of(said)) }
+        assert iroh.Endpoint.next(at, 5_500)? == .None
+        Place.say(message_of(.Address))
+        let start = std.perf.now_ns()
+        assert iroh.Endpoint.next(at, 2_000)? is .Some(.Address(x)) && x.direct.any({ d => d.ip().text() == "192.168.1.9" })
+        assert std.perf.now_ns() - start < SECOND
+        // The same for an app that waits with a poller of its own.
+        let own = iroh.Endpoint.lend(at)?
+        defer { std.sys.Poll.close(mut own) ?? () }
+        Place.move_to(["127.0.0.1", "192.168.1.10"])
+        Place.say(message_of(.Route))
+        let (events, ready, end): (Vec<iroh.Event>, Vec<std.sys.PollEvent>, u64) = ([], [], std.perf.now_ns() + 3 * SECOND)
+        while events.is_empty() && std.perf.now_ns() < end { iroh.Endpoint.work(at, mut own, mut events, mut ready, SECOND)? }
+        assert events.any({ e => e is .Address(x) && x.direct.any({ d => d.ip().text() == "192.168.1.10" }) }) && ready.is_empty()
+        iroh.Endpoint.close(at)?
     } } }
 }
 
