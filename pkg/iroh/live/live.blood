@@ -182,6 +182,8 @@ priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
         // Both sides' two-way streams and the peer's one-way ones at once, so that those nobody reads never stop the others.
         initial_max_streams_bidi: config.max_streams, initial_max_streams_uni: config.max_one_way_streams, initial_max_stream_data_uni: STREAM_ROOM,
         send_window: config.send_window ?? 0, initial_rtt_ms: config.first_rtt_ms, initial_packet_size: config.first_packet, packet_size_search: config.find_packet_size,
+        // As in iroh: how long after long packets stopped arriving they are tried again.
+        packet_size_black_hole_ms: 60_000,
         datagram_send_buffer: config.datagram_send_buffer, datagram_receive_buffer: config.datagram_receive_buffer,
         initial_max_data: config.max_unread ?? std.num.max(1, 2 * config.max_streams + config.max_one_way_streams) * config.max_stream_window,
     }
