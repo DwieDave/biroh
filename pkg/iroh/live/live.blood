@@ -218,7 +218,7 @@ priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
         congestion_control: match config.congestion { .Bbr => .Bbr, .Cubic => .Cubic }
         max_udp_payload_size: config.max_packet, max_stream_window: config.max_stream_window, max_idle_timeout_ms: config.idle_ms, keep_alive_ms: config.keep_alive_ms, enable_datagrams: true, allow_migration: true, initial_max_stream_data_bidi_local: STREAM_ROOM,
         // As in iroh.
-        max_paths: config.max_paths, max_peer_addresses: 32, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
+        max_paths: config.max_paths, max_peer_addresses: KEPT, path_keep_alive_ms: 5_000, path_idle_ms: 15_000, initial_max_stream_data_bidi_remote: STREAM_ROOM,
         // Both sides' two-way streams and the peer's one-way ones at once, so that those nobody reads never stop the others.
         initial_max_streams_bidi: config.max_streams, initial_max_streams_uni: config.max_one_way_streams, initial_max_stream_data_uni: STREAM_ROOM,
         send_window: config.send_window ?? 0, initial_rtt_ms: config.first_rtt_ms, initial_packet_size: config.first_packet, packet_size_search: config.find_packet_size,

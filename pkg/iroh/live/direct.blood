@@ -30,7 +30,9 @@ const LEAST_NS: u64 = 5 * SECOND
 /// So many rounds may follow one another sooner, since a peer that has just connected learns its addresses one by one. A bquic
 /// server takes as many at once.
 priv const EARLY_MOST: u64 = 4
-/// A peer that names more addresses than this between two rounds waits for `LOOK_NS`. QUIC keeps 32 at a time.
+/// How many addresses of a peer QUIC keeps at a time, as iroh does.
+const KEPT: u64 = 32
+/// A peer that names more addresses than this between two rounds waits for `LOOK_NS`.
 priv const NAMED_MOST: u64 = 64
 /// A path has to be so much faster than the one in use to take its place, and IPv6 gets a start.
 priv const BETTER_NS: u64 = 5 * MILLI
@@ -373,8 +375,9 @@ priv fn End.may_be_early(e: End, i: u64) -> bool { e.lines[i].punch.early < EARL
 priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
     e.lines[i].punch.at = NEVER
     let ours = if e.lines[i].punch.trusted { all_addrs(e) } else { [] }
+    // The first ones count most. What a reflector sees often comes after 32 of our own were named, and has to get a place.
+    ours.truncate(KEPT)
     for a in e.lines[i].punch.said.clone() { if !ours.contains(a) { e.lines[i].quic.remove_address(a) } }
-    // As many as the peer keeps; the first ones count most.
     for a in ours { e.lines[i].quic.add_address(a) ?? () }
     e.lines[i].punch.said = move ours
     if e.lines[i].incoming { return }
