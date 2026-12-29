@@ -300,6 +300,8 @@ priv fn read_name(packet: [u8], mut at: u64) -> str fails { std.Malformed } {
             return name.to_str()?
         }
         if !name.is_empty() { name.push_byte('.') }
+        // No name is longer. Many entries that point to one long name would fill the memory with copies of it.
+        if name.len() + len > 253 { fail cut }
         name.push_bytes(packet[k + 1..k + 1 + len])
         k += 1 + len
     }
@@ -326,7 +328,7 @@ priv const MOST_PLACES: u64 = 16
 priv struct Page { id: EndpointId, places: Vec<PeerAddress> = [], about: Option<str> = .None, micros: u64 = 0 }
 
 /// Where peers are, and who said so. Full, it forgets whom nobody has named for longest.
-// ponytail: looks through all of them, 1,024 at most. A map when a book gets larger.
+// note: looks through all of them, 1,024 at most. A map when a book gets larger.
 pub struct Book { priv pages: Vec<Page> = [] }
 
 pub fn Book.new() -> Book { Book {} }

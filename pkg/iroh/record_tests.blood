@@ -100,6 +100,18 @@ test "a name server's answer is read, and any other packet is not one" {
     let loop_ = std.bytes.Bytes.new()
     for x in [7u16, 0x8180, 1, 0, 0, 0, 0xc00c, 16, 1] { loop_.push_u16_be(x) }
     assert read_answer(loop_, 7, name, .Text) == .Other
+    // A name of 255 letters and dots. There are none with more than 253.
+    let long = std.bytes.Bytes.new()
+    for x in [7u16, 0x8180, 1, 0, 0, 0] { long.push_u16_be(x) }
+    for _ in 0..4 {
+        long.push_byte(63)
+        long.push_str(std.text.repeat("a", 63))
+    }
+    long.push_byte(0)
+    long.push_u16_be(16)
+    long.push_u16_be(1)
+    let start: u64 = 12
+    assert (try read_name(long, mut start)) is .Err(_)
 }
 
 test "a host's addresses are found, also under the name it really has" {
