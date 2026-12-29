@@ -937,7 +937,10 @@ priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs {
     }
     let _ = lose(mut b)
     End.close_line(mut a, 0, 7, "enough", std.sys.Clock.now())
-    if lose(mut b) == 0 { return (9_998, 0) }
+    // The system passes it on a moment later. The sender does nothing meanwhile, so it is the first one that gets lost.
+    let (gone, end) = (0u64, std.sys.Clock.now() + SECOND)
+    while gone == 0 && std.sys.Clock.now() < end { gone = lose(mut b) }
+    if gone == 0 { return (9_998, 0) }
     if !silent { b.lines[0].quic.send_datagram("are you there?") ?? () }
     let (start, took) = (std.sys.Clock.now(), 9_999u64)
     while std.sys.Clock.now() < start + 2 * SECOND {
