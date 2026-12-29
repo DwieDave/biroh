@@ -66,6 +66,8 @@ priv struct Punch {
     named: u64,
     /// Rounds that began sooner than `LEAST_NS` after the one before.
     early: u64,
+    /// The next round is the first since something changed. If it finds no good path, one more follows after `LEAST_NS`.
+    again: bool,
     /// An address of the peer's that has proved to be right. For the accepting side: where its packets come from.
     known: Option<std.sys.SocketAddr>,
 }
@@ -76,7 +78,7 @@ priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh
     for i in 0..32 { secret[i] = r[i] }
     Punch {
         key: iroh.ProbeKey { tag: std.bytes.load_u64_be(r, 32), secret }, theirs: .None, at: NEVER, offers: OFFERS, rounds: 0,
-        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming, said: [], begun: .None, named: 0, early: 0, known: .None,
+        number: 0, answered: 0, heard: 0, moving: false, owed: false, trusted: !incoming, said: [], begun: .None, named: 0, early: 0, again: true, known: .None,
     }
 }
 
@@ -310,6 +312,7 @@ fn End.next_look(e: End, i: u64) -> u64 {
 /// The peer of line `i` named an address where it may be.
 fn End.heard_of(mut e: End, i: u64, now: u64) {
     e.lines[i].punch.named += 1
+    e.lines[i].punch.again = true
     e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, if e.may_be_early(i) { now } else { std.num.max(now, e.next_look(i)) })
 }
 
@@ -345,6 +348,8 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         if early { e.lines[i].punch.early += 1 }
         e.lines[i].punch.begun = .Some(now)
         e.lines[i].punch.named = 0
+        if e.lines[i].punch.again { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, now + LEAST_NS) }
+        e.lines[i].punch.again = false
     }
 }
 
@@ -366,6 +371,7 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     }
     if best == .None {
         e.lines[i].punch.at = now
+        e.lines[i].punch.again = true
         return
     }
     for p in all {
@@ -380,6 +386,7 @@ fn End.look_again(mut e: End, moved: bool = false) {
         if !e.lines[i].up || !e.lines[i].quic.is_multipath() { continue }
         e.lines[i].punch.at = 0
         e.lines[i].punch.begun = .None
+        e.lines[i].punch.again = true
         if moved { e.lines[i].punch.early = 0 }
     }
 }
