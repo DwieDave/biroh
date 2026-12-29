@@ -618,3 +618,105 @@ test "a relay is reached through the proxy that the environment names" {
         }
     } }
 }
+
+/// A router on this machine with PCP alone. It leads to the port it is asked for, at 127.0.0.1.
+priv linear struct Gate { search: std.os.Fd, service: std.os.Fd, heard: Vec<str> }
+
+priv fn gate() -> Gate needs { std.sys.Net } fails { std.sys.IoError } {
+    let search = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move search)
+    std.sys.Net.set_nonblocking(search, true)?
+    let service = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move service)
+    std.sys.Net.set_nonblocking(service, true)?
+    Gate { search: move search, service: move service, heard: [] }
+}
+
+/// Answers what is there.
+priv fn Gate.work(mut g: Gate) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    if (try std.sys.Net.recv_from(g.search, mut b, 4_096)) is .Ok(from) {
+        g.heard.push("search")
+        let text = "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://127.0.0.1:9/\r\n\r\n"
+        let _ = std.sys.Net.send_to(g.search, from.addr, std.bytes.of_str(text)) ?? 0
+    }
+    b.clear()
+    if (try std.sys.Net.recv_from(g.service, mut b, 4_096)) is .Ok(from) {
+        let all: Vec<u8> = b.view_of().to_vec()
+        g.heard.push("${std.bytes.load_u16_be(all, 40)} for ${std.bytes.load_u32_be(all, 4)}")
+        all[1] = 0x81
+        for k in 8..24u64 { all[k] = 0 }
+        for (k, x) in [(42u64, all[40]), (43, all[41]), (56, 127u8), (59, 1)] { all[k] = x }
+        let _ = std.sys.Net.send_to(g.service, from.addr, all) ?? 0
+    }
+}
+
+priv fn Gate.shut(move g: Gate) needs { std.sys.Net } {
+    let Gate { search, service, .. } = move g
+    std.sys.Net.close_quiet(move search)
+    std.sys.Net.close_quiet(move service)
+}
+
+/// Lets `e` find the gate and use it. What went wrong.
+priv fn uses_gate(mut e: End, mut g: Gate) -> str needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError } {
+    let mine = e.socks[0].near.port()
+    let at = std.sys.SocketAddr.localhost(mine)
+    let count: u64 = 0
+    e.port_rules = .Some(iroh.portmap.Rules { search: std.sys.SocketAddr.localhost(std.sys.Net.local_port(g.search)?), service: std.sys.Net.local_port(g.service)?, loopback: true })
+    if e.address().direct.contains(at) { return "there before" }
+    let told = false
+    for _ in 0..2_000 {
+        match move end_turn(mut e, 0, [], mut count) {
+            .Done(x) => told = told || x is .Some(.Address(a)) && a.direct.contains(at),
+            .Wait { poller, .. } => poller_release(move poller),
+            .LookUp { .. } => {},
+            .Pause => {},
+        }
+        g.work()
+        if e.mapped() is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    if e.mapped() != .Some(at) || !e.address().direct.contains(at) { return "no port" }
+    if e.report().mapped != .Some(at) { return "not reported" }
+    if !told { return "nobody was told" }
+    if g.heard.len() != 2 || g.heard[0] != "search" || g.heard[1] != "$mine for 3600" { return "${g.heard}" }
+    // On another network nothing of it counts, and the search begins anew.
+    e.network_changed()
+    if e.mapped() is .Some(_) || e.address().direct.contains(at) { return "still there" }
+    ""
+}
+
+test "the router's port counts as an address of ours while we have it, and is given back at the end" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let g = gate()?
+        errdefer g.shut()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)], watch_network: false }, 1)?
+        // Nobody asks a router unless the app wants it.
+        let unasked = e.port_rules.is_none()
+        let wrong = try uses_gate(mut e, mut g)
+        end_close(move e, std.sys.Clock.now())
+        for _ in 0..2_000 {
+            g.work()
+            if g.heard[g.heard.len() - 1].ends_with(" for 0") { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let last = g.heard[g.heard.len() - 1].clone()
+        g.shut()
+        let said = match wrong { .Ok(text) => text.clone(), .Err(x) => "${x.kind}" }
+        assert unasked && said == "" && last.ends_with(" for 0")
+    } }
+}
+
+test "an app that wants a port of the router's gets the search of the local network" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        // It is closed before its first round, so nothing is sent.
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], port_mapping: true }, 1)?
+        let there: Option<std.sys.SocketAddr> = if e.port_rules is .Some(r) && !r.loopback && r.service == 5351 { .Some(r.search) } else { .None }
+        end_close(move e, std.sys.Clock.now())
+        assert there == .Some(std.sys.SocketAddr.parse("239.255.255.250:1900")?)
+    }
+}

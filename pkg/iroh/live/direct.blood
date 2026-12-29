@@ -153,6 +153,7 @@ fn all_addrs(e: End) -> Vec<std.sys.SocketAddr> needs { std.sys.Net } {
     if e.socks.is_empty_linear() { return [] }
     let addrs = e.external.clone()
     for s in e.socks.view_linear() { if s.seen is .Some(a) && !addrs.contains(a) { addrs.push(a) } }
+    if e.mapped() is .Some(a) && !addrs.contains(a) { addrs.push(a) }
     let local = local_addrs(e)
     for a in local { if !addrs.contains(a) && !is_loopback(a) { addrs.push(a) } }
     // To a socket that is only there it always leads. Else it is worth telling only where nothing else is, as in iroh.

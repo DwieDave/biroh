@@ -172,6 +172,9 @@ linear struct End {
     calls: u64 = 0,
     called: u64 = 0,
     watch: Watch,
+    /// Set if the app wants a port of the router's, and who gets it.
+    port_rules: Option<iroh.portmap.Rules>,
+    mapper: Vec<iroh.portmap.Mapper>,
     resets: bquic.Resets,
     events: Vec<iroh.Event>,
     /// Room for packets, kept while there is much to do. One or none.
@@ -296,7 +299,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0),
+        raw, external, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: our_v6() }, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks,
         ours, survey: Survey {}, trusted: move trusted, lookup: config.lookup.clone(), told: Told { due: if config.lookup is .Some(l) && l.publish { 0 } else { NEVER } }, seeks: [], questions: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
@@ -970,6 +973,7 @@ priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mu
 /// Does what is due, and sends what there is to send.
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     e.watch_tick(now)
+    e.map_tick(now)
     e.survey_tick(now)
     e.tell_tick(now)
     e.seek_tick(mut poller, now)
@@ -1112,6 +1116,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for d in e.dials { next = std.num.min(next, d.until) }
     for l in e.lost { next = std.num.min(next, l.at) }
     next = std.num.min(next, e.watch.at)
+    for m in e.mapper.view_linear() { next = std.num.min(next, m.due(now)) }
     next = std.num.min(next, e.lookup_due())
     if e.ours.len() > 1 { next = std.num.min(next, e.survey.due) }
     if next > now { next - now } else { 0 }
@@ -1285,12 +1290,13 @@ priv fn hang_up_all(move links: Vec<Link>, mut poller: std.sys.Poller) needs { b
 priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock } {
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
-    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, questions, trusted, .. } = move e
+    let End { key, tls, poller, waker, socks, links, gone, lines, leaving, owns, questions, trusted, mapper, .. } = move e
     key.wipe()
     tls.close()
     distrust(move trusted)
     // The ports first: whoever closes to bind anew wants the same ones, and need not wait for a relay.
     drop_socks(move socks)
+    std.Vec.drain_with(move mapper) { move m => m.close() }
     std.Vec.drain_with(move questions) { move q =>
         let Question { fd, .. } = move q
         std.sys.Net.close_quiet(move fd)
@@ -1362,6 +1368,7 @@ priv fn State.read(mut s: State, stream: iroh.Stream, mut into: std.bytes.Bytes,
 fn End.network_changed(mut e: End) needs { bquic.native.Native, std.sys.Net } {
     e.counts.network_changes += 1
     e.watch.v6 = our_v6()
+    for k in 0..e.mapper.len_linear() { e.mapper[k].start_over() }
     e.ask_anew()
     e.retell()
     for k in 0..e.owns.len_linear() { e.owns[k].stale = true }
