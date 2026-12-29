@@ -365,7 +365,14 @@ test "a relay lets go of clients that do not log in or fell silent" {
         Warp.skip(11)
         assert until(mut relay, mut all) { _, all => all[2].over }?
         assert !all[0].over
+        // A client may ask after 15 seconds itself, and then the relay need not.
         Warp.skip(5)
+        for _ in 0..20 {
+            relay.step(1)?
+            for i in 0..2 { all[i].turn(true) }
+        }
+        assert all[0].heard.is_empty() && all[1].heard.is_empty()
+        Warp.skip(4)
         assert until(mut relay, mut all) { _, all => !all[0].heard.is_empty() && !all[1].heard.is_empty() }?
         assert all[0].news() == [iroh.RelayFrame.Ping([0; 8])] && all[1].news() == [iroh.RelayFrame.Ping([0; 8])]
         // One answers.
@@ -374,7 +381,7 @@ test "a relay lets go of clients that do not log in or fell silent" {
         all[0].put(pong)?
         all[0].mark()
         assert until(mut relay, mut all) { _, all => all[0].owed == 0 }?
-        Warp.skip(14)
+        Warp.skip(10)
         assert until(mut relay, mut all) { _, all => all[1].over }?
         assert !all[0].over && all[1].over
     } }
@@ -1097,7 +1104,7 @@ test "a client over its rate costs an idle relay nothing, and does not count as 
             relay.step(100)?
         }
         assert relay.guests[k].heard == heard && !relay.guests[k].wants_room
-        // It would be let go after 30 seconds, and asked after 15. The other one says something.
+        // It would be let go after 30 seconds, and asked after 20. The other one says something.
         for _ in 0..2 {
             Warp.skip(14)
             all[1].mark()

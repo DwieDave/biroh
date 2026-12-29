@@ -6,8 +6,8 @@ namespace iroh.live
 priv const PROVE_NS: u64 = 10 * SECOND
 /// How long a client that was turned away has to read why.
 priv const LEAVE_NS: u64 = 2 * SECOND
-/// A client that says nothing for this long is asked whether it is there.
-const ASK_NS: u64 = 15 * SECOND
+/// A client that says nothing for this long is asked whether it is there. Clients ask after 15 seconds, so that rarely both do.
+const ASK_NS: u64 = 20 * SECOND
 /// And let go when it stays silent up to here.
 const LOST_NS: u64 = 30 * SECOND
 /// How often a client over its rate gets some of it back, as in iroh. And at least so long between two looks at who may speak again.
