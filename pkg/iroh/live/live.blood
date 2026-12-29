@@ -993,7 +993,8 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
         e.take_own(mut count, now)
         e.more = true
     }
-    plug(mut e, mut poller, now)
+    // It takes longer than the rest of a turn, and the app waits for its connection. The next turn is soon enough.
+    if !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }
     // What the lines just queued for the relays.
     for k in 0..e.links.len_linear() { link_flush(mut e.links[k], mut poller) ?? () }
 }
