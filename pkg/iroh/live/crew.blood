@@ -96,6 +96,9 @@ linear struct Worker {
     /// How many it has sent for others in this round.
     helped: u64,
     pauses: Pauses = Pauses {},
+    /// The relay's numbers, and what it has counted and not put there yet.
+    numbers: Meter,
+    tally: RelayCounts = RelayCounts {},
 }
 
 /// Serves with `threads` threads beside this one, 64 at most, until its task scope is cancelled. Then all of them have ended, and
@@ -116,11 +119,11 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
         std.sys.Poll.close(mut poller) ?? ()
     }
     let h = Hall.new(threads, s.queue, s.max_clients)?
-    defer h.close()
+    defer h.close(s.numbers)
     for k in 0..threads {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
-        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0 }))
+        crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0, numbers: s.meter() }))
         pollers.push_linear(std.sync.Mutex.new(move poller))
         match move made { .Ok(w) => h.wakers.push_linear(move w), .Err(e) => fail io(e) }
     }
@@ -163,12 +166,14 @@ priv fn RelayServer.hand_over(mut s: RelayServer, i: u64, h: Hall) needs { bquic
     g.due = std.u64.MAX
     g.wants_room = false
     // Before anybody can find it gone.
+    s.tally.came += 1
+    s.numbers.add(0, mut s.tally)
     if g.who is .Some(id) { Admission.came(id, g.n) }
     let sent = h.newcomers[seat.worker].try_send(move g)
     match move sent {
         .Ok(_) => h.wakers[seat.worker].wake(),
         // `run` ends.
-        .Err(.Full { item }) | .Err(.Closed { item }) => let_go(move item),
+        .Err(.Full { item }) | .Err(.Closed { item }) => let_go(move item, s.numbers),
     }
 }
 
@@ -190,9 +195,9 @@ fn Hall.new(threads: u64, queue: u64, max_clients: u64) -> Hall needs { std.sys.
 }
 
 /// Once nobody works any more.
-fn Hall.close(move h: Hall) needs { bquic.native.Native, std.sys.Net, Admission } {
+fn Hall.close(move h: Hall, m: Meter) needs { bquic.native.Native, std.sys.Net, Admission } {
     let Hall { rooms, desks, newcomers, wakers, why, .. } = move h
-    std.Vec.drain_with(move newcomers) { move c => std.sync.Channel.close_drain(move c) { move g => let_go(move g) } }
+    std.Vec.drain_with(move newcomers) { move c => std.sync.Channel.close_drain(move c) { move g => let_go(move g, m) } }
     std.Vec.drain_with(move wakers) { move w => w.release() }
     std.Vec.drain_with(move rooms) { move r => let _ = std.sync.Mutex.into_inner(move r) }
     std.Vec.drain_with(move desks) { move d => let _ = std.sync.Mutex.into_inner(move d) }
@@ -219,12 +224,12 @@ fn Hall.newest(h: Hall, id: [u8; 32]) -> Option<Seat> {
 }
 
 /// Lays a frame into a client's tray, unless too much waits there already or it has left.
-fn Hall.post(h: Hall, to: Seat, opcode: u8, payload: [u8]) { if h.lay(to, opcode, payload, false) { h.wakers[to.worker].wake() } }
+fn Hall.post(h: Hall, to: Seat, opcode: u8, payload: [u8]) { if h.lay(to, opcode, payload, false) == .Some(true) { h.wakers[to.worker].wake() } }
 
-/// The same. True: its worker sleeps, and whoever asked has to wake it, or with `held` to send the frame.
-priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> bool {
+/// The same. `Some(true)`: its worker sleeps, and whoever asked has to wake it, or with `held` to send the frame. None: it is not there.
+priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> Option<bool> {
     h.desks[to.worker].with { mut d =>
-        let first = false
+        let (first, lies) = (false, false)
         if d.trays.index_of_opt(to.n) is .Some(k) {
             let late = d.waiting < LATE_IN_ALL * h.queue
             let more: u64 = 0
@@ -232,6 +237,7 @@ priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> bo
                 let had = t.waiting()
                 if had + payload.len() <= if late && !t.full { LATE * h.queue } else { h.queue } {
                     http.ws_encode_frame_into(mut t.tx, true, opcode, payload, .None)
+                    lies = true
                     more = t.waiting() - had
                     first = !t.fresh
                     t.fresh = true
@@ -240,7 +246,8 @@ priv fn Hall.lay(h: Hall, to: Seat, opcode: u8, payload: [u8], held: bool) -> bo
             d.waiting += more
         }
         if first { d.fresh.push(to.n) }
-        if held { first && d.asleep } else { first && std.mem.replace(mut d.asleep, false) }
+        if !lies { return .None }
+        .Some(if held { first && d.asleep } else { first && std.mem.replace(mut d.asleep, false) })
     }
 }
 
@@ -326,8 +333,9 @@ priv fn Hall.pass_on(h: Hall, left: Vec<Seat>, id: [u8; 32], told: Set<Seat>) {
 }
 
 fn Worker.close(move w: Worker) needs { bquic.native.Native, std.sys.Net, Admission } {
-    let Worker { guests, .. } = move w
-    std.Vec.drain_with(move guests) { move g => let_go(move g) }
+    let Worker { guests, numbers, .. } = move w
+    std.Vec.drain_with(move guests) { move g => let_go(move g, numbers) }
+    numbers.close()
 }
 
 priv fn work_shift(mut poller: std.sys.Poller, crew: Vec<std.sync.Mutex<Worker>>, k: u64, h: Hall) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, Admission } {
@@ -384,6 +392,7 @@ fn Worker.go_round(mut w: Worker, mut poller: std.sys.Poller, crew: Vec<std.sync
         w.tick = now + SECOND
         w.look_after(now, mut poller, h)
     }
+    w.numbers.add(w.k + 1, mut w.tally)
     w.flush(mut busy, mut poller, h)
 }
 
@@ -441,7 +450,7 @@ priv fn Worker.part(mut w: Worker, i: u64, mut poller: std.sys.Poller, h: Hall) 
     let (seat, id) = (w.seat(i), w.guests[i].id)
     let told = std.mem.replace(mut w.guests[i].seats, Set.new())
     let g = lift(mut poller, mut w.guests, mut w.at, i) catch { std.NotFound {} => { return } }
-    let_go(move g)
+    let_go(move g, w.numbers)
     h.leave(id, seat, told)
 }
 
@@ -468,10 +477,14 @@ priv fn Worker.hear(mut w: Worker, i: u64, now: u64, mut poller: std.sys.Poller,
     let (came, over) = w.guests[i].take_in()
     if came > 0 { w.guests[i].heard = now }
     let more = w.guests[i].rx.len() - had
-    if over || (try w.obey(i, h)) is .Err(_) { w.part(i, mut poller, h) } else if w.guests[i].toll.pay(more, now) && w.guests[i].pause(mut w.pauses, mut poller) {
-        let message = std.bytes.Bytes.new()
-        iroh.push_rate_limited(mut message)
-        h.post(w.seat(i), http.WS_OPCODE_BINARY, message.view_of())
+    if over || (try w.obey(i, h)) is .Err(_) { w.part(i, mut poller, h) } else if w.guests[i].toll.pay(more, now) {
+        w.tally.slowed_bytes += more
+        if w.guests[i].pause(mut w.pauses, mut poller) {
+            w.tally.slowed += 1
+            let message = std.bytes.Bytes.new()
+            iroh.push_rate_limited(mut message)
+            h.post(w.seat(i), http.WS_OPCODE_BINARY, message.view_of())
+        }
     }
 }
 
@@ -492,13 +505,22 @@ priv fn Worker.obey(mut w: Worker, i: u64, h: Hall) fails { Over } {
 priv fn Worker.take_message(mut w: Worker, i: u64, move message: Vec<u8>, h: Hall) fails { Over } {
     match iroh.ClientFrame.decode(message) catch { std.Malformed { .. } => fail Over {} } {
         .Packets { to } => {
-            let .Some(peer) = h.newest(to) else { return }
+            w.tally.packets += 1
+            w.tally.bytes += message.len()
+            let .Some(peer) = h.newest(to) else {
+                w.tally.for_nobody += 1
+                return
+            }
             iroh.forward(mut message, w.guests[i].id)
             let alone = !w.said && w.helped < HELP && message.len() <= SMALL
             w.said = true
             // It is not the only one, so its worker is worth waking.
             if std.mem.replace(mut w.held, .None) is .Some(seat) { h.wakers[seat.worker].wake() }
-            if h.lay(peer, http.WS_OPCODE_BINARY, message, alone) { if alone { w.held = .Some(peer) } else { h.wakers[peer.worker].wake() } }
+            match h.lay(peer, http.WS_OPCODE_BINARY, message, alone) {
+                .Some(true) => { if alone { w.held = .Some(peer) } else { h.wakers[peer.worker].wake() } },
+                .Some(false) => {},
+                .None => { w.tally.too_many += 1 },
+            }
             let _ = w.guests[i].seats.insert(peer)
         },
         .Ping(ping) => {
