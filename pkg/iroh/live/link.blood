@@ -9,8 +9,8 @@ priv const LOGIN_NS: u64 = 10 * SECOND
 priv const NEXT_NS: u64 = 2 * SECOND
 /// The relay pings every 15 seconds; this long without a word means it is gone.
 priv const QUIET_NS: u64 = 45 * SECOND
-/// Another endpoint with our key wants the relay as well. Each time it takes our place we wait twice as long, up
-/// to 64 seconds, and start over once we were there undisturbed for longer than that.
+/// Another endpoint with our key wants the relay as well, and the relay hangs up on whoever came first. Each time we wait twice as long,
+/// up to 64 seconds, and start over once we were there undisturbed for longer than that.
 priv const CALM_NS: u64 = 120 * SECOND
 /// So long a relay has to keep us before the pauses between dials start over: as long as the longest of them.
 priv const STEADY_NS: u64 = 30 * SECOND
@@ -75,7 +75,9 @@ priv linear struct Link {
     fails: u64,
     /// Why it failed last, until it is up again.
     why: str,
-    /// How often another endpoint with our key took our place, and since when we have it.
+    /// Another endpoint with our key came later, and gets our packets until it leaves.
+    replaced: bool,
+    /// How often the relay hung up on us for that, and since when we are there.
     ousted: u64,
     since: u64,
     /// Which address this try is for, and all there are.
@@ -109,7 +111,7 @@ priv fn link_new(relay: iroh.Relay) -> Link fails { iroh.Error } {
     Link {
         raw: 1, needed: 0, text: url.canonical(), url: move url, proxy: relay.proxy.clone(), token: relay.token.clone(), ca_sha256: relay.ca_sha256, is_old: relay.is_old, version: 3, older: false, fd: .None, ws: http.WsClient.closed(),
         wire: Vec.new_linear(), sealed: std.bytes.Bytes.new(), sealed_at: 0,
-        stage: .Waiting, due: 0, heard: 0, doubt: .None, fails: 0, why: "", ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
+        stage: .Waiting, due: 0, heard: 0, doubt: .None, fails: 0, why: "", replaced: false, ousted: 0, since: 0, turn: 0, homes: [], pausing: false, asked: false, named: false, ready: false, wants_room: false, masks: [],
         is_page: false, head_only: false, request: std.bytes.Bytes.new(), asked_at: 0, got: std.bytes.Bytes.new(),
     }
 }
@@ -304,7 +306,7 @@ priv fn link_step(mut l: Link, mut poller: std.sys.Poller, key: iroh.SecretKey, 
         // 1, 2, 4, 8, 16, then 30 seconds.
         l.due = now + (if l.fails < 5 { SECOND << l.fails } else { 30 * SECOND })
         l.fails += 1
-        if broken.why == iroh.OUSTED {
+        if std.mem.replace(mut l.replaced, false) {
             if now >= l.since + CALM_NS { l.ousted = 0 }
             l.due = now + (SECOND << std.num.min(l.ousted, 6))
             l.ousted += 1
@@ -544,7 +546,8 @@ fn Link.take(mut l: Link, move message: Vec<u8>, key: iroh.SecretKey, mut notes:
         .Ping(ping) => iroh.push_pong(mut answer, ping),
         // Only `make_sure` asks for one.
         .Pong(_) => l.doubt = .None,
-        .Replaced => fail Broken { why: iroh.OUSTED.clone() },
+        .Replaced => l.replaced = true,
+        .Healthy => l.replaced = false,
         // The relay hangs up when it restarts, and we dial again then.
         .Restarting { .. } | .Gone(_) | .RateLimited | .Other => (),
     }

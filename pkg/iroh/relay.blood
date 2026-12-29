@@ -93,9 +93,11 @@ pub enum RelayFrame {
     Restarting { wait_ms: u32, try_ms: u32 },
     /// Another connection took over our id: this one gets nothing any more.
     Replaced,
+    /// That one has left, and we get our packets again.
+    Healthy,
     /// Packets were dropped because we send too fast.
     RateLimited,
-    /// Healthy again, or something newer than this code. Ignore it.
+    /// Something newer than this code. Ignore it.
     Other,
 }
 
@@ -130,7 +132,7 @@ pub fn RelayFrame.decode(message: [u8]) -> RelayFrame fails { std.Malformed } {
         },
         13 => {
             if body.len() == 0 { fail bad }
-            if body[0] == 1 { .Replaced } else if body[0] == 2 { .RateLimited } else { .Other }
+            if body[0] == 0 { .Healthy } else if body[0] == 1 { .Replaced } else if body[0] == 2 { .RateLimited } else { .Other }
         },
         _ => .Other,
     }

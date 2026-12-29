@@ -879,21 +879,33 @@ test "who asks for new keys again and again has to go, logged in or not" {
     }
 }
 
-/// Has the relay and these endpoints work, a second of the test's clock each time, and counts how often each
-/// heard that another has its key.
-priv fn ousted(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64) -> Vec<u64>
+/// What an endpoint heard of another with its key: that its packets go there, that they are its own again, and that the relay is gone.
+@derive(Copy, Eq, Show)
+priv struct Twin { lost: u64 = 0, back: u64 = 0, failed: u64 = 0 }
+
+/// Has the relay and these endpoints work, a second of the test's clock each time, and counts what each hears. With `strict` it is a relay
+/// that hangs up on the earlier of two.
+priv fn twins(mut relay: RelayServer, ends: Vec<iroh.Binding>, seconds: u64, strict: bool = false) -> Vec<Twin>
     needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, Warp, iroh.Endpoint } fails { iroh.Error }
 {
-    let times: Vec<u64> = []
-    for _ in ends { times.push(0) }
+    let all: Vec<Twin> = []
+    for _ in ends { all.push(Twin {}) }
     for _ in 0..seconds {
         Warp.skip(1)
         for _ in 0..4 {
             relay.step(0)?
-            for i in 0..ends.len() { if iroh.Endpoint.next(ends[i], 1)? is .Some(.RelayFailed { why, .. }) && why == iroh.OUSTED { times[i] += 1 } }
+            for i in 0..ends.len() {
+                match iroh.Endpoint.next(ends[i], 1)? {
+                    .Some(.SameKey { ours }) => if ours { all[i].back += 1 } else { all[i].lost += 1 },
+                    .Some(.RelayFailed { .. }) => all[i].failed += 1,
+                    _ => (),
+                }
+            }
+            let at = relay.who.get_cloned(key_of(id_of(0x33).to_bytes())) ?? []
+            if strict && at.len() > 1 { relay.disconnect(id_of(0x33), .Some(at[0])) }
         }
     }
-    times
+    all
 }
 
 /// Whether `clients` with the key of `at` get in. The test's clock runs ahead of the machine, and a login takes real time.
@@ -908,8 +920,17 @@ priv fn gets_in(mut relay: RelayServer, at: iroh.Binding, clients: u64) -> bool
     false
 }
 
-test "two endpoints with one key take turns at the relay ever more slowly, and one that comes back is not taken for two" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
+priv fn look_out(mut relay: RelayServer, at: iroh.Binding, mut heard: Twin)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, Admission, iroh.Endpoint } fails { iroh.Error }
+{
+    for _ in 0..5 {
+        relay.step(1)?
+        if iroh.Endpoint.next(at, 1)? is .Some(.SameKey { ours }) { if ours { heard.back += 1 } else { heard.lost += 1 } }
+    }
+}
+
+test "of two endpoints with one key both stay at the relay, the later one gets what comes, and each hears once what changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x19)], .None) } {
         provide { WarpClock } {
             provide { Live } {
                 let relay = RelayServer.bind(plain())?
@@ -920,18 +941,80 @@ test "two endpoints with one key take turns at the relay ever more slowly, and o
                 let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }), listen: [std.sys.SocketAddr.localhost(0)] }
                 let a = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(a) ?? ()
-                assert ousted(mut relay, [a], 3)? == [0]
+                assert twins(mut relay, [a], 3)? == [Twin {}]
                 assert gets_in(mut relay, a, 2)?
                 assert until(mut relay, mut old) { _, old => old[0].heard.contains(iroh.RelayFrame.Replaced) }?
-                // The relay lets go of both. Ours is back a second later.
+                // The relay lets go of both. Ours is back a second later, and is not taken for two.
                 relay.disconnect(id_of(0x33))
-                assert ousted(mut relay, [a], 5)? == [0]
+                assert twins(mut relay, [a], 5)? == [Twin { failed: 1 }]
+                assert gets_in(mut relay, a, 1)?
+                let b = bind_as(0x33, config)?
+                assert twins(mut relay, [a, b], 150)? == [Twin { lost: 1 }, Twin {}]
+                assert inside(relay, 0x33) == 2
+                iroh.Endpoint.close(b)?
+                assert twins(mut relay, [a], 60)? == [Twin { back: 1 }]
+                assert inside(relay, 0x33) == 1
+                // One that comes and goes all the time does not set the pace.
+                let start = std.sys.Clock.now()
+                let heard = Twin {}
+                for _ in 0..20 {
+                    let one = guests(mut relay, [0x33], .None)?
+                    let looked = try look_out(mut relay, a, mut heard)
+                    raw_close_all(move one)
+                    looked?
+                    look_out(mut relay, a, mut heard)?
+                }
+                assert heard.lost > 0 && heard.lost + heard.back <= 2 + (std.sys.Clock.now() - start) / SECOND
+            }
+        }
+    }
+}
+
+/// Two of ours with one key at iroh's relay. True when each time only the one whose turn it is talks to iroh, and the first one hears of it.
+priv fn twins_at_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+    let child = spawn(peer_path()?, ["serve", "--relay"])?
+    defer child.abort()
+    let seen = std.bytes.Bytes.new()
+    let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?) catch { _ => fail Missing { what: "an id", instead: seen.to_str()? } }
+    let url = said(mut child, mut seen, "relay")?
+    let to = iroh.EndpointAddr { id, relay: .Some(url.clone()) }
+    let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url }) }
+    provide { Live } {
+        let a = bind_as(0x33, config)?
+        let _ = wait_for(a, { e => e is .Address(x) && x.relay != .None })?
+        let b = bind_as(0x33, config)?
+        assert both(a, b, 10_000, { at, e => at == a && (e is .SameKey { .. } || e is .RelayFailed { .. }) })? is .Some(.SameKey { ours: false })
+        let late = iroh.Endpoint.connect(b, to, NET)?
+        assert wait_for(b, { e => e.is_of(late) })? is .Connected { .. } && echo(b, late, "hello")? == "hello"
+        iroh.Endpoint.close(b)?
+        assert wait_for(a, { e => e is .SameKey { .. } || e is .RelayFailed { .. } })? is .SameKey { ours: true }
+        let early = iroh.Endpoint.connect(a, to, NET)?
+        assert wait_for(a, { e => e.is_of(early) })? is .Connected { .. } && echo(a, early, "hello")? == "hello"
+        iroh.Endpoint.close(a)?
+    }
+    true
+}
+
+@tag("iroh")
+test "of two endpoints with one key at iroh's relay the later one is reached, and then the earlier one again" {
+    provide { std.sys.Host, bquic.native.Native } { assert (try { if twins_at_iroh()? { "" } else { "no" } } catch { Missing { what, instead } => "no $what, but: $instead", _ => ? }) == "" }
+}
+
+test "a relay that hangs up on the earlier of two endpoints with one key is dialled ever more slowly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33)], .None) } {
+        provide { WarpClock } {
+            provide { Live } {
+                let relay = RelayServer.bind(plain())?
+                defer relay.close()
+                let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url_of(relay) }), listen: [std.sys.SocketAddr.localhost(0)] }
+                let a = bind_as(0x33, config)?
+                defer iroh.Endpoint.close(a) ?? ()
                 assert gets_in(mut relay, a, 1)?
                 let b = bind_as(0x33, config)?
                 defer iroh.Endpoint.close(b) ?? ()
                 // Waits of 1, 2, 4, 8, 16 and 32 seconds for each.
-                let times = ousted(mut relay, [a, b], 150)?
-                assert times[0] + times[1] >= 6 && times[0] + times[1] <= 13
+                let all = twins(mut relay, [a, b], 150, true)?
+                assert all[0].failed + all[1].failed >= 6 && all[0].failed + all[1].failed <= 13
             }
         }
     }

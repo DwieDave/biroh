@@ -291,6 +291,34 @@ priv fn named_soon(mut e: End) -> str needs { bquic.native.Native, std.sys.Net }
     "fine"
 }
 
+/// When the app hears that another endpoint has our key, by made-up time: at once, and then not before a second has passed.
+priv fn hears_of_twin(mut e: End) -> Vec<(bool, u64)> needs { bquic.native.Native } {
+    let now = 100 * SECOND
+    let told: Vec<(bool, u64)> = []
+    e.links[0].stage = .Ready
+    for at in [now, now + SECOND / 4, now + SECOND / 2] {
+        e.links[0].replaced = !e.links[0].replaced
+        e.links[0].heard = at
+        e.tell_twin(at)
+        told.push((e.twin.replaced, e.idle_ns(10 * SECOND, at)))
+    }
+    e.links[0].stage = .Waiting
+    told
+}
+
+test "what changes at the relay with another endpoint of our key wakes the app in time" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = with_relays([1])?
+        e.watch.at = NEVER
+        e.survey.portal.due = NEVER
+        let told = hears_of_twin(mut e)
+        let events = e.events.filter({ x => x is .SameKey { .. } }).len()
+        end_close(move e, std.sys.Clock.now())
+        // The second change is over before it may be told. The third one is what the app knows already.
+        assert told == [(true, 10 * SECOND), (true, 3 * SECOND / 4), (true, 10 * SECOND)] && events == 1
+    }
+}
+
 test "a relay that is named while we have none is dialled at once, and measured at once beside ours" {
     provide { std.sys.Host, bquic.native.Native } {
         let e = with_relays([1])?

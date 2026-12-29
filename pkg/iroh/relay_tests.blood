@@ -47,7 +47,7 @@ test "frames from the relay decode as iroh encodes them" {
     assert RelayFrame.decode(unhex("0c0000000a00000014"))? == RelayFrame.Restarting { wait_ms: 10, try_ms: 20 }
     assert RelayFrame.decode(unhex("0d01"))? == RelayFrame.Replaced
     assert RelayFrame.decode(unhex("0d02"))? == RelayFrame.RateLimited
-    assert RelayFrame.decode(unhex("0d00"))? == RelayFrame.Other
+    assert RelayFrame.decode(unhex("0d00"))? == RelayFrame.Healthy
     let one = unhex("06${KEY_42}03$HELLO")
     assert RelayFrame.decode(one)? == RelayFrame.Packets { from: id, ecn: 3, segment: 0, at: 34 }
     assert std.text.from_utf8_slice(one[34..one.len()])? == "Hello World!"

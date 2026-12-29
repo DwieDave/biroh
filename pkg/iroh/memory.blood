@@ -1,5 +1,5 @@
 /// `Endpoint.Test`: every binding made under one `provide` shares a network in memory. No sockets,
-/// no time and no cryptography: ids are taken from the keys and believed.
+/// no time and no cryptography: ids are taken from the keys and believed. Nobody hears `SameKey` here.
 namespace iroh
 
 /// Bytes one direction of a stream holds before a write is cut short.

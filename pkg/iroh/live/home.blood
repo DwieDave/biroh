@@ -271,6 +271,27 @@ priv fn End.settle_at(mut e: End, i: u64, now: u64) needs { bquic.native.Native,
     }
 }
 
+/// What the app knows of `Link.replaced` at our relay, and when it may hear of it again.
+@derive(Copy)
+struct TwinNews { replaced: bool = false, due: u64 = 0 }
+
+/// Whether another endpoint with our key gets our packets at our relay, if the app has not heard that yet.
+priv fn End.twin_news(e: End) -> Option<bool> {
+    let .Some(k) = e.link(e.home) else { return .None }
+    if e.links.view_linear()[k].stage != .Ready || e.links.view_linear()[k].replaced == e.twin.replaced { .None } else { .Some(!e.twin.replaced) }
+}
+
+fn End.twin_due(e: End) -> u64 { if e.twin_news() is .Some(_) { e.twin.due } else { NEVER } }
+
+/// Tells the app, once a second at most, however fast another one comes and goes.
+fn End.tell_twin(mut e: End, now: u64) {
+    if now < e.twin.due { return }
+    if e.twin_news() is .Some(replaced) {
+        e.twin = TwinNews { replaced, due: now + SECOND }
+        e.events.push(.SameKey { ours: !replaced })
+    }
+}
+
 /// Where in `ours` the relay with this URL is, written as `RelayUrl.canonical` does.
 priv fn End.place_of(e: End, text: str) -> Option<u64> { e.ours.find_index({ r => (try iroh.RelayUrl.parse(r.url)) is .Ok(u) && u.canonical() == text }) }
 

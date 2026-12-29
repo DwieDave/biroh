@@ -369,6 +369,9 @@ pub enum Event {
     /// wants to say that in words of their own: all that fails before the proxy opened the tunnel, from looking up its name to
     /// its answer. What the proxy itself said has gone through `tidy`.
     RelayFailed { why: str, proxy: Option<TunnelError> },
+    /// Another endpoint with our key is at our relay as well, came later and gets our packets now (`ours` false), or has left and we get them again.
+    /// Comes once each time, and at most once a second.
+    SameKey { ours: bool },
     /// The lookup server did not take our address, so nobody finds us by our id. It is tried again; this comes once until
     /// it works.
     LookupFailed { why: str },
@@ -396,7 +399,7 @@ pub fn Event.is_of(e: Event, conn: Conn) -> bool {
     match e {
         .Connected { conn: c, .. } | .Closed { conn: c, .. } | .Moved { conn: c, .. } | .Datagram { conn: c } | .DatagramWritable { conn: c } | .StreamsAvailable { conn: c, .. } | .Early { conn: c, .. } | .EarlyOver { conn: c, .. } => c == conn,
         .Opened { stream } | .OpenedOneWay { stream } | .Readable { stream } | .Writable { stream } | .Delivered { stream, .. } => stream.conn == conn,
-        .Address(_) | .RelayFailed { .. } | .LookupFailed { .. } | .LookUp { .. } | .Knocking { .. } | .Seek { .. } => false,
+        .Address(_) | .RelayFailed { .. } | .SameKey { .. } | .LookupFailed { .. } | .LookUp { .. } | .Knocking { .. } | .Seek { .. } => false,
     }
 }
 
@@ -438,10 +441,6 @@ pub fn tidy(text: str) -> str {
     for c in text[0..text.floor_char_boundary(std.num.min(text.len(), 256))].chars() { if c >= 0x20 && !(c >= 0x7f && c < 0xa0) { std.text.push_char(mut out, c) } }
     out
 }
-
-/// `RelayFailed.why` when somebody logged in at the relay with our key after us, and gets our packets now. An
-/// endpoint that comes back by itself never says so of its own older connection.
-pub const OUSTED: str = "another endpoint with our id took over at the relay"
 
 /// In a poller from `Endpoint.lend`: the token of what wakes it from outside. Smaller ones are the endpoint's own, and
 /// larger ones, below `OURS`, are for the app's sockets.
