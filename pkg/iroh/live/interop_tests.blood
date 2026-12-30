@@ -512,6 +512,7 @@ test "iroh gets the key we export, and as many streams as we allow at the moment
     provide { std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
 }
 
+@tag("iroh")
 test "over TLS iroh's relay takes our proof with the first request, and ours takes iroh's" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([id_of(0x42), id_of(0x19)], .None) } {
         let host = spawn(peer_path()?, ["serve", "--relay", "--tls"])?
