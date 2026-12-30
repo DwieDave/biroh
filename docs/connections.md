@@ -30,8 +30,8 @@ An endpoint's id is its public key. biroh generates, parses and stores keys and 
 
 A connection has several paths at once, as in iroh. Both ends exchange their addresses and look for a direct path, the fastest one carries the data, and the relay stays open behind it. Streams carry on, and `Event.Moved` tells you. What the peer sends over the new path can come before it: the order of `Event.Opened` and `Event.Moved` is not promised, so don't throw other events away while you wait for one.
 
-- When the direct path dies, the relay takes over in well under a second if your app sends something and then waits. **An app that keeps sending finds out much later,** also after `network_changed`: in our simulated network the other side heard nothing for 2 seconds with a message every 5 ms, for 8 with one every 20 ms, and for 15 with one every 40 or 100 ms. A quiet connection asks after 5 seconds.
-- If messages arrive over the relay while your side still counts on the direct path and has nothing under way there, it asks that path at once, every 5 seconds at most. An app that sends all the time gets no help from this.
+- When the direct path dies, the relay takes over after about 0.4 seconds, however often your app sends, and after some 2 seconds if a round trip takes 300 ms. Those are the times of our simulated network. A quiet connection asks after 5 seconds. A peer with biroh 0.4.10 or older (bquic before 0.3.13) that keeps sending can go on into the dead path for up to 15 seconds.
+- If messages arrive over the relay while your side still counts on the direct path and has nothing under way there, it asks that path at once, every 5 seconds at most.
 - `paths` lists every path, with its round trip and what it carried and lost.
 - An endpoint that was dialled gives its addresses away only after you call `trust`, and until then sends nothing to an address that the caller merely names. iroh does both at once.
 - `add_address` names more addresses of a peer that you found out yourself, during a dial or later.

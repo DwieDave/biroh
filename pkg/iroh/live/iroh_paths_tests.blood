@@ -679,6 +679,35 @@ priv fn renamed_by_router() -> (u64, u64) needs { std.sys.Host, bquic.native.Nat
     fail std.NotFound {}
 }
 
+/// a loses IPv6, over which its direct path leads, and nobody hears of it. It sends a message every `every` ms. When the first one gets to b, in ms.
+priv fn heard_from_a_steady_sender(every: u64) -> Option<u64> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (old, new) = (Town.build(.Home, true, true), Town.build(.Home, true, false))
+    let s = Scene.new([old], [Town.build(.Street, true, true)])?
+    defer s.close()
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if s.direct(pair, 5_000)? is .None || s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
+    if iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && !(p.direct is .Some(a) && !a.is_v4()) }) { fail std.NotFound {} }
+    for x in houses_of(s.a)? { Town.move_in(x, [new]) }
+    let got = std.bytes.Bytes.new()
+    for k in 0..3_000 / s.tick {
+        if k * s.tick % every == 0 { let _ = iroh.Endpoint.send_datagram(pair.0, b"x", true)? }
+        let _ = s.step()?
+        if iroh.Endpoint.read_datagram(pair.1, mut got)? { return .Some(k * s.tick) }
+    }
+    .None
+}
+
+test "an app that keeps sending goes on over the relay soon after its direct path died, however often it sends" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        for every in [5u64, 20, 100] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let heard = heard_from_a_steady_sender(every)?
+                assert heard is .Some(ms) && ms <= 1_000
+            } } }
+        }
+    }
+}
+
 /// The direct path dies for good, 300 ms there and back, and both send once a second, b half a second after a. The longest time in ms, of 15 s, in which
 /// one of them hears nothing.
 priv fn silence_on_a_dead_path() -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
