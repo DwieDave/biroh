@@ -659,6 +659,35 @@ priv fn asked_for_paths(conn: iroh.Conn) -> u64 needs { iroh.Endpoint } fails { 
     n
 }
 
+/// a's router gives it another name, as after a pause, and nobody hears of it. Only b sends, every 5 ms, and what it sends to the old name is lost. After how
+/// many ms b's messages come to a over the relay, and after how many more b is on a direct path again.
+priv fn renamed_by_router() -> (u64, u64) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (old, new) = (Town.build(.Home, true, false), Town.build(.Home, true, false))
+    let s = Scene.new([old], [Town.build(.Street, true, false)])?
+    defer s.close()
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if s.direct(pair, 5_000)? is .None { fail std.NotFound {} }
+    // Until a owes b nothing, not even an acknowledgement. That would show b the new name.
+    for _ in 0..200u64 { let _ = s.step()? }
+    for x in houses_of(s.a)? { Town.move_in(x, [new]) }
+    let (got, relayed): (std.bytes.Bytes, Option<u64>) = (std.bytes.Bytes.new(), .None)
+    for k in 0..2_000u64 {
+        let _ = iroh.Endpoint.send_datagram(pair.1, b"x", true)?
+        let _ = s.step()?
+        if relayed is .Some(from) { if is_direct(pair.1)? { return (from, k * s.tick - from) } } else if iroh.Endpoint.read_datagram(pair.0, mut got)? { relayed = .Some(k * s.tick) }
+    }
+    fail std.NotFound {}
+}
+
+test "messages that suddenly come over the relay have the caller ask its direct path at once" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+            let (_, direct) = renamed_by_router()?
+            assert direct <= 100
+        } } }
+    }
+}
+
 test "a peer without room for one more path does not keep the caller awake" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {

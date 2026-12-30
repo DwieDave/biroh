@@ -82,6 +82,8 @@ priv struct Punch {
     waits: u64 = 0,
     /// Those of the line's `direct` that have not been tried since our network changed.
     untried: Vec<std.sys.SocketAddr> = [],
+    /// Not before then does what comes over the relay have us ask the direct path again.
+    asks: u64 = 0,
     /// How often there was no room for a path since then, or since the app named an address.
     full: u64 = 0,
 }
@@ -488,6 +490,16 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     for p in all {
         if best == .Some(p.id) || p.remote == relay { e.lines[i].quic.set_path_backup(p.id, p.remote == relay) ?? () } else if p.proven { e.lines[i].quic.close_path(p.id, bquic.PATH_NOT_WANTED, now) ?? () }
     }
+}
+
+/// How many packets of line `i` with something for the app came over the relay, if that is news: it has a direct path, so the peer seems to have
+/// none. Our router may have given us another name, and the peer learns of that only from a packet of ours.
+fn End.relayed_news(e: End, i: u64, now: u64) -> Option<u64> {
+    if !e.lines[i].up || e.lines[i].route == .Relayed || now < e.lines[i].punch.asks || !e.lines[i].quic.is_multipath() { return .None }
+    let relay = made_up(e.lines[i].raw)
+    let .Some(p) = e.lines[i].quic.paths().find({ p => p.remote == relay }) else { return .Some(0) }
+    let .Some(s) = e.lines[i].quic.path_stats(p.id) else { return .Some(0) }
+    .Some(s.frames_recv.datagram + s.frames_recv.stream)
 }
 
 /// Has every line with several paths look again: our addresses or our relay changed. Only when the machine `moved` to another network does a

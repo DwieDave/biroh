@@ -719,7 +719,12 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         let chosen = from == .None && (wide || e.lines[i].up) && e.has_choice(far)
         let doubted = from == .None && e.lines[i].punch.doubted.contains(far)
         let before = if elsewhere || wide || chosen || doubted { e.lines[i].quic.stats().pkt_recv } else { 0 }
+        let news: Option<u64> = if from == .None { .None } else { e.relayed_news(i, now) }
         let r = try e.lines[i].quic.read_packet(packet, a, b, now)
+        if news is .Some(n) && e.relayed_news(i, now) is .Some(m) && m > n {
+            e.lines[i].punch.asks = now + LEAST_NS
+            e.lines[i].quic.network_changed([], now) ?? ()
+        }
         if from == .None { e.counts.received_direct_bytes += packet.len() } else { e.counts.received_relay_bytes += packet.len() }
         if packet.len() > 1_000 { e.lines[i].bulk = true }
         // One answer for all that came: `step` gives it.
