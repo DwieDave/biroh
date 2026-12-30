@@ -12,6 +12,8 @@ priv const OFFERS: u64 = 5
 /// Rounds of probes to every address of the peer in one attempt.
 priv const ROUNDS: u64 = 5
 priv const ROUND_NS: u64 = 200 * MILLI
+/// So often we ask again after that time whether there is room for a path.
+priv const FULL_MOST: u64 = 10
 /// How often a path in use is probed, and how often while an answer is missing.
 priv const CHECK_NS: u64 = 2 * SECOND
 priv const RECHECK_NS: u64 = 500 * MILLI
@@ -80,6 +82,8 @@ priv struct Punch {
     waits: u64 = 0,
     /// Those of the line's `direct` that have not been tried since our network changed.
     untried: Vec<std.sys.SocketAddr> = [],
+    /// How often there was no room for a path since then, or since the app named an address.
+    full: u64 = 0,
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -323,6 +327,7 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         e.lines[i].punch.doubted = if e.lines[i].incoming { [] } else { e.lines[i].quic.paths().map({ p => p.remote }).filter({ x => x != relay }) }
         e.lines[i].punch.waits = now + RECHECK_NS
         e.lines[i].punch.untried = e.lines[i].direct.clone()
+        e.lines[i].punch.full = 0
         e.lines[i].quic.network_changed([], now) ?? ()
     }
     if now < e.lines[i].punch.at { return }
@@ -386,6 +391,13 @@ fn End.heard_of(mut e: End, i: u64, now: u64) {
 /// Only for an address that is new, so that the few there are do not go to a path that has just opened.
 priv fn End.may_be_early(e: End, i: u64) -> bool { e.lines[i].punch.early < EARLY_MOST && e.lines[i].punch.named > 0 && e.lines[i].punch.named <= NAMED_MOST }
 
+/// There is no room for a path of line `i`. The peer makes some within a round trip, or never, if its app allows no more: then we look with the
+/// next round, or when a path goes.
+priv fn End.no_room(mut e: End, i: u64, now: u64) {
+    e.lines[i].punch.full += 1
+    if e.lines[i].punch.full <= FULL_MOST { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, now + ROUND_NS) }
+}
+
 /// The same as `punch_tick` with a peer that can have several paths at once: QUIC itself looks for direct ones, with the
 /// frames that iroh has for it, and the relay stays as a backup.
 priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
@@ -399,10 +411,14 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     if e.lines[i].incoming { return }
     e.lines[i].punch.at = now + LOOK_NS
     let relay = made_up(e.lines[i].raw)
-    // `was`: good before our network changed, and nobody knows whether it still is.
-    let (relayed, good, was) = (false, false, false)
+    // `was`: good before our network changed, and nobody knows whether it still is. `works`: a direct one does, good or not.
+    let (relayed, good, was, works) = (false, false, false, false)
     for p in e.lines[i].quic.paths() {
-        if p.remote == relay { relayed = true } else if p.in_use && p.proven && p.smoothed_rtt_ns <= GOOD_NS { if e.lines[i].punch.doubted.contains(p.remote) { was = true } else { good = true } }
+        if p.remote == relay { relayed = true } else if p.in_use && p.proven {
+            let (doubted, fast) = (e.lines[i].punch.doubted.contains(p.remote), p.smoothed_rtt_ns <= GOOD_NS)
+            if !doubted { works = true }
+            if fast { if doubted { was = true } else { good = true } }
+        }
         if e.lines[i].punch.known == .Some(p.remote) { e.lines[i].punch.known = .None }
         e.lines[i].punch.untried.retain { a => a != p.remote }
     }
@@ -412,22 +428,20 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     if !relayed && e.is_linked(e.lines[i].via) && (try e.lines[i].quic.open_path(made_up(0), relay, true, now)).is_err() { e.lines[i].punch.at = now + SECOND }
     if e.lines[i].punch.known is .Some(to) && e.sock_to(to) is .Some(s) {
         // The peer first has to make room for one more.
-        if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
+        if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.no_room(i, now) }
     }
-    if good {
-        e.lines[i].punch.untried.clear()
-        return
-    }
+    // A peer that has named its addresses is asked there by the round, which needs the room.
+    if works || !e.lines[i].quic.peer_addresses().is_empty() { e.lines[i].punch.untried.clear() }
+    if good { return }
     if waits {
         e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, e.lines[i].punch.waits)
         return
     }
-    // Several at once, as in a dial. Two paths stay free for what the round finds. One that leads nowhere is given up only after many seconds,
-    // so behind five of those (with 8 `max_paths`) the next may come too late.
+    // Several at once, as in a dial. One that leads nowhere is given up only after many seconds, so behind as many of those as there is room for
+    // the next may come too late.
     for a in e.lines[i].punch.untried.clone() {
-        if e.lines[i].quic.paths().len() + 2 >= e.transport.max_paths { break }
         if e.sock_to(a) is .Some(s) && (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, a, true, now)).is_err() {
-            e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, now + ROUND_NS)
+            e.no_room(i, now)
             break
         }
         e.lines[i].punch.untried.retain { x => x != a }

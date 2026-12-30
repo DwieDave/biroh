@@ -117,6 +117,7 @@ fn End.add_address(mut e: End, raw: u64, to: iroh.EndpointAddr, now: u64) -> boo
         // Who was called opens no paths.
         if to.direct.find_index({ a => sock_for(e, a) is .Some(_) }) is .Some(k) && !e.lines[i].incoming && e.lines[i].quic.is_multipath() {
             e.lines[i].punch.known = .Some(to.direct[k])
+            e.lines[i].punch.full = 0
             e.lines[i].punch.at = now
         }
     } else { e.add_ways(raw, to, alpn, now)? }
