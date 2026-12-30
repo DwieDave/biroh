@@ -130,8 +130,10 @@ priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
 
 priv layer FatePoll: std.sys.Poll needs { std.sys.Poll, Fate } {
     fn wait(mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
-        Fate.wait()
-        std.sys.Poll.wait(mut poller, mut ready, timeout_ns)?
+        let n = std.sys.Poll.wait(mut poller, mut ready, timeout_ns)?
+        // On a Mac the system tells every endpoint of each address that nobody could reach, also of those in the tests beside this one.
+        if !ready.any({ r => r.token.raw == NEWS }) { Fate.wait() }
+        n
     }
     ..
 }
