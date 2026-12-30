@@ -40,8 +40,8 @@ pub fn RelaySettings.close(move s: RelaySettings) needs { bquic.native.Native } 
     }
 }
 
-/// The URLs clients know the relay by from now on, checked as in `RelayServer.bind`. A login counts only for one of these. Whoever is
-/// in stays. If one of them is none, nothing changes.
+/// The URLs clients know the relay by from now on, checked as in `RelayServer.bind`. A signed answer to our question counts only for one
+/// of these, see `RelayServerConfig.urls`. Whoever is in stays. If one of them is none, nothing changes.
 pub fn RelaySettings.set_urls(s: RelaySettings, urls: Vec<str>) fails { iroh.Error } {
     let all = urls_of(urls, s.addr, s.tls)?
     s.change() { mut n, _ => n.urls = .Some(all.clone()) }
