@@ -79,6 +79,11 @@ jobs:
       - name: The example for iOS
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: examples/ios/build.sh
+      # A test that needs iroh's program has to say so, for whoever has none.
+      - run: blood test --skip-tag iroh
+        if: ${{ !cancelled() }}
+        env:
+          IROH_INTEROP: /none
       - run: blood test
         if: ${{ !cancelled() }}
         env:

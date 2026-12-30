@@ -16,6 +16,8 @@ step cargo build --release --locked --manifest-path pkg/iroh/interop/Cargo.toml
 step blood pkg fetch
 step blood check
 step examples/ios/build.sh
+export IROH_INTEROP=/none
+step blood test --skip-tag iroh
 export IROH_INTEROP="$PWD/pkg/iroh/interop/target/release/iroh-interop"
 step blood test
 step blood lint
