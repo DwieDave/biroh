@@ -7,7 +7,7 @@ Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.7, and no app nee
 - **An endpoint is logged in at a relay with TLS one round trip sooner,** as with iroh. It works both ways between biroh and iroh, and a relay that doesn't know it asks as before.
 - **A connection begins with less work:** the endpoint prepares its key for calls once, at `bind`.
 - **On Linux an endpoint notices at once that an interface was set down.** Without IPv6 it could miss that.
-- **News of a change of network that the system lost is made up for.** The endpoint compares its IPv4 addresses once a minute, if it is awake anyway.
+- **If the system lost the news that the IPv4 addresses changed, the endpoint finds out by itself.** It compares them once a minute, if it is awake anyway. A lost change of only the route or only IPv6 it still misses.
 
 ## 0.4.0
 
