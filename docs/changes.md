@@ -4,6 +4,8 @@
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
 
+- **A peer whose key is one of the few that prove nothing is refused,** whether it calls or is called, as iroh refuses it. Until now somebody could come in under such an id without holding a key for it. No key made the usual way is one of them. If your app keeps a list of ids, `EndpointId.is_weak` finds them.
+
 ## 0.4.3
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
