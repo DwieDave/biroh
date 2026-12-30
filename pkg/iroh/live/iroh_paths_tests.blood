@@ -614,7 +614,7 @@ test "without a relay, or with one that falls silent, a caller goes on from anot
         // With both it uses the one that came first, here IPv6 if that is `six_first`. The last one can stay where it is.
         // Whoever is not trusted has only the addresses it dialled. Those where nobody is may not take the room that a trusted one's need.
         let all = (8u64, 8u64, 8u64)
-        for (silent, trusted, dead, most, hidden) in [(false, true, 0u64, all, false), (true, true, 0, all, false), (false, false, 0, all, false), (false, false, 6, all, false), (false, true, 12, all, false), (false, true, 12, (8, 3, 8), false), (false, false, 0, (3, 8, 8), false), (false, false, 0, (3, 3, 8), false), (false, true, 12, (8, 8, 4), false), (false, true, 0, all, true)] {
+        for (silent, trusted, dead, most, hidden) in [(false, true, 0u64, all, false), (true, true, 0, all, false), (false, false, 0, all, false), (false, false, 6, all, false), (false, true, 12, all, false), (false, true, 12, (8, 3, 8), false), (false, false, 0, (3, 8, 8), false), (false, false, 0, (3, 3, 8), false), (false, true, 12, (8, 8, 4), false), (false, true, 0, all, true), (false, true, 5, all, true)] {
             for (from, to, six_first) in [((true, false), (false, true), false), ((false, true), (true, false), false), ((true, true), (false, true), false), ((true, true), (true, false), true), ((true, true), (true, true), false)] {
                 provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
                     let got = moves_alone(from, to, six_first, silent, trusted, dead, most, hidden)?

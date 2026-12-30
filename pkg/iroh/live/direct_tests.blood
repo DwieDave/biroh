@@ -1059,8 +1059,9 @@ test "a peer that drops one direct path after another gets no more early rounds 
     }
 }
 
-/// How long `a` waits after each of its rounds, none of which finds a good path, in seconds: after three that follow `cause`.
-priv fn round_gaps(mut a: End, cause: str) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
+/// How long `a` waits after each of its rounds, none of which finds a good path, in seconds: after three that follow `cause`. `dialled`: two addresses
+/// that it is to try again, of which it has a socket only for the first.
+priv fn round_gaps(mut a: End, cause: str, dialled: Vec<std.sys.SocketAddr>) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
     let (now, all): (u64, Vec<u64>) = (std.sys.Clock.now() + 1_000 * SECOND, [])
     // What was before has had its rounds.
     for _ in 0..3 {
@@ -1070,6 +1071,12 @@ priv fn round_gaps(mut a: End, cause: str) -> Vec<u64> needs { bquic.native.Nati
     match cause {
         "a name" => a.heard_of(0, now),
         "an address of ours" => a.look_again(),
+        "none of ours is known" => {
+            a.look_again(true)
+            a.lines[0].punch.trusted = false
+            a.lines[0].punch.doubted = a.lines[0].quic.paths().map { p => p.remote }
+            a.lines[0].punch.untried = dialled.clone()
+        },
         _ => (),
     }
     for _ in 0..3 {
@@ -1081,16 +1088,20 @@ priv fn round_gaps(mut a: End, cause: str) -> Vec<u64> needs { bquic.native.Nati
 }
 
 test "a round that finds no good path is followed by one more after 5 s, once for each cause" {
-    for (cause, want) in [("a name", [5u64, 60, 60]), ("an address of ours", [5, 60, 60]), ("nothing", [60, 60, 60])] {
+    for (cause, want) in [("a name", [5u64, 60, 60]), ("an address of ours", [5, 60, 60]), ("nothing", [60, 60, 60]), ("none of ours is known", [60, 60, 60])] {
         provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
             let (a, b) = two_here()?
-            let count: u64 = 50
-            let met = try far_apart(mut a, mut b, mut count)
-            let got = round_gaps(mut a, cause)
+            let met: Option<u64> = try renamed(mut a, mut b, 1)
+            let dialled: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(20_001), std.sys.SocketAddr.localhost_v6(20_001)]
+            let got = round_gaps(mut a, cause, dialled)
+            // Without an address of ours no round begins, and those that we dialled are all there is.
+            let left = a.lines[0].punch.untried.clone()
+            let named = !a.lines[0].quic.peer_addresses().is_empty()
             end_close(move a, std.sys.Clock.now())
             end_close(move b, std.sys.Clock.now())
-            assert met.is_ok()
+            assert met is .Some(_)
             assert got == want
+            assert cause != "none of ours is known" || named && left == [dialled[1]]
         }
     }
 }
