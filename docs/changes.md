@@ -1,5 +1,12 @@
 # Changes
 
+## 0.4.6
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
+
+- **After a change of network the sockets are replaced before anything is sent.** Until now the first packets still left from the old ones, which were closed right after, so the answers to them were lost and had to be asked for again.
+- **With `work` too, what waits at a socket is read before a change of network has it closed.** Until now a peer's goodbye could be lost there, and the connection stayed until it timed out.
+
 ## 0.4.5
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8. Your app needs another change only if it calls `work` and gives its sockets tokens that are the endpoint's.
