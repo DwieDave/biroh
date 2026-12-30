@@ -679,6 +679,40 @@ priv fn renamed_by_router() -> (u64, u64) needs { std.sys.Host, bquic.native.Nat
     fail std.NotFound {}
 }
 
+/// The direct path dies for good, 300 ms there and back, and both send once a second, b half a second after a. The longest time in ms, of 15 s, in which
+/// one of them hears nothing.
+priv fn silence_on_a_dead_path() -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let net = Town.build(.Home, true, false)
+    let s = Scene.new([net], [Town.build(.Street, true, false)])?
+    defer s.close()
+    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
+    if s.direct(pair, 5_000)? is .None { fail std.NotFound {} }
+    for x in houses_of(s.a)? { Town.pave(x, Road { ms: 150 }) }
+    let (got, heard, most): (std.bytes.Bytes, [u64; 2], u64) = (std.bytes.Bytes.new(), [0, 0], 0)
+    for k in 0..35_000 / s.tick {
+        let ms = k * s.tick
+        // Until then both learn how long the path is.
+        if ms == 20_000 { Town.shut(net, true) }
+        if ms % 1_000 == 0 { let _ = iroh.Endpoint.send_datagram(pair.0, b"x", true)? }
+        if ms % 1_000 == 500 { let _ = iroh.Endpoint.send_datagram(pair.1, b"x", true)? }
+        let _ = s.step()?
+        for (i, conn) in [(0u64, pair.0), (1, pair.1)] {
+            while iroh.Endpoint.read_datagram(conn, mut got)? { heard[i] = ms }
+            if ms >= 20_000 { most = std.num.max(most, ms - heard[i]) }
+        }
+    }
+    most
+}
+
+test "messages over the relay do not have us send into a dead direct path for longer" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+            // Three timeouts and the next message, some 4 s. With a question on top of what is under way there it would be 7.
+            assert silence_on_a_dead_path()? <= 5_000
+        } } }
+    }
+}
+
 test "messages that suddenly come over the relay have the caller ask its direct path at once" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {

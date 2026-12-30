@@ -496,10 +496,14 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
 /// none. Our router may have given us another name, and the peer learns of that only from a packet of ours.
 fn End.relayed_news(e: End, i: u64, now: u64) -> Option<u64> {
     if !e.lines[i].up || e.lines[i].route == .Relayed || now < e.lines[i].punch.asks || !e.lines[i].quic.is_multipath() { return .None }
-    let relay = made_up(e.lines[i].raw)
-    let .Some(p) = e.lines[i].quic.paths().find({ p => p.remote == relay }) else { return .Some(0) }
-    let .Some(s) = e.lines[i].quic.path_stats(p.id) else { return .Some(0) }
-    .Some(s.frames_recv.datagram + s.frames_recv.stream)
+    let (relay, news) = (made_up(e.lines[i].raw), 0u64)
+    for p in e.lines[i].quic.paths() {
+        let .Some(s) = e.lines[i].quic.path_stats(p.id) else { continue }
+        // What is under way there shows the peer our name, too, or the path is dead. Then one more question would only start the count of
+        // timeouts anew, and we would send into it for longer.
+        if p.remote == relay { news = s.frames_recv.datagram + s.frames_recv.stream } else if p.in_use && s.bytes_in_flight > 0 { return .None }
+    }
+    .Some(news)
 }
 
 /// Has every line with several paths look again: our addresses or our relay changed. Only when the machine `moved` to another network does a
