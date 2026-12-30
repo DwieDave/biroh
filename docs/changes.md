@@ -9,7 +9,7 @@ bquic is v0.3.12 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`.
 - **If the relay falls silent at the same moment, that move can take some 15 seconds.** Until now the connection ended.
 - **On a busy Mac an endpoint with nothing to do wakes up far less.** macOS tells every endpoint of each address that somebody asks a way to and there is none, thousands of times a minute. Each of these woke the endpoint. Now they wake it about four times a second at most.
 - **While the system talks that much, a change of network can take about 750 ms to be noticed,** not half a second. One that macOS drops without a word because it told too much at once is now found, too.
-- **A stream's buffer takes no more than the stream may hold.** With the 1.25 MB that a stream has unless you set `max_stream_window`, it took up to 2 MiB until now, at each end.
+- **A stream's buffer takes no more than the stream may hold.** With the 1.25 MB that a stream has unless you set `max_stream_window`, it took up to 2 MiB until now, at each end. In our speed test whoever sends needs 28 % less memory at its peak: 4.9 MB and not 6.8. Whoever sends in bursts with pauses can need a little more: bquic measured 4.6 MB and not 4.4 with its own program.
 - **A program no longer contains the path that bquic's `tls.c` had on the machine where it was built.**
 
 ## 0.4.7
@@ -18,7 +18,8 @@ Take it when you move to Blood 0.0.28. bquic is v0.3.10 now. Change the tags of 
 
 - **biroh needs Blood 0.0.28** and is tested with that alone. Until now it was 0.0.23. Write 0.0.28 where your manifest names the toolchain. If you stay with Blood 0.0.23, stay with biroh 0.4.6.
 - **Every `Grant` in your manifest needs a `source` now,** which says where the package it is for comes from, with the `path` if that is a Git repository. Blood 0.0.28 refuses one without it. The [README](../README.md#add-it) has all those that biroh needs. Write them first, then run `blood pkg update`.
-- **With `.Bbr` whoever sends needs a little more memory at its peak:** about 80 kB, or 1.2 %, in our speed test. The rest of that test got better: 4 % more data a second, with 4 % fewer instructions.
+- **With `.Bbr` whoever sends needs a little more memory at its peak:** about 80 kB, or 1.2 %, in our speed test. The rest of that test got better: 4 % more data a second, with 4 % fewer instructions. 0.4.8 takes much less than either.
+- **An endpoint without a connection takes 0.19 MB more memory,** 4 %. With a connection it takes no more than before.
 
 ## 0.4.6
 
