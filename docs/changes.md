@@ -1,5 +1,16 @@
 # Changes
 
+## 0.4.3
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
+
+- **A new connection is there sooner,** directly and over a relay, and costs the end that is called less work:
+  - What came together during a handshake is answered once, not packet by packet.
+  - Whether a key is one at all is found out much faster. It is checked in the same places as before.
+  - A handshake no longer waits a moment for more packets.
+- **With `early` on, what an app says leaves with the endpoint's next round, as before, but no longer in the middle of reading an answer.** If the answer is there first, it goes as ordinary data. Nothing is lost.
+- **`iroh` no longer needs Blood's package `uint`.**
+
 ## 0.4.2
 
 bquic is v0.3.8 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. No app needs another change.
