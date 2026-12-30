@@ -76,6 +76,8 @@ priv struct Punch {
     moved: bool = false,
     /// Where our paths led at that time, but for those from which something has come since. Their good time says only how it was.
     doubted: Vec<std.sys.SocketAddr> = [],
+    /// Until then the next round waits for the relay to bring news of the peer. It may be as silent as the path.
+    waits: u64 = 0,
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -317,6 +319,7 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         // Only who called chooses among them, and the relay is no direct path.
         let relay = made_up(e.lines[i].raw)
         e.lines[i].punch.doubted = if e.lines[i].incoming { [] } else { e.lines[i].quic.paths().map({ p => p.remote }).filter({ x => x != relay }) }
+        e.lines[i].punch.waits = now + RECHECK_NS
         e.lines[i].quic.network_changed([], now) ?? ()
     }
     if now < e.lines[i].punch.at { return }
@@ -404,8 +407,13 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
     }
-    // Over the relay the peer hears of our new address, so there the round waits for that, or until the path falls silent.
-    if good || (was && relayed) { return }
+    if good { return }
+    // Over the relay the peer hears of our new address, so there the round waits for that, or until the path falls silent. If the relay is
+    // silent, too, QUIC keeps the path and says nothing.
+    if was && relayed && now < e.lines[i].punch.waits {
+        e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, e.lines[i].punch.waits)
+        return
+    }
     let next = e.next_look(i)
     let early = now < next && e.may_be_early(i)
     if now < next && !early { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, next) } else if (try e.lines[i].quic.reach_out(now)).is_ok() {
