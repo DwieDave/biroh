@@ -1,5 +1,16 @@
 # Changes
 
+## 0.4.8
+
+bquic is v0.3.11 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. No app needs another change.
+
+- **After a change of network right after connecting, the direct path is back sooner.** Until now it could take some 5 seconds, since the peer that was called let the next try wait. That peer needs 0.4.8 for it.
+- **Without a relay a connection now goes on when the side that dialled moves to a network without the address family in use, IPv4 or IPv6.** Until now it ended after `idle_ms`. The other side has to have an address of the other family that can be reached without help, and must have called `trust`. What happens in the other cases is in [How often biroh looks](connections.md#how-often-biroh-looks).
+- **If the relay falls silent at the same moment, that move can take some 15 seconds.** Until now the connection ended.
+- **On a busy Mac an endpoint with nothing to do wakes up far less.** macOS tells every endpoint of each address that somebody asks a way to and there is none, thousands of times a minute. Each of these woke the endpoint. Now they wake it about four times a second at most.
+- **While the system talks that much, a change of network can take about 750 ms to be noticed,** not half a second. One that macOS drops without a word because it told too much at once is now found, too.
+- **A program no longer contains the path that bquic's `tls.c` had on the machine where it was built.**
+
 ## 0.4.7
 
 Take it when you move to Blood 0.0.28. bquic is v0.3.10 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. biroh itself does nothing differently.
