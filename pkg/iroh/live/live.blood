@@ -1037,10 +1037,26 @@ priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mu
     if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 && !e.lines.view_linear().any({ l => l.begins }) { e.flood = true }
 }
 
+/// Closes the sockets that are of no more use, and opens others in their place.
+priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // What is about to be closed may hold a peer's last words: when it has gone, sending to it fails, and its goodbye lies there.
+    if e.owns.view_linear().any({ o => !o.fd.is_empty_linear() && (o.broken || o.stale || now >= o.heard + SILENT_NS) }) {
+        e.take_own(mut count, now)
+        e.more = true
+    }
+    e.lose(mut poller, now)
+    // It takes longer than the rest of a turn, and the app waits for its connection. The next turn is soon enough.
+    if (!e.owns.is_empty_linear() || e.lines.view_linear().any({ l => l.route is .Direct(_) })) && !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }
+    if !e.lost.is_empty() { e.mend(mut poller, now) }
+}
+
 /// Does what is due, and sends what there is to send.
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if e.watch.rang { e.hear_news(mut poller, now) }
     e.watch_tick(now)
+    // Before anything goes out: an answer to the old socket would be lost. And where a content filter watches a Mac's network, closing a socket
+    // takes a second if it has just sent to an address that is new to the filter.
+    if e.socks.view_linear().any({ s => s.mend != .Fine }) { e.refit(mut poller, mut count, now) }
     // Nearly every turn finds nothing to do for most of these. That is asked here, since the call alone costs more than the question.
     if e.port_rules is .Some(_) || !e.mapper.is_empty_linear() { e.map_tick(now) }
     if e.ours.len() > 1 || !e.gauges.is_empty_linear() || (!e.ours.is_empty() && now >= e.survey.portal.due) { e.survey_tick(now) }
@@ -1082,15 +1098,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
         if i < e.lines.len_linear() && e.lines[i].raw == raw { i += 1 }
     }
     let _ = e.overtake()
-    // What is about to be closed may hold a peer's last words: when it has gone, sending to it fails, and its goodbye lies there.
-    if e.owns.view_linear().any({ o => !o.fd.is_empty_linear() && (o.broken || o.stale || now >= o.heard + SILENT_NS) }) {
-        e.take_own(mut count, now)
-        e.more = true
-    }
-    e.lose(mut poller, now)
-    // It takes longer than the rest of a turn, and the app waits for its connection. The next turn is soon enough.
-    if (!e.owns.is_empty_linear() || e.lines.view_linear().any({ l => l.route is .Direct(_) })) && !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }
-    if !e.lost.is_empty() { e.mend(mut poller, now) }
+    e.refit(mut poller, mut count, now)
     // What the lines just queued for the relays.
     for k in 0..e.links.len_linear() { if !e.links[k].ws.tx_view().is_empty() { link_flush(mut e.links[k], mut poller) ?? () } }
 }

@@ -78,9 +78,13 @@ priv shareable service Fate {
     fn wait(news: bool);
     fn read();
     fn waits() -> u64;
+    /// The sockets there are now are old, and how many packets such a one was given since.
+    fn retire();
+    fn send(fd: std.os.Fd);
+    fn sent_late() -> u64;
 }
 
-priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64, unread: bool = false }
+priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64, unread: bool = false, old: Vec<i32> = [], late: u64 = 0 }
 
 priv fn drop_fates(move all: std.sync.Shared<std.sync.Mutex<Fates>>) { std.sync.Shared.release_mutex<Fates>(move all) }
 
@@ -97,6 +101,7 @@ priv layer Fate.Told: Fate {
         std.sync.Shared.with_mutex(all) { mut s =>
             s.ports.retain() { p => p.0 != raw }
             s.dead.retain() { d => d.0 != raw }
+            s.old.retain() { o => o != raw }
             s.ports.push((raw, port))
         }
     }
@@ -114,6 +119,15 @@ priv layer Fate.Told: Fate {
     } }
     fn read() { std.sync.Shared.with_mutex(all) { mut s => s.unread = false } }
     fn waits() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.waits } }
+    fn retire() { std.sync.Shared.with_mutex(all) { mut s =>
+        s.old = []
+        for p in s.ports.clone() { s.old.push(p.0) }
+    } }
+    fn send(fd: std.os.Fd) {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(all) { mut s => if s.old.contains(raw) { s.late += 1 } }
+    }
+    fn sent_late() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.late } }
 }
 
 priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
@@ -129,6 +143,7 @@ priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if Fate.code_of(fd) != 0 { fail std.sys.io_of(Fate.code_of(fd), "") }
+        Fate.send(fd)
         std.sys.Net.send_to(fd, addr, bytes)?
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
@@ -199,6 +214,20 @@ test "a connection lives on when the socket below it dies, on whichever side, an
         iroh.Endpoint.network_changed(p.a)
         assert talk_on(p)?
         assert Fate.opened() == opened + 1 && port_of(p.a)? == port
+        iroh.Endpoint.close(p.a)?
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
+test "after a change of network nothing goes out before the sockets are others" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        let opened = Fate.opened()
+        iroh.Endpoint.network_changed(p.a)
+        iroh.Endpoint.network_changed(p.b)
+        Fate.retire()
+        assert talk_on(p)?
+        assert Fate.opened() == opened + 2 && Fate.sent_late() == 0
         iroh.Endpoint.close(p.a)?
         iroh.Endpoint.close(p.b)?
     } } }
