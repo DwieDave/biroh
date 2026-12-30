@@ -1,5 +1,13 @@
 # Changes
 
+## 0.4.5
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8. Your app needs another change only if it calls `work` and gives its sockets tokens that are the endpoint's.
+
+- **`work` now fails if a socket of your app has a token that is the endpoint's,** as far as it can tell. The error is `Invalid` and names the token. Until now `work` kept what came for that socket to itself: your app never heard of it, and each wait returned at once, which could take a whole CPU.
+- **The tokens your app may use are those larger than `iroh.WAKE` and smaller than `iroh.OURS`.** This was so before, but only the comment at `WAKE` said it. Look at your tokens before you change the tags, above all for one like the largest `u64`.
+- **A socket of the endpoint that calls again and again and has nothing to read is made anew with `work` too,** not only with `next`. The same now holds for the sockets that are there for one address.
+
 ## 0.4.4
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
