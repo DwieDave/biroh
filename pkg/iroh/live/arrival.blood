@@ -392,7 +392,8 @@ priv fn End.let_in(mut e: End, k: u64, settings: Option<iroh.LineSettings>, alpn
             // Late packets of a connection that came to nothing are no new knock.
             e.remember(dcid, peer, far, std.bytes.Bytes.new(), now)
             e.accept(move c, dcid, peer, via, near, far, proven, raw, now, .Some(with.datagram_receive_buffer))
-            e.after(e.lines.len_linear() - 1, .None, now)
+            // There is none if the system had no randomness for it.
+            if e.lines.view_linear().find_index({ l => l.raw == raw && l.begins }) is .Some(i) { e.after(i, .None, now) }
         },
         .Err(q) => fail of_quic(q),
     }
