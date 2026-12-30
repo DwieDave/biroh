@@ -877,6 +877,49 @@ priv fn meet(mut a: End, mut b: End) needs { bquic.native.Native, std.sys.Net, s
     }
 }
 
+/// `a` is told of another network, but its path without a relay is fine and only quiet. What went wrong.
+priv fn doubts_quiet(mut a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+    meet(mut a, mut b)?
+    let count: u64 = 50
+    for _ in 0..40 {
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+    }
+    let (near, far, was) = (a.socks[0].near, b.socks[0].near, a.lines[0].quic.paths())
+    if was.len() != 1 || was[0].remote != far { return "${was.len()} paths" }
+    a.network_changed()
+    alone(mut a, 1, mut count)?
+    if a.lines[0].punch.doubted != [far] { return "it does not doubt" }
+    let (now, packet) = (std.sys.Clock.now(), std.bytes.Bytes.new())
+    b.lines[0].quic.send_datagram(b"x") ?? ()
+    let len = b.lines[0].quic.write_packet(mut packet, now) ?? 0
+    if len == 0 { return "no packet" }
+    // Whoever saw one can make up another that names the same connection.
+    let forged = packet.clone()
+    forged.set(len - 1, forged.view_of()[len - 1] ^ 1)
+    a.receive(forged.view_of(), .None, 0, near, far, mut count, now)
+    if a.lines[0].punch.doubted != [far] { return "a forged packet is believed" }
+    a.receive(packet.view_of(), .None, 0, near, far, mut count, now)
+    if !a.lines[0].punch.doubted.is_empty() { return "the peer's own is not" }
+    for _ in 0..100 {
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+    }
+    let still = a.lines[0].quic.paths()
+    if still.len() != 1 || still[0].id != was[0].id || !still[0].in_use || !a.lines[0].punch.doubted.is_empty() { return "another path" }
+    ""
+}
+
+test "after a word of another network a path that was only quiet stays, and only the peer's own packet speaks for it" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (a, b) = two_here()?
+        let wrong = try doubts_quiet(mut a, mut b)
+        end_close(move a, std.sys.Clock.now())
+        end_close(move b, std.sys.Clock.now())
+        assert wrong? == ""
+    }
+}
+
 /// Counts the packets to ports from 20,000 to 29,999, where nobody of ours is, and lets none of them go.
 priv shareable service Strangers {
     fn takes(to: std.sys.SocketAddr) -> bool;

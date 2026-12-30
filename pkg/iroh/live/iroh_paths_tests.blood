@@ -276,8 +276,8 @@ priv fn mailman(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, Town }
 }
 
 /// The endpoint with this seed, in these networks.
-priv fn settle_in(seed: u8, relay: iroh.Relay, nets: Vec<u64>, wide: bool) -> iroh.Binding needs { iroh.Endpoint, Town } fails { iroh.Error } {
-    let at = bind_as(seed, iroh.Config { alpns: [NET.clone()], relay: .Some(relay.clone()), listen: if wide { [std.sys.SocketAddr.unspecified(0)] } else { [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, watch_network: false })?
+priv fn settle_in(seed: u8, relay: Option<iroh.Relay>, nets: Vec<u64>, wide: bool) -> iroh.Binding needs { iroh.Endpoint, Town } fails { iroh.Error } {
+    let at = bind_as(seed, iroh.Config { alpns: [NET.clone()], relay: relay.clone(), listen: if wide { [std.sys.SocketAddr.unspecified(0)] } else { [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, watch_network: false })?
     for x in houses_of(at)? { Town.move_in(x, nets) }
     at
 }
@@ -294,8 +294,8 @@ priv fn end_relays(move all: Vec<RelayServer>) needs { bquic.native.Native, std.
 
 priv fn Scene.new(a: Vec<u64>, b: Vec<u64>) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } { Scene.with(a, b, std.sys.SocketAddr.localhost(0), false)? }
 
-/// `wide`: they listen on every address of their machine.
-priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide: bool) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } {
+/// `wide`: they listen on every address of their machine. Not `relayed`: neither has a relay.
+priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide: bool, relayed: bool = true) -> Scene needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Town, Admission } fails { iroh.Error, std.sys.IoError } {
     let at = RelayServer.bind(RelayServerConfig { listen: relay_at })?
     let url = url_of(at)
     let relay: Vec<RelayServer> = Vec.new_linear()
@@ -309,7 +309,7 @@ priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide:
     errdefer std.sys.Net.close_quiet(move mail)
     let mail6 = mailman(std.sys.SocketAddr.localhost_v6(0))?
     errdefer std.sys.Net.close_quiet(move mail6)
-    let ours = iroh.Relay { url, reflectors: [four.addr, six.addr] }
+    let ours: Option<iroh.Relay> = if relayed { .Some(iroh.Relay { url, reflectors: [four.addr, six.addr] }) } else { .None }
     let (x, y) = (settle_in(0x33, ours, a, wide)?, settle_in(0x77, ours, b, wide)?)
     let for_a = iroh.Endpoint.lend(x)?
     errdefer std.sys.Poll.close(mut for_a) ?? ()
@@ -392,14 +392,20 @@ priv fn Scene.meet(mut s: Scene) -> Option<(iroh.Conn, iroh.Conn)> needs { std.s
         for (_, e) in s.step()? { if e is .Address(x) && x.relay != .None { there += 1 } }
         if inside(s.relay.view_linear()[0], 0x33) == 1 && inside(s.relay.view_linear()[0], 0x77) == 1 && there >= 2 { break }
     }
-    let ours = iroh.Endpoint.connect(s.a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])) }, NET)?
+    let met = s.call(iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])) })?
+    if met is .Some(p) && is_direct(p.0)? { return .None }
+    met
+}
+
+/// a's connection to b at `there` and b's to a, which b trusts.
+priv fn Scene.call(mut s: Scene, there: iroh.EndpointAddr) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+    let ours = iroh.Endpoint.connect(s.a, there, NET)?
     let (up, theirs): (bool, Option<iroh.Conn>) = (false, .None)
     for _ in 0..4_000 {
         for (first, e) in s.step()? {
             if e is .Connected { conn, .. } { if first { up = true } else { theirs = .Some(conn) } }
         }
         if up && theirs is .Some(t) {
-            if is_direct(ours)? { return .None }
             iroh.Endpoint.trust(t)
             return .Some((ours, t))
         }
@@ -552,6 +558,31 @@ test "whoever leaves a router that cannot be got through for one that can goes d
     }
 }
 
+/// a, which called b on an open address without a relay, moves from one network to another. The same as from `moves`.
+priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (old, new, still) = (Town.build(.Home, from.0, from.1), Town.build(.Home, to.0, to.1), Town.build(.Street, true, true))
+    let s = Scene.with([old], [still], std.sys.SocketAddr.localhost(0), false, false)?
+    defer s.close()
+    s.six_first = six_first
+    let there = iroh.EndpointAddr { id: id_of(0x77), direct: houses_of(s.b)? }
+    let .Some(pair) = s.call(there)? else { fail std.NotFound {} }
+    if s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
+    // What is still on its way would go to a socket that is about to be replaced, and the town would wait for it.
+    for _ in 0..40u64 { let _ = s.step()? }
+    let before = iroh.Endpoint.paths(pair.1)?.map { p => p.direct }
+    for x in houses_of(s.a)? { Town.move_in(x, [new]) }
+    iroh.Endpoint.network_changed(s.a)
+    let took: Option<u64> = .None
+    for k in 0..1_000u64 {
+        if iroh.Endpoint.paths(pair.1)?.any({ p => p.in_use && p.direct is .Some(_) && !before.contains(p.direct) }) {
+            took = .Some(k * s.tick)
+            break
+        }
+        let _ = s.step()?
+    }
+    (took, s.ping(pair, 5_000)?)
+}
+
 test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         for first in [true, false] {
@@ -565,6 +596,18 @@ test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
                     } } }
                 }
             }
+        }
+    }
+}
+
+test "without a relay a caller goes on from another network too, over the other family if it has to" {
+    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+        // With both it uses the one that came first, here IPv6 if that is `six_first`. The last one can stay where it is.
+        for (from, to, six_first) in [((true, false), (false, true), false), ((false, true), (true, false), false), ((true, true), (false, true), false), ((true, true), (true, false), true), ((true, true), (true, true), false)] {
+            provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
+                let got = moves_alone(from, to, six_first)?
+                assert got.0 is .Some(ms) && ms < 1_000 && got.1 is .Some(_)
+            } } }
         }
     }
 }

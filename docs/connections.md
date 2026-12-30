@@ -48,7 +48,7 @@ Whoever dialled looks for a direct path, in rounds.
 - A round begins at once when your own addresses or your relay change.
 - It also begins at once when the peer names a new address or the last direct path is lost, but only four times in the life of a connection. After that such a round waits until 5 seconds have passed since the last one. When your own machine changes networks, the four are there again.
 - If your machine changes networks within seconds of connecting, the direct path can take up to 5 seconds to come back. That is so only if the peer you called runs biroh 0.4.7 or older (bquic before 0.3.11), which lets a sixth round wait. A relay carries the connection meanwhile.
-- Without a relay a connection survives a change of network only if the peer can be reached without help, so not behind a home router, and if the new network has the address family in use, IPv4 or IPv6. Otherwise it ends after `idle_ms`, 30 seconds unless you set it.
+- Without a relay a connection goes on when the side that dialled changes networks, if the other side can be reached without help, so not behind a home router. When the side that was called moves behind a router, the connection ends: on that side after `idle_ms`, 30 seconds unless you set it, on the other up to twice as late.
 - If a round finds no good path, one more follows after 5 seconds, then one every 60 seconds. Good means 10 ms there and back or less.
 - A peer that names more than 64 addresses between two rounds waits a minute for the next.
 

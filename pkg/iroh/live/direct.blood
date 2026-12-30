@@ -74,6 +74,8 @@ priv struct Punch {
     known: Option<std.sys.SocketAddr>,
     /// This machine's network is another, and the paths have not been asked since whether they still work.
     moved: bool = false,
+    /// Where our paths led at that time, but for those from which something has come since. Their good time says only how it was.
+    doubted: Vec<std.sys.SocketAddr> = [],
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -311,7 +313,12 @@ priv fn go_direct(mut e: End, i: u64, to: std.sys.SocketAddr, now: u64) needs { 
 priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net } {
     // As iroh does, whoever of the two called. A path that went with the old network still has its good time, and a quiet one would keep it
     // until QUIC next has something to say. Asked, it answers or is given up after a few tries, and then `settle` has us look for another.
-    if std.mem.replace(mut e.lines[i].punch.moved, false) { e.lines[i].quic.network_changed([], now) ?? () }
+    if std.mem.replace(mut e.lines[i].punch.moved, false) {
+        // Only who called chooses among them, and the relay is no direct path.
+        let relay = made_up(e.lines[i].raw)
+        e.lines[i].punch.doubted = if e.lines[i].incoming { [] } else { e.lines[i].quic.paths().map({ p => p.remote }).filter({ x => x != relay }) }
+        e.lines[i].quic.network_changed([], now) ?? ()
+    }
     if now < e.lines[i].punch.at { return }
     if e.lines[i].quic.is_multipath() { return roam(mut e, i, now) }
     if e.socks.is_empty_linear() || e.lines[i].quic.max_datagram_size() == 0 {
@@ -386,9 +393,10 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     if e.lines[i].incoming { return }
     e.lines[i].punch.at = now + LOOK_NS
     let relay = made_up(e.lines[i].raw)
-    let (relayed, good) = (false, false)
+    // `was`: good before our network changed, and nobody knows whether it still is.
+    let (relayed, good, was) = (false, false, false)
     for p in e.lines[i].quic.paths() {
-        if p.remote == relay { relayed = true } else if p.in_use && p.proven && p.smoothed_rtt_ns <= GOOD_NS { good = true }
+        if p.remote == relay { relayed = true } else if p.in_use && p.proven && p.smoothed_rtt_ns <= GOOD_NS { if e.lines[i].punch.doubted.contains(p.remote) { was = true } else { good = true } }
         if e.lines[i].punch.known == .Some(p.remote) { e.lines[i].punch.known = .None }
     }
     if !relayed && e.is_linked(e.lines[i].via) && (try e.lines[i].quic.open_path(made_up(0), relay, true, now)).is_err() { e.lines[i].punch.at = now + SECOND }
@@ -396,7 +404,8 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
     }
-    if good { return }
+    // Over the relay the peer hears of our new address, so there the round waits for that, or until the path falls silent.
+    if good || (was && relayed) { return }
     let next = e.next_look(i)
     let early = now < next && e.may_be_early(i)
     if now < next && !early { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, next) } else if (try e.lines[i].quic.reach_out(now)).is_ok() {
@@ -415,9 +424,10 @@ fn End.choose(mut e: End, i: u64, now: u64) needs { bquic.native.Native } {
     let relay = made_up(e.lines[i].raw)
     let (best, least): (Option<u32>, u64) = (.None, NEVER)
     let all = e.lines[i].quic.paths()
+    e.lines[i].punch.doubted.retain { x => all.any({ p => p.remote == x }) }
     for p in all {
         // One that is no backup and still not in use has fallen silent.
-        if !p.proven || p.remote == relay || (!p.backup && !p.in_use) { continue }
+        if !p.proven || p.remote == relay || (!p.backup && !p.in_use) || e.lines[i].punch.doubted.contains(p.remote) { continue }
         let cost = p.smoothed_rtt_ns + (if p.remote.is_v4() { V6_NS } else { 0 }) + (if p.in_use { 0 } else { BETTER_NS })
         if cost < least {
             best = .Some(p.id)

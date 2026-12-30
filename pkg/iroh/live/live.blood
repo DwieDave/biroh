@@ -715,7 +715,8 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         let a = if e.lines[i].incoming && !e.lines[i].quic.is_multipath() { e.lines[i].near } else if from == .None && !wide { near } else { made_up(0) }
         let elsewhere = from != .None && via != e.lines[i].via
         let chosen = from == .None && (wide || e.lines[i].up) && e.has_choice(far)
-        let before = if elsewhere || wide || chosen { e.lines[i].quic.stats().pkt_recv } else { 0 }
+        let doubted = from == .None && e.lines[i].punch.doubted.contains(far)
+        let before = if elsewhere || wide || chosen || doubted { e.lines[i].quic.stats().pkt_recv } else { 0 }
         let r = try e.lines[i].quic.read_packet(packet, a, b, now)
         if from == .None { e.counts.received_direct_bytes += packet.len() } else { e.counts.received_relay_bytes += packet.len() }
         if packet.len() > 1_000 { e.lines[i].bulk = true }
@@ -723,9 +724,10 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         let broken = broken_by(r)
         // Where the peer can be reached, which it may have changed. Only a packet of its own says so: QUIC does not count one
         // that it could not decrypt, and any relay can make up such a one.
-        if (elsewhere || wide || chosen) && broken == .None && e.lines[i].quic.stats().pkt_recv > before {
+        if (elsewhere || wide || chosen || doubted) && broken == .None && e.lines[i].quic.stats().pkt_recv > before {
             if elsewhere { e.lines[i].via = via }
             if chosen { e.keep_fit(far, near) }
+            if doubted { e.lines[i].punch.doubted.retain { x => x != far } }
             if wide { e.answered(i, if from == .None { .Some((near, far)) } else { .None }) }
         }
         // But at once while it is no connection yet: one that just became one must not lose its place to the next packet.
