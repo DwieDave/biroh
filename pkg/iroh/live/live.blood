@@ -1056,8 +1056,7 @@ priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if e.watch.rang { e.hear_news(mut poller, now) }
     e.watch_tick(now)
-    // Before anything goes out: an answer to the old socket would be lost. And where a content filter watches a Mac's network, closing a socket
-    // takes a second if it has just sent to an address that is new to the filter.
+    // Before anything goes out: an answer to the old socket would be lost.
     if e.socks.view_linear().any({ s => s.mend != .Fine }) { e.refit(mut poller, mut count, now) }
     // Nearly every turn finds nothing to do for most of these. That is asked here, since the call alone costs more than the question.
     if e.port_rules is .Some(_) || !e.mapper.is_empty_linear() { e.map_tick(now) }
