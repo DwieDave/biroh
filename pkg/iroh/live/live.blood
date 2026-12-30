@@ -1044,6 +1044,8 @@ priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u
         e.take_own(mut count, now)
         e.more = true
     }
+    // The same for the shared ones, since `work` reads only after its wait. Not if the number of one is no longer ours: it may be somebody else's now.
+    if e.socks.view_linear().any({ s => s.mend == .Anew }) && !e.socks.view_linear().any({ s => s.mend == .Closed }) { e.take_in(mut count, now) }
     e.lose(mut poller, now)
     // It takes longer than the rest of a turn, and the app waits for its connection. The next turn is soon enough.
     if (!e.owns.is_empty_linear() || e.lines.view_linear().any({ l => l.route is .Direct(_) })) && !e.events.any({ x => x is .Connected { .. } }) { plug(mut e, mut poller, now) }

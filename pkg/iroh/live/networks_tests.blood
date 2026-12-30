@@ -233,6 +233,25 @@ test "after a change of network nothing goes out before the sockets are others" 
     } } }
 }
 
+test "a goodbye that waits at a socket is read before a change of network has it closed, with work too" {
+    provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
+        let p = straight()?
+        let poller = iroh.Endpoint.lend(p.b)?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+        iroh.Endpoint.close(p.a)?
+        std.sys.Clock.sleep(std.time.millis(20))
+        iroh.Endpoint.network_changed(p.b)
+        let (end, heard) = (std.sys.Clock.now() + SECOND, false)
+        while !heard && std.sys.Clock.now() < end {
+            iroh.Endpoint.work(p.b, mut poller, mut events, mut ready, 50 * MILLI)?
+            heard = events.any({ e => e is .Closed { .. } })
+        }
+        assert heard
+        iroh.Endpoint.close(p.b)?
+    } } }
+}
+
 test "a socket that died comes back at another port when somebody has taken its own, and the app hears of it" {
     provide { std.sys.Host, bquic.native.Native, Fate.Told } { provide { FateNet, FatePoll } { provide { Live } {
         let p = straight()?
