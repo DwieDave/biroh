@@ -863,9 +863,9 @@ test "of the tokens of others only so many are kept, and each is shown once, to 
         let kept = e.door.tokens.len()
         let first = e.door.tokens[0].peer == id_of(1)
         let shown: Vec<str> = []
-        for (peer, at) in [(id_of(2), Option<std.sys.SocketAddr>.None), (id_of(1), .Some(there)), (id_of(1), .Some(here)), (id_of(1), .None)] { shown.push(e.take_token(peer, at).to_str() ?? "?") }
+        for (peer, at) in [(id_of(2), Option<std.sys.SocketAddr>.None), (id_of(1), .Some(there)), (id_of(1), .Some(here)), (id_of(1), .None)] { shown.push(if e.take_token(peer, at) is .Some(k) { k.token.to_str() ?? "?" } else { "none" }) }
         end_close(move e, std.sys.Clock.now())
-        assert kept == 256 && first && shown == ["", "", "255", "254"]
+        assert kept == 256 && first && shown == ["none", "none", "255", "254"]
     }
 }
 

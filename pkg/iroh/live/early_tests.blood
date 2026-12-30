@@ -306,7 +306,12 @@ priv fn comes_back(mut a: End, mut b: End, both_keep: bool) -> str
     let seed = b.key.to_bytes()
     std.mem.replace(mut b.tls, bquic.ServerTlsCtx.with_raw_key(raw_config(seed, ["x"])) catch { q => fail of_quic(q) }).close()
     if ring(mut a, mut b, [9])? != ([false], 0) { return "a ticket from before the restart" }
-    if ring(mut a, mut b, [10])? != ([true], 1) { "no more tickets after that" } else { "" }
+    if ring(mut a, mut b, [10])? != ([true], 1) { return "no more tickets after that" }
+    // Nothing early here: that is an ordinary dial, which goes on with the ticket, and what only this address gave us stays.
+    let tokens = a.door.tokens.len()
+    let _ = end_connect_with(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [std.sys.SocketAddr.localhost(9)] }, iroh.Dial { alpns: ["x"], early: true }, 11, std.sys.Clock.now())?
+    if tokens == 0 || a.door.tokens.len() != tokens { return "${a.door.tokens.len()} of $tokens tokens left" }
+    if a.lines.len_linear() != 1 || a.lines[0].wide is .Some(_) || a.lines[0].early || !a.tickets.is_empty() { "half an early dial" } else { "" }
 }
 
 test "the next call to a peer goes on with a ticket, each ticket once, and nobody has to keep any" {
@@ -318,7 +323,7 @@ test "the next call to a peer goes on with a ticket, each ticket once, and nobod
         }
         for (mine, theirs) in [(256u64, 256u64), (0, 256), (256, 0)] {
             let a = end_bind(k1, iroh.Config { alpns: ["x"], tickets: mine, listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
-            let b = end_bind(k2, iroh.Config { alpns: ["x"], tickets: theirs, listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
+            let b = end_bind(k2, iroh.Config { alpns: ["x"], tickets: theirs, give_tokens: true, listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
                 end_close(move a, std.sys.Clock.now())
                 fail x
             } }

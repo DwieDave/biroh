@@ -122,14 +122,14 @@ Peers agree on X25519 with ML-KEM-768 if both have it, and otherwise on X25519 a
 
 ## Coming back to a peer
 
-After each connection the peer gives us a ticket for the next one, as with iroh. With it both ends agree on new keys as always, but neither signs anything, so the connection is there sooner. It happens by itself, and nothing is sent early: that is [`take_early`](../pkg/iroh/endpoint.blood), which stays off unless you turn it on. A ticket that is too old, or that a peer no longer knows, leads to an ordinary handshake.
+Whoever calls a peer gets a ticket for the next call, as with iroh. With it both ends agree on new keys as always, but neither signs anything, so the connection is there sooner. It happens by itself, and nothing is sent early: that is [`take_early`](../pkg/iroh/endpoint.blood), which stays off unless you turn it on. A ticket that is too old, or that a peer no longer knows, leads to an ordinary handshake.
 
 - **Whoever watches the line** can tell from the first packet that the caller has a ticket, so that the two spoke before. The ticket doesn't say from which connection it came: it was encrypted when it was given, and each is shown once.
 - **The peer** knows us by our id anyway.
-- **Whoever steals a ticket from the memory of an endpoint** can pass for that endpoint at this one peer, and for the peer at that endpoint, until it runs out: after two hours with biroh. The endpoint's key lies in the same memory, and with it they can do more.
+- **Whoever steals a ticket from the memory of an endpoint** can pass for that endpoint at this one peer, and for the peer at that endpoint, until it runs out. With biroh that is two hours after both last signed, however often somebody came back since. The endpoint's key lies in the same memory, and with it they can do more.
 - **If you turn somebody away, do it by the id** in `Event.Connected` or `Event.Knocking`, every time. It is there after a ticket too.
 
-`tickets` says how many are kept, 256 unless you change it. They are gone when the endpoint closes. With `tickets: 0` an endpoint keeps none, and gives none unless `take_early` is on. Every connection then begins with an ordinary handshake.
+`tickets` says how many are kept, 256 unless you change it. They are gone when the endpoint closes. With `tickets: 0` an endpoint keeps none, and gives none unless `take_early` is on. An endpoint that is called remembers its last 256 tickets, and whoever comes back with an older one makes an ordinary handshake.
 
 ## Settings
 

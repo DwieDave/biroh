@@ -34,7 +34,7 @@ priv struct Waiting { raw: u64, who: bquic.Caller, peer: Option<iroh.EndpointId>
 priv struct Answered { dcid: bquic.wire.ConnectionId, peer: Option<iroh.EndpointId>, far: std.sys.SocketAddr, packet: std.bytes.Bytes, until: u64, next: Option<(bquic.wire.ConnectionId, u64)> = .None }
 
 /// From `peer`, which gave it to us at its address `at`.
-priv struct Kept { peer: iroh.EndpointId, at: std.sys.SocketAddr, token: std.bytes.Bytes }
+struct Kept { peer: iroh.EndpointId, at: std.sys.SocketAddr, token: std.bytes.Bytes }
 
 struct Door {
     asks: bool,
@@ -144,15 +144,15 @@ fn Door.keep(mut d: Door, peer: iroh.EndpointId, at: std.sys.SocketAddr, move to
     d.tokens.push(Kept { peer, at, token: move token })
 }
 
-/// The newest token of `peer`, at that address if one is named. Empty for none. Each is shown once, or whoever watches the line could tell
+/// The newest token of `peer`, at that address if one is named. Each is shown once, or whoever watches the line could tell
 /// that both calls are ours.
-fn End.take_token(mut e: End, peer: iroh.EndpointId, at: Option<std.sys.SocketAddr>) -> std.bytes.Bytes {
+fn End.take_token(mut e: End, peer: iroh.EndpointId, at: Option<std.sys.SocketAddr>) -> Option<Kept> {
     let k = e.door.tokens.len()
     while k > 0 {
         k -= 1
-        if e.door.tokens[k].peer == peer && (at ?? e.door.tokens[k].at) == e.door.tokens[k].at && move e.door.tokens.try_remove(k) is .Some(t) { return t.token }
+        if e.door.tokens[k].peer == peer && (at ?? e.door.tokens[k].at) == e.door.tokens[k].at { return e.door.tokens.try_remove(k) }
     }
-    std.bytes.Bytes.new()
+    .None
 }
 
 priv fn Answered.awaits(t: Answered, dcid: bquic.wire.ConnectionId, from: Option<iroh.EndpointId>) -> bool { from != .None && t.peer == from && t.next is .Some((id, _)) && id == dcid }

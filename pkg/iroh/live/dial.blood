@@ -149,8 +149,9 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
     how.resume = true
     let ticket = if e.take_ticket(peer, alpns) is .Some(t) { t.secret } else { std.bytes.Bytes.new() }
     defer ticket.zeroize()
+    let token = if e.take_token(peer, .Some(far)) is .Some(k) { k.token } else { std.bytes.Bytes.new() }
     let mail_most = how.datagram_receive_buffer
-    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, ticket, e.take_token(peer, .Some(far))) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, ticket, token) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,
