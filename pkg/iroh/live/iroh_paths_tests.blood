@@ -265,8 +265,8 @@ priv layer TownNet: std.sys.Net needs { std.sys.Net, Town } {
     ..
 }
 
-/// Two endpoints of ours, on one relay, and what everybody can reach.
-linear struct Scene { relay: Vec<RelayServer>, four: Reflector, six: Reflector, mail: std.os.Fd, mail6: std.os.Fd, a: iroh.Binding, b: iroh.Binding, for_a: std.sys.Poller, for_b: std.sys.Poller, tick: u64 }
+/// Two endpoints of ours, on one relay, and what everybody can reach. `six_first`: what comes over IPv6 is dealt with before IPv4's of the same millisecond.
+linear struct Scene { relay: Vec<RelayServer>, four: Reflector, six: Reflector, mail: std.os.Fd, mail6: std.os.Fd, a: iroh.Binding, b: iroh.Binding, for_a: std.sys.Poller, for_b: std.sys.Poller, tick: u64, six_first: bool }
 
 priv fn mailman(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, Town } fails { std.sys.IoError } {
     let fd = std.sys.bind_udp(at)?
@@ -314,7 +314,7 @@ priv fn Scene.with(a: Vec<u64>, b: Vec<u64>, relay_at: std.sys.SocketAddr, wide:
     let for_a = iroh.Endpoint.lend(x)?
     errdefer std.sys.Poll.close(mut for_a) ?? ()
     let for_b = iroh.Endpoint.lend(y)?
-    Scene { relay: move relay, four: move four, six: move six, mail: move mail, mail6: move mail6, a: x, b: y, for_a: move for_a, for_b: move for_b, tick: 5 }
+    Scene { relay: move relay, four: move four, six: move six, mail: move mail, mail6: move mail6, a: x, b: y, for_a: move for_a, for_b: move for_b, tick: 5, six_first: false }
 }
 
 priv fn Scene.close(move s: Scene) needs { std.sys.Host, bquic.native.Native, iroh.Endpoint, Admission } {
@@ -336,16 +336,15 @@ priv const RESTLESS: u8 = 0
 
 priv fn gets_another() -> bool needs { std.sys.Random } { RESTLESS > 0 && (std.sys.Random.bytes(1) ?? [0])[0] < RESTLESS }
 
-/// Some made-up milliseconds, and what the two have to say. What comes over IPv6 is there before IPv4's: of two ways as fast as each other the
-/// one that is proven first stays, and which one that is must not depend on what the system hands over first.
+/// Some made-up milliseconds, and what the two have to say.
 priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     Town.pass(s.tick)
     let (mail, news): (Vec<(std.sys.SocketAddr, std.bytes.Bytes)>, Vec<(bool, iroh.Event)>) = (Town.collect(), [])
-    if mail.any({ m => !m.0.is_v4() }) {
+    if s.six_first && mail.any({ m => !m.0.is_v4() }) {
         for (to, bytes) in mail { if !to.is_v4() { let _ = std.sys.Net.send_to(s.mail6, to, bytes.view_of()) ?? 0 } }
         s.settle(mut news)?
     }
-    for (to, bytes) in mail { if to.is_v4() { let _ = std.sys.Net.send_to(s.mail, to, bytes.view_of()) ?? 0 } }
+    for (to, bytes) in mail { if to.is_v4() { let _ = std.sys.Net.send_to(s.mail, to, bytes.view_of()) ?? 0 } else if !s.six_first { let _ = std.sys.Net.send_to(s.mail6, to, bytes.view_of()) ?? 0 } }
     s.settle(mut news)?
     news
 }
@@ -560,7 +559,8 @@ test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
                 for (to4, to6) in [(true, false), (false, true), (true, true)] {
                     provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
                         let got = moves(first, (.Home, v4, v6), (.Home, to4, to6))?
-                        // Long before the minute after which it would look again by itself.
+                        // Here it takes less than a second. Right after connecting it can take some five: whoever is called takes five rounds at once
+                        // and then one every 5 s, and connecting used some. By itself the other would look again only after a minute.
                         assert got.0 is .Some(ms) && ms < 5_000 && got.1 is .Some(_)
                     } } }
                 }
@@ -668,6 +668,8 @@ priv fn taken(four: u64, six: u64) -> u64 needs { std.sys.Host, bquic.native.Nat
     let s = Scene.new([Town.build(.Home, true, true)], [Town.build(.Home, true, true)])?
     defer s.close()
     s.tick = 1
+    // Of two ways as fast as each other the one that is proven first stays. The system would decide which one that is.
+    s.six_first = true
     for x in houses_of(s.a)? { Town.pave(x, Road { ms: if x.is_v4() { four } else { six } }) }
     let .Some(pair) = s.meet()? else { fail std.NotFound {} }
     // Some thirty round trips on the slowest.
