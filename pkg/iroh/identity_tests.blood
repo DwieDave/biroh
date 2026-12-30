@@ -87,6 +87,32 @@ test "accepts exactly the encodings iroh accepts as points" {
     }
 }
 
+test "takes the points of small order, as iroh does, and tells 256 random values apart as iroh does" {
+    // 0, 1, p - 1 and the four of order 8 (two y), each with and without the sign bit. For 1 and p - 1 x is 0.
+    for y in [
+        "00000000000000000000000000000000000000000000000000000000000000", "01000000000000000000000000000000000000000000000000000000000000", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc",
+    ] {
+        for last in if y.starts_with("ec") { ["7f", "ff"] } else if y.starts_with("c7") { ["7a", "fa"] } else if y.starts_with("26") { ["05", "85"] } else { ["00", "80"] } { assert (try EndpointId.parse("$y$last")).is_ok() }
+    }
+    // What curve25519-dalek 5.1.0, which iroh uses, says of these, and big numbers in Python too.
+    let known = [
+        "0111001101011100110101111000110010101110100100010010010010111000",
+        "1111110000010101000110011100110011011111000000010101001001011011",
+        "1011011111000101000011111111011001010101000101000101110011010111",
+        "0001011000000001111011111010001100001001110011000101001011001011",
+    ]
+    let x: u64 = 4_711
+    for k in 0..256u64 {
+        let b: [u8; 32] = [0u8; 32]
+        for i in 0..32 {
+            x = x * 48_271 % 2_147_483_647
+            b[i] = ((x >> 8) & 0xff).to_u8()
+        }
+        assert is_point(b) == (known[k / 64].byte(k % 64) == '1')
+    }
+}
+
 test "refuses another key, message or signature" {
     let key = SecretKey.from_bytes([0x42; 32])
     defer key.wipe()
