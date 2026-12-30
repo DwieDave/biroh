@@ -1,5 +1,14 @@
 # Changes
 
+## 0.4.1
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.7, and no app needs another change.
+
+- **An endpoint is logged in at a relay with TLS one round trip sooner,** as with iroh. It works both ways between biroh and iroh, and a relay that doesn't know it asks as before.
+- **A connection begins with less work:** the endpoint prepares its key for calls once, at `bind`.
+- **On Linux an endpoint notices at once that an interface was set down.** Without IPv6 it could miss that.
+- **News of a change of network that the system lost is made up for.** The endpoint compares its IPv4 addresses once a minute, if it is awake anyway.
+
 ## 0.4.0
 
 bquic is v0.3.7 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. What bquic mended is in [its own list](https://github.com/DwieDave/bquic/blob/v0.3.7/docs/changes.md).
