@@ -524,9 +524,12 @@ priv shareable service Place {
     fn has_word() -> bool;
     fn refuse();
     fn refuses() -> bool;
+    /// The real system is not listened to any more.
+    fn cut_off();
+    fn is_cut_off() -> bool;
 }
 
-priv struct Placed { addrs: Vec<str>, slept: i64, words: Vec<Vec<u8>> = [], refuses: bool = false }
+priv struct Placed { addrs: Vec<str>, slept: i64, words: Vec<Vec<u8>> = [], refuses: bool = false, cut_off: bool = false }
 
 priv fn drop_place(move all: std.sync.Shared<std.sync.Mutex<Placed>>) { std.sync.Shared.release_mutex<Placed>(move all) }
 
@@ -545,12 +548,18 @@ priv layer Place.Told: Place {
     fn has_word() -> bool { std.sync.Shared.with_mutex(all) { mut s => !s.words.is_empty() } }
     fn refuse() { std.sync.Shared.with_mutex(all) { mut s => s.refuses = true } }
     fn refuses() -> bool { std.sync.Shared.with_mutex(all) { mut s => s.refuses } }
+    fn cut_off() { std.sync.Shared.with_mutex(all) { mut s => s.cut_off = true } }
+    fn is_cut_off() -> bool { std.sync.Shared.with_mutex(all) { mut s => s.cut_off } }
 }
 
-/// Whether the system has something to tell. `refuses`: it does not even let us ask.
+/// Whether the system has something to tell. `refuses`: it does not even let us ask. The real one is kept out: what happens to this machine
+/// meanwhile is no part of a test.
 priv layer PlacePoll: std.sys.Poll needs { std.sys.Poll, Place } {
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
-        if token.raw == NEWS && Place.refuses() { fail std.sys.io(.Invalid, "") }
+        if token.raw == NEWS {
+            if Place.refuses() { fail std.sys.io(.Invalid, "") }
+            return Place.cut_off()
+        }
         std.sys.Poll.register(mut p, fd, token, interest)?
     }
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
@@ -572,7 +581,10 @@ priv layer PlaceNet: std.sys.Net needs { std.sys.Net, Place } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     /// Of all that this could read the tests here have only the system's news.
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        let .Some(m) = Place.word() else { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        let .Some(m) = Place.word() else {
+            if Place.is_cut_off() { fail std.sys.io(.WouldBlock, "") }
+            return std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        }
         into.push_bytes(m)
         m.len()
     }
