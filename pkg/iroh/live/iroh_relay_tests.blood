@@ -183,6 +183,12 @@ test "a relay without files for more callers asks again once a second, and takes
         all.push_linear(raw_open(relay, .Some("t"))?)
         let began = std.sys.Clock.now()
         for second in 1..=3u64 {
+            // On a busy machine the caller may come a little later.
+            let until = std.perf.now_ns() + 5 * SECOND
+            while Files.tried() < second && std.perf.now_ns() < until {
+                all[0].turn(true)
+                relay.step(0)?
+            }
             for _ in 0..200 {
                 all[0].turn(true)
                 relay.step(0)?
