@@ -430,8 +430,11 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.no_room(i, now) }
     }
-    // A peer that has named its addresses is asked there by the round, which needs the room.
-    if works || !e.lines[i].quic.peer_addresses().is_empty() { e.lines[i].punch.untried.clear() }
+    if works { e.lines[i].punch.untried.clear() }
+    // Where the peer says that it is the round asks, and first: it needs the room. But a server may be reached at an address that it does not know of.
+    let named = e.lines[i].quic.peer_addresses()
+    e.lines[i].punch.untried.retain { a => !named.contains(a) }
+    let turn = if named.is_empty() || e.lines[i].punch.untried.is_empty() { 0 } else if e.lines[i].punch.begun is .Some(t) { t + SECOND } else { now + SECOND }
     if good { return }
     if waits {
         e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, e.lines[i].punch.waits)
@@ -439,7 +442,8 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     }
     // Several at once, as in a dial. One that leads nowhere is given up only after many seconds, so behind as many of those as there is room for
     // the next may come too late.
-    for a in e.lines[i].punch.untried.clone() {
+    if now < turn { e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, turn) }
+    for a in if now < turn { [] } else { e.lines[i].punch.untried.clone() } {
         if e.sock_to(a) is .Some(s) && (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, a, true, now)).is_err() {
             e.no_room(i, now)
             break

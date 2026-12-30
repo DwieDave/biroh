@@ -41,6 +41,8 @@ priv shareable service Town {
     /// Socket `at` is in these networks from now on.
     fn move_in(at: std.sys.SocketAddr, nets: Vec<u64>);
     fn pave(at: std.sys.SocketAddr, road: Road);
+    /// What this socket of ours is called outside of its network. It does not hear of it.
+    fn outside(at: std.sys.SocketAddr) -> std.sys.SocketAddr;
     fn widen(net: u64, lane: u64);
     /// Other losses than before, and how many packets were lost so far.
     fn shake(dice: u64) -> u64;
@@ -180,6 +182,7 @@ priv layer Town.Built: Town {
         }
     }
     fn pave(at: std.sys.SocketAddr, road: Road) { std.sync.Shared.with_mutex(map) { mut m => if m.house(at.is_v4(), at.port()) is .Some(k) { m.houses[k].road = road } } }
+    fn outside(at: std.sys.SocketAddr) -> std.sys.SocketAddr { std.sync.Shared.with_mutex(map) { mut m => m.name(m.nets_of(at.is_v4(), at.port())[0], at.is_v4(), at.port(), at) } }
     fn widen(net: u64, lane: u64) { std.sync.Shared.with_mutex(map) { mut m => m.nets[net].lane = lane } }
     fn shake(dice: u64) -> u64 { std.sync.Shared.with_mutex(map) { mut m =>
         m.dice = dice
@@ -561,15 +564,16 @@ test "whoever leaves a router that cannot be got through for one that can goes d
 
 /// a, which called b on an open address without a relay, moves from one network to another. `silent`: they have a relay, which falls
 /// silent at that moment. `trusted`: b names its addresses. a dials `dead` others first, where nobody is. `most`: the
-/// `max_paths` of a, of this dial and of b. The same as from `moves`.
-priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool, silent: bool, trusted: bool, dead: u64, most: (u64, u64, u64)) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
-    let (old, new, still) = (Town.build(.Home, from.0, from.1), Town.build(.Home, to.0, to.1), Town.build(.Street, true, true))
+/// `max_paths` of a, of this dial and of b. `hidden`: b is reached at another address
+/// than its own, and does not know of it. The same as from `moves`.
+priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool, silent: bool, trusted: bool, dead: u64, most: (u64, u64, u64), hidden: bool) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+    let (old, new, still) = (Town.build(.Home, from.0, from.1), Town.build(.Home, to.0, to.1), Town.build(if hidden { .Open } else { .Street }, true, true))
     let s = Scene.with([old], [still], std.sys.SocketAddr.localhost(0), false, silent, most.0, most.2)?
     defer s.close()
     s.six_first = six_first
     let there = iroh.EndpointAddr { id: id_of(0x77) }
     for k in 0..dead { there.direct.push(std.sys.SocketAddr.parse(if k % 2 == 0 { "192.0.2.${100 + k}:9" } else { "[2001:db8::${100 + k}]:9" }) ?? std.sys.SocketAddr.localhost(9)) }
-    for x in houses_of(s.b)? { there.direct.push(x) }
+    for x in houses_of(s.b)? { there.direct.push(Town.outside(x)) }
     let .Some(pair) = (if silent { s.meet()? } else { s.call(there, trusted, most.1)? }) else { fail std.NotFound {} }
     if s.direct(pair, 5_000)? is .None || s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
     // What is still on its way would go to a socket that is about to be replaced, and the town would wait for it.
@@ -610,11 +614,12 @@ test "without a relay, or with one that falls silent, a caller goes on from anot
         // With both it uses the one that came first, here IPv6 if that is `six_first`. The last one can stay where it is.
         // Whoever is not trusted has only the addresses it dialled. Those where nobody is may not take the room that a trusted one's need.
         let all = (8u64, 8u64, 8u64)
-        for (silent, trusted, dead, most) in [(false, true, 0u64, all), (true, true, 0, all), (false, false, 0, all), (false, false, 6, all), (false, true, 12, all), (false, true, 12, (8, 3, 8)), (false, false, 0, (3, 8, 8)), (false, false, 0, (3, 3, 8)), (false, true, 12, (8, 8, 4))] {
+        for (silent, trusted, dead, most, hidden) in [(false, true, 0u64, all, false), (true, true, 0, all, false), (false, false, 0, all, false), (false, false, 6, all, false), (false, true, 12, all, false), (false, true, 12, (8, 3, 8), false), (false, false, 0, (3, 8, 8), false), (false, false, 0, (3, 3, 8), false), (false, true, 12, (8, 8, 4), false), (false, true, 0, all, true)] {
             for (from, to, six_first) in [((true, false), (false, true), false), ((false, true), (true, false), false), ((true, true), (false, true), false), ((true, true), (true, false), true), ((true, true), (true, true), false)] {
                 provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
-                    let got = moves_alone(from, to, six_first, silent, trusted, dead, most)?
-                    assert got.0 is .Some(ms) && ms < 1_000 && got.1 is .Some(_)
+                    let got = moves_alone(from, to, six_first, silent, trusted, dead, most, hidden)?
+                    // An address that b does not know of comes a second after those that it named.
+                    assert got.0 is .Some(ms) && ms < (if hidden { 1_100 } else { 1_000 }) && got.1 is .Some(_)
                 } } }
             }
         }
