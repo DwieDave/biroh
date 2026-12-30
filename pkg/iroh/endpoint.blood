@@ -469,9 +469,11 @@ pub shareable service Endpoint {
     /// The next event, after waiting up to `timeout_ms` for one, and longer while it looks up the relay's name.
     fn next(at: Binding, timeout_ms: u64) -> Option<Event> fails { Error };
     /// Gives away the poller that `next` waits with, for `work`. After that `next` is of no use here.
+    /// The app may register sockets of its own in it, with tokens larger than `WAKE` and smaller than `OURS`.
     fn lend(at: Binding) -> std.sys.Poller fails { Error };
     /// For an app that waits for its own sockets as well, on the same thread: sends what is due, waits up to
     /// `timeout_ns`, and takes in what came. `events` and `ready`, the app's sockets, are only what is new.
+    /// Fails if one of those has a token that is the endpoint's, as far as it can tell: see `lend`.
     fn work(at: Binding, mut poller: std.sys.Poller, mut events: Vec<Event>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64) fails { Error };
     /// The answer to `LookUp`, as `std.sys.Dns` gives it. None when there is no such name.
     fn found(at: Binding, host: str, addrs: Vec<str>) fails { Error };

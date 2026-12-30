@@ -140,6 +140,26 @@ test "an app's socket and the endpoint end the same wait" {
     }
 }
 
+test "work says so when a socket of the app has a token of the endpoint's" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
+        defer iroh.Endpoint.close(a) ?? ()
+        let poller = iroh.Endpoint.lend(a)?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let (ours, theirs) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move ours)
+        defer std.sys.Net.close_quiet(move theirs)
+        let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
+        let _ = std.sys.Net.send(theirs, b"k")?
+        for (raw, fine) in [(iroh.WAKE + 1, true), (iroh.OURS - 1, true), (iroh.OURS + 1_000, false), (std.u64.MAX, false)] {
+            std.sys.Poll.register_fd(mut poller, ours.borrow(), std.sys.Token { raw }, std.sys.Interest.of(.Readable))?
+            let went = try iroh.Endpoint.work(a, mut poller, mut events, mut ready, 1_000_000_000)
+            assert if fine { went.is_ok() && ready.any({ r => r.token.raw == raw }) } else { went is .Err(.Invalid { why }) && why.contains("$raw") }
+            std.sys.Poll.deregister_fd(mut poller, ours.borrow())?
+        }
+    }
+}
+
 /// Runs both until the relay has `count` guests, and `a` said whether it is there.
 priv fn until_guests(mut relay: RelayServer, a: iroh.Binding, mut poller: std.sys.Poller, count: u64) -> bool
     needs { iroh.Endpoint, bquic.native.Native, Admission, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { iroh.Error }

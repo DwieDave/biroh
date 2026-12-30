@@ -143,7 +143,7 @@ Most are in `iroh.Config` and count for every connection of an endpoint: how man
 
 ## Your own event loop
 
-`next` waits and does the work. If your app waits for other sockets too, take the poller with `lend` and call `work` instead. `work` never looks up names, because a resolver can take many seconds. It hands you `Event.LookUp`, and the relay stays down until you pass the answer to `found`.
+`next` waits and does the work. If your app waits for other sockets too, take the poller with `lend` and call `work` instead. Give your sockets tokens larger than `iroh.WAKE` and smaller than `iroh.OURS`: all others are the endpoint's, and you never hear of a socket that has one. `work` never looks up names, because a resolver can take many seconds. It hands you `Event.LookUp`, and the relay stays down until you pass the answer to `found`.
 
 ## iPhone
 

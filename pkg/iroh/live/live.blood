@@ -1308,6 +1308,9 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
     // The app gathers packets while it handles these.
     s.ends[i].flood = false
     events = std.mem.replace(mut s.ends[i].events, [])
+    // Nobody would ever read that socket, and every wait would end at once. One of ours that has just gone has a smaller token.
+    let most = iroh.OURS + s.ends[i].linked
+    for r in ready { if r.token.raw > most { fail .Invalid { why: "a socket of the app has token ${r.token.raw}, which is the endpoint's: only those between iroh.WAKE and iroh.OURS are the app's" } } }
 }
 
 priv fn State.lend(mut s: State, at: iroh.Binding) -> std.sys.Poller needs { std.sys.Poll } fails { iroh.Error } {
