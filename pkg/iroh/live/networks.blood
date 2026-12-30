@@ -155,6 +155,8 @@ priv const LOOKS_AFTER: u64 = 3
 const NEWS: u64 = 0
 /// So long after the first sign of a change it has to be the same still, as in iroh.
 priv const SETTLED_NS: u64 = 250 * MILLI
+/// A Mac keeps some 40 messages for us and drops the rest without a word. After so many at once some may be missing.
+priv const MANY_NEWS: u64 = 16
 /// So old may the last look be where the system tells us, for news can get lost. Nobody wakes up for it.
 priv const STALE_NS: u64 = 60 * SECOND
 /// While there is no address at all, the next one is not to wait long.
@@ -167,8 +169,8 @@ priv const SLEPT_NS: i64 = 7_500_000_000
 priv struct Whereabouts { v4: Vec<u32>, out_v4: Option<std.sys.IpAddr>, out_v6: Option<std.sys.IpAddr> }
 
 /// `v6` is our IPv6 address, asked for at `bind` and whenever the network changes. `had` is where it was at the last look, `next` where it seems to be now, `ahead` how far the wall clock was before the other at `checked`, and `told` the machine's addresses when the app last heard of ours.
-/// `rang`: the system has news. `more`: so many looks are to follow.
-struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, looked: u64 = 0, checked: u64 = 0, ahead: i64 = 0, told: Vec<std.sys.SocketAddr> = [], rang: bool = false, more: u64 = 0 }
+/// `rang`: the system has news. `more`: so many looks are to follow. `apart`: until then its socket is not in the poller, 0 if it is.
+struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, looked: u64 = 0, checked: u64 = 0, ahead: i64 = 0, told: Vec<std.sys.SocketAddr> = [], rang: bool = false, more: u64 = 0, apart: u64 = 0 }
 
 /// Whether a message of the system says that an address or a route came or went. Linux does not name the IPv4 routes that go with an
 /// interface, so there an interface counts too. On a Mac its type is the fourth byte, on Linux the fifth
@@ -200,15 +202,17 @@ fn news_from(move fd: Option<std.os.Fd>, mut poller: std.sys.Poller) -> Vec<std.
     news
 }
 
-/// Reads what the system told, and has us look if it is about where we are.
+/// Reads what the system told, and has us look if it is about where we are. On a busy Mac it tells of thousands of failed lookups a minute,
+/// and each would end a wait. So after the first the socket is left alone for a while, and then read at once, until nothing more came.
 fn End.hear_news(mut e: End, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
     e.watch.rang = false
-    let (message, moved, failed) = (std.bytes.Bytes.new(), false, 0u64)
+    let (message, moved, failed, came) = (std.bytes.Bytes.new(), false, 0u64, 0u64)
     for _ in 0..1_000 {
         if e.news.is_empty_linear() || failed > 1 { break }
         message.clear()
         match try std.sys.Net.recv(e.news.view_linear()[0], mut message) {
             .Ok(n) => {
+                came += 1
                 failed = if n == 0 { 2 } else { 0 }
                 moved = moved || tells_of_move(message.view_of())
             },
@@ -220,15 +224,26 @@ fn End.hear_news(mut e: End, mut poller: std.sys.Poller, now: u64) needs { std.s
             },
         }
     }
+    if failed <= 1 && !e.news.is_empty_linear() {
+        if came > 0 {
+            if e.watch.apart == 0 { std.sys.Poll.deregister_fd(mut poller, e.news.view_linear()[0].borrow()) ?? () }
+            e.watch.apart = now + SETTLED_NS
+        } else if e.watch.apart > 0 {
+            // What came since the last read rings at once.
+            e.watch.apart = 0
+            if (try std.sys.Poll.register_fd(mut poller, e.news.view_linear()[0].borrow(), std.sys.Token { raw: NEWS }, std.sys.Interest.of(.Readable))).is_err() { failed = 2 }
+        }
+    }
     if failed > 1 {
+        e.watch.apart = 0
         std.Vec.drain_with(move std.mem.replace(mut e.news, Vec.new_linear())) { move x =>
             std.sys.Poll.deregister_fd(mut poller, x.borrow()) ?? ()
             std.sys.Net.close_quiet(move x)
         }
         moved = true
     }
-    if !moved { return }
-    e.watch.more = LOOKS_AFTER
+    if !moved && (std.os.linux() || came < MANY_NEWS) { return }
+    if moved { e.watch.more = LOOKS_AFTER }
     // Any program can have the system talk, so much news is still no more than one look in a while.
     e.watch.at = std.num.min(e.watch.at, std.num.max(now, e.watch.looked + SETTLED_NS))
 }

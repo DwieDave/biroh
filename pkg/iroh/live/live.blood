@@ -1056,7 +1056,7 @@ priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u
 
 /// Does what is due, and sends what there is to send.
 fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
-    if e.watch.rang { e.hear_news(mut poller, now) }
+    if e.watch.rang || (e.watch.apart > 0 && now >= e.watch.apart) { e.hear_news(mut poller, now) }
     e.watch_tick(now)
     // Before anything goes out: an answer to the old socket would be lost.
     if e.socks.view_linear().any({ s => s.mend != .Fine }) { e.refit(mut poller, mut count, now) }
@@ -1209,6 +1209,7 @@ fn End.idle_ns(mut e: End, limit: u64, now: u64) -> u64 needs { bquic.native.Nat
     for d in e.dials { next = std.num.min(next, d.until) }
     for l in e.lost { next = std.num.min(next, l.at) }
     next = std.num.min(next, e.watch.at)
+    if e.watch.apart > 0 { next = std.num.min(next, e.watch.apart) }
     for m in e.mapper.view_linear() { next = std.num.min(next, m.due(now)) }
     next = std.num.min(next, e.door.due())
     next = std.num.min(next, e.lookup_due())
