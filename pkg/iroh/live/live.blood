@@ -1024,9 +1024,9 @@ fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Nativ
 
 /// Takes in packets `at` to `end`, which came to our address `s`.
 priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    // Two packets that are full. Only answers to what we send are shorter.
-    if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 { e.flood = true }
     for k in at..end { if b.addr(k) is .Some(from) { e.take_udp(s, b.packet(k), from, mut count, now) } }
+    // Two packets that are full. Only answers to what we send are shorter. A handshake has some too, but nothing gains by waiting for more of it.
+    if b.len() > 1 && b.packet(0).len() + b.packet(1).len() > 2_000 && !e.lines.view_linear().any({ l => l.begins }) { e.flood = true }
 }
 
 /// Does what is due, and sends what there is to send.

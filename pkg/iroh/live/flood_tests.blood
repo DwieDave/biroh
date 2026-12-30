@@ -261,6 +261,8 @@ priv fn answers_to_two(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Nat
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Clock.sleep(std.time.nanos(50 * MILLI))
     e.take_in(mut count, std.sys.Clock.now())
+    // It is full, but nothing is to come after it.
+    assert !e.flood
     e.tend(mut poller, mut count, std.sys.Clock.now())
     std.sys.Clock.sleep(std.time.nanos(50 * MILLI))
     while (try std.sys.Net.recv_from(fd, mut packet, 2_048)) is .Ok(_) { came += 1 }
