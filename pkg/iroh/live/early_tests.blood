@@ -43,6 +43,8 @@ priv fn dial_early(a: iroh.Binding, b: iroh.Binding, to: iroh.EndpointAddr, take
     let conn = iroh.Endpoint.connect_with(a, to, at_once())?
     let stream = iroh.Endpoint.open(conn)?
     say(stream, "early")?
+    // It goes with our next round. After the answer it would no longer be early.
+    assert iroh.Endpoint.next(a, 0)? == .None
     let theirs: Option<iroh.Stream> = .None
     let (shown, up) = (0u64, 0u64)
     let over: Option<bool> = .None

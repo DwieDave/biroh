@@ -66,6 +66,8 @@ priv linear struct Line {
     bulk: bool = false,
     /// Took packets that nothing was made of yet.
     heard: bool,
+    /// It took one before it was a connection: it is answered in the same round.
+    begins: bool = false,
     /// The app or our search for a path did something with it since `flush`, or not all could leave: QUIC may have something to send. For
     /// everything else that gives it something there is a packet or a timer, but for its search for a longer packet, which can wait for one.
     touched: bool = true,
@@ -727,7 +729,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
             if wide { e.answered(i, if from == .None { .Some((near, far)) } else { .None }) }
         }
         // But at once while it is no connection yet: one that just became one must not lose its place to the next packet.
-        if broken.is_some() || !e.lines[i].up { e.after(i, broken, now) } else { e.lines[i].heard = true }
+        if broken.is_some() { e.after(i, broken, now) } else if e.lines[i].up { e.lines[i].heard = true } else { e.begin(i, now) }
         return
     }
     if e.leaving.view_linear().find_index({ l => l.cids.contains(head.dcid) }) is .Some(k) { return e.say_again(k, packet, from, near, far, now) }
@@ -750,6 +752,13 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
         let retry = std.bytes.Bytes.new()
         if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(mut e, far, retry.view_of(), .Some(near)) }
     }
+}
+
+/// Line `i`, which is no connection yet, took a packet: passes its events on at once. Its answer goes with the others', once all that came with it is read.
+fn End.begin(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+    if !e.pass_on(i, now) { return e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" })) }
+    e.lines[i].heard = true
+    e.lines[i].begins = true
 }
 
 /// Whether one more may begin a handshake: `from` on the relay, or whoever is at `far`. For one that is `proven`
@@ -803,17 +812,18 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
         raw, quic: move c, peer: from, route: if from == .None { .Direct(far) } else { .Relayed }, via, near, incoming: true, proven, up: false, alpn: "",
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .Some(first), punch, mail_most: mail_most ?? e.transport.datagram_receive_buffer,
     })
-    e.after(e.lines.len_linear() - 1, .None, now)
+    e.begin(e.lines.len_linear() - 1, now)
 }
 
 /// After line `i` took a packet or a timer: passes its events on, sends its answers, drops it when over.
 /// `broken` is why QUIC gave up on it, if it did.
-priv fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     if !e.pass_on(i, now) {
         // It proved to be someone else than the relay said. When it only came second, nobody hears of this.
         e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" }))
         return
     }
+    e.lines[i].begins = false
     settle(mut e, i, now)
     e.flush(i, now)
     if broken == .None && !e.lines[i].quic.is_closed() && !e.lines[i].quic.is_draining() { return }
@@ -1280,8 +1290,16 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
         s.ends[i].step_links(mut poller, mut count, now)
     }
     s.count = count
-    // Whoever is no connection yet had its turn in `receive`. `after` still comes for the others.
-    for k in 0..s.ends[i].lines.len_linear() { if s.ends[i].lines[k].up && s.ends[i].lines[k].heard { let _ = s.ends[i].pass_on(k, now) } }
+    // `after` still comes for these. A handshake does not wait for the app: it is answered now.
+    let k: u64 = 0
+    while k < s.ends[i].lines.len_linear() {
+        let raw = s.ends[i].lines[k].raw
+        if s.ends[i].lines[k].begins {
+            s.ends[i].lines[k].heard = false
+            s.ends[i].after(k, .None, now)
+        } else if s.ends[i].lines[k].up && s.ends[i].lines[k].heard { let _ = s.ends[i].pass_on(k, now) }
+        if k < s.ends[i].lines.len_linear() && s.ends[i].lines[k].raw == raw { k += 1 }
+    }
     // The app gathers packets while it handles these.
     s.ends[i].flood = false
     events = std.mem.replace(mut s.ends[i].events, [])
