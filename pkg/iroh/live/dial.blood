@@ -114,11 +114,21 @@ fn End.add_address(mut e: End, raw: u64, to: iroh.EndpointAddr, now: u64) -> boo
     true
 }
 
+/// A client that takes `peer` alone. What all of them have in common is made at the first call, so whoever is only called never needs it.
+fn End.client_for(mut e: End, peer: iroh.EndpointId, alpns: Vec<str>) -> bquic.ClientTlsCtx needs { bquic.native.Native } fails { iroh.Error } {
+    if e.caller.is_empty_linear() {
+        let seed = e.key.to_bytes()
+        defer std.crypto.Wipe.wipe_in_place(mut seed)
+        e.caller.push_linear(bquic.RawKeyCtx.new(seed, raw_config(seed, [], e.exchange).groups) catch { q => fail of_quic(q) })
+    }
+    e.caller.view_linear()[0].to(peer.to_bytes(), alpns) catch { q => fail of_quic(q) }
+}
+
 /// Starts these ways of the dial `raw`.
 fn End.start(mut e: End, peer: iroh.EndpointId, ways: Vec<Route>, via: u64, alpn: str, raw: u64, now: u64)
     needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error }
 {
-    let tls = e.caller.to(peer.to_bytes(), if e.plan(raw) is .Some(p) { p.alpns } else { [alpn.clone()] }) catch { q => fail of_quic(q) }
+    let tls = e.client_for(peer, if e.plan(raw) is .Some(p) { p.alpns } else { [alpn.clone()] })?
     defer tls.close()
     for way in ways { e.dial(tls, peer, way, via, alpn, raw, now)? }
 }

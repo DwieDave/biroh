@@ -62,7 +62,7 @@ fn End.keep_tickets(mut e: End, i: u64) needs { bquic.native.Native } {
 /// Begins the one connection of an early dial. It has no way yet: `widen_early` gives it some.
 priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) needs { bquic.native.Native, std.sys.Random } fails { iroh.Error } {
     let .Some(plan) = e.plan(raw) else { return }
-    let tls = e.caller.to(t.peer.to_bytes(), plan.alpns) catch { q => fail of_quic(q) }
+    let tls = e.client_for(t.peer, plan.alpns)?
     defer tls.close()
     let punch = punch_new(false)?
     let c = bquic.Connection.client_returning(tls, "", plan.transport, made_up(0), made_up(raw), now, t.secret, e.take_token(t.peer, .None)) catch { q => fail of_quic(q) }
