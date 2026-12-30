@@ -32,7 +32,7 @@ priv struct Name { net: u64, v4: bool, port: u16, to: Option<std.sys.SocketAddr>
 
 priv struct Parcel { due: u64, to: std.sys.SocketAddr, bytes: std.bytes.Bytes }
 
-priv struct CityMap { now: u64, dice: u64, nets: Vec<Quarter>, houses: Vec<House>, names: Vec<Name>, parcels: Vec<Parcel>, lost: u64, hired: Vec<u16>, flying: u64, stalled: bool, numbers: Vec<std.sys.Ipv4Addr> }
+priv struct CityMap { now: u64, dice: u64, nets: Vec<Quarter>, houses: Vec<House>, names: Vec<Name>, parcels: Vec<Parcel>, lost: u64, hired: Vec<(bool, u16)>, flying: u64, stalled: bool, numbers: Vec<std.sys.Ipv4Addr> }
 
 priv shareable service Town {
     fn now() -> u64;
@@ -50,9 +50,9 @@ priv shareable service Town {
     /// What the system says are this machine's addresses.
     fn number(all: Vec<std.sys.Ipv4Addr>);
     fn numbers() -> Vec<std.sys.Ipv4Addr>;
-    /// From this port packets really go where they are sent.
-    fn hire(port: u16);
-    fn is_hired(port: u16) -> bool;
+    /// From this port packets really go where they are sent. One of the other family may have the same number.
+    fn hire(v4: bool, port: u16);
+    fn is_hired(v4: bool, port: u16) -> bool;
     /// So much was handed to the system or came out of it again. What is between did not arrive yet.
     fn flies(n: u64);
     fn lands(n: u64);
@@ -194,8 +194,8 @@ priv layer Town.Built: Town {
     fn is_flying() -> bool { std.sync.Shared.with_mutex(map) { mut m => m.flying > 0 } }
     fn stall(on: bool) { std.sync.Shared.with_mutex(map) { mut m => m.stalled = on } }
     fn is_stalled() -> bool { std.sync.Shared.with_mutex(map) { mut m => m.stalled } }
-    fn hire(port: u16) { std.sync.Shared.with_mutex(map) { mut m => m.hired.push(port) } }
-    fn is_hired(port: u16) -> bool { std.sync.Shared.with_mutex(map) { mut m => m.hired.contains(port) } }
+    fn hire(v4: bool, port: u16) { std.sync.Shared.with_mutex(map) { mut m => m.hired.push((v4, port)) } }
+    fn is_hired(v4: bool, port: u16) -> bool { std.sync.Shared.with_mutex(map) { mut m => m.hired.contains((v4, port)) } }
     fn collect() -> Vec<(std.sys.SocketAddr, std.bytes.Bytes)> {
         std.sync.Shared.with_mutex(map) { mut m =>
             let all = std.mem.take(mut m.parcels)
@@ -225,7 +225,7 @@ priv layer TownNet: std.sys.Net needs { std.sys.Net, Town } {
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let from = std.sys.Net.local_port(fd)?
-        if Town.is_hired(from) {
+        if Town.is_hired(addr.is_v4(), from) {
             Town.flies(1)
             return std.sys.Net.send_to(fd, addr, bytes)?
         }
@@ -271,7 +271,7 @@ linear struct Scene { relay: Vec<RelayServer>, four: Reflector, six: Reflector, 
 priv fn mailman(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, Town } fails { std.sys.IoError } {
     let fd = std.sys.bind_udp(at)?
     errdefer std.sys.Net.close_quiet(move fd)
-    Town.hire(std.sys.Net.local_port(fd)?)
+    Town.hire(at.is_v4(), std.sys.Net.local_port(fd)?)
     fd
 }
 
@@ -586,6 +586,14 @@ test "a connection on the relay goes on once the relay is back after a restart" 
             let said = s.ping(pair, 20_000)?
             assert said is .Some(_) && !is_direct(pair.0)?
         } } }
+    }
+}
+
+/// Else an endpoint whose IPv4 port has the number of the IPv6 postman is taken for that one, and nothing that it says arrives.
+test "in the made-up town a port counts for its own family only" {
+    provide { Town.Built } {
+        Town.hire(false, 5_000)
+        assert Town.is_hired(false, 5_000) && !Town.is_hired(true, 5_000)
     }
 }
 
