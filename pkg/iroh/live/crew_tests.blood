@@ -640,8 +640,8 @@ test "with several threads, too, who admits hears once of every connection that 
             all.push_linear(raw_at(at, "http://${at.text()}", .None)?)
             assert all_settled(mut all)
             all[6].log_in(1, "http://${at.text()}")?
-            assert all_until(mut all) { all => all[0].over }
-            assert counted() == "7 1 0"
+            // The oldest had to go. Two threads tell of the two, in any order.
+            assert all_until(mut all) { all => all[0].over && counted() == "7 1 0" }
             // Many that leave without a word, some before their thread has seen them.
             assert come_and_go(at, 4, 1, 40)?
         }
