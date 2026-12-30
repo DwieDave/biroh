@@ -1,5 +1,13 @@
 # Changes
 
+## 0.4.9
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.12, and no app needs another change.
+
+- **If the relay falls silent at the moment when the side that dialled changes networks, the connection is direct again after about half a second at most.** Until now that took up to 15 seconds if the old path was a fast one, with 10 ms or less there and back. While the relay is silent, two cases still end it: the side that was called is behind a home router, or it is the one that moves, to a network without the address family in use.
+- **Without a relay a connection goes on after such a move when the other side never called `trust`, too.** With 0.4.8 it ended if the new network lacked the address family in use. Now the side that dialled tries the addresses it dialled again, and those your app gave it with `add_address`. It tries seven at once, and if all of these lead nowhere the connection ends, so name the likeliest first. More is in [How often biroh looks](connections.md#how-often-biroh-looks).
+- **After `add_address` an endpoint no longer keeps looking for a path when the peer has no room for one more.** We counted 12 rounds in the minute after it, and now 2.
+
 ## 0.4.8
 
 bquic is v0.3.12 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. No app needs another change.
@@ -19,7 +27,7 @@ Take it when you move to Blood 0.0.28. bquic is v0.3.10 now. Change the tags of 
 - **biroh needs Blood 0.0.28** and is tested with that alone. Until now it was 0.0.23. Write 0.0.28 where your manifest names the toolchain. If you stay with Blood 0.0.23, stay with biroh 0.4.6.
 - **Every `Grant` in your manifest needs a `source` now,** which says where the package it is for comes from, with the `path` if that is a Git repository. Blood 0.0.28 refuses one without it. The [README](../README.md#add-it) has all those that biroh needs. Write them first, then run `blood pkg update`.
 - **With `.Bbr` whoever sends needs a little more memory at its peak:** about 80 kB, or 1.2 %, in our speed test. The rest of that test got better: 4 % more data a second, with 4 % fewer instructions. 0.4.8 takes much less than either.
-- **An endpoint without a connection takes 0.19 MB more memory,** 4 %. With a connection it takes no more than before.
+- **An endpoint without a connection takes 0.19 MB more memory,** 4 %. With a connection it takes no more than before. 0.4.8 still takes 0.12 MB more than 0.4.6.
 
 ## 0.4.6
 
