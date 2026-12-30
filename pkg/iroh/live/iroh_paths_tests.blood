@@ -336,11 +336,22 @@ priv const RESTLESS: u8 = 0
 
 priv fn gets_another() -> bool needs { std.sys.Random } { RESTLESS > 0 && (std.sys.Random.bytes(1) ?? [0])[0] < RESTLESS }
 
-/// Some made-up milliseconds, and what the two have to say.
+/// Some made-up milliseconds, and what the two have to say. What comes over IPv6 is there before IPv4's: of two ways as fast as each other the
+/// one that is proven first stays, and which one that is must not depend on what the system hands over first.
 priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     Town.pass(s.tick)
-    for (to, bytes) in Town.collect() { let _ = if to.is_v4() { std.sys.Net.send_to(s.mail, to, bytes.view_of()) ?? 0 } else { std.sys.Net.send_to(s.mail6, to, bytes.view_of()) ?? 0 } }
-    let news: Vec<(bool, iroh.Event)> = []
+    let (mail, news): (Vec<(std.sys.SocketAddr, std.bytes.Bytes)>, Vec<(bool, iroh.Event)>) = (Town.collect(), [])
+    if mail.any({ m => !m.0.is_v4() }) {
+        for (to, bytes) in mail { if !to.is_v4() { let _ = std.sys.Net.send_to(s.mail6, to, bytes.view_of()) ?? 0 } }
+        s.settle(mut news)?
+    }
+    for (to, bytes) in mail { if to.is_v4() { let _ = std.sys.Net.send_to(s.mail, to, bytes.view_of()) ?? 0 } }
+    s.settle(mut news)?
+    news
+}
+
+/// Lets everybody work until nothing is on its way any more.
+priv fn Scene.settle(mut s: Scene, mut news: Vec<(bool, iroh.Event)>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
     // The system takes real time to hand over what was sent, and nothing may come late because of that. What is not there
     // after five seconds is not coming.
@@ -359,7 +370,7 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
         // An endpoint sends some of its answers only in its next turn. Both get one more in which nothing came, or it would depend on how the
         // packets happened to arrive whether an answer leaves in this step or in the next.
         if !Town.is_flying() {
-            if still && !gets_another() { return news }
+            if still && !gets_another() { return }
             still = true
             continue
         }
@@ -367,7 +378,6 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
         std.sys.Clock.sleep(std.time.nanos(20_000))
     }
     Town.lands(std.u64.MAX)
-    news
 }
 
 /// Goes on for `ms` at most, until something happens that `want` takes.
