@@ -1016,9 +1016,13 @@ fn End.take_own(mut e: End, mut count: u64, now: u64) needs { bquic.native.Nativ
             if (try b.receive(e.owns.view_linear()[k].fd.view_linear()[0])) is .Err(_) {
                 // An error is told once, and more may lie behind it.
                 e.owns[k].broken = true
+                e.calls = 0
                 continue
             }
-            if b.len() > 0 { e.owns[k].heard = now }
+            if b.len() > 0 {
+                e.owns[k].heard = now
+                e.calls = 0
+            }
             e.take_burst(b, 0, b.len(), s, mut count, now)
             if !b.is_full() { break }
         }
@@ -1218,7 +1222,7 @@ priv enum Turn {
 
 /// The wait found something at these sockets. Tells the links among them.
 priv fn End.notice(mut e: End, ready: Vec<std.sys.PollEvent>) {
-    if ready.any({ r => r.token.raw == 1 }) { e.calls += 1 }
+    if ready.any({ r => r.token.raw == 1 || r.token.raw == OWN }) { e.calls += 1 }
     if ready.any({ r => r.token.raw == NEWS }) { e.watch.rang = true }
     for r in ready { if r.token.raw >= iroh.OURS && e.link(r.token.raw - iroh.OURS) is .Some(k) { e.links[k].ready = true } else if r.token.raw >= iroh.OURS { e.wake_talk(r.token.raw - iroh.OURS) } }
 }
@@ -1286,13 +1290,10 @@ priv fn State.after_wait(mut s: State, at: iroh.Binding, mut poller: std.sys.Pol
     let count = s.count
     let now = std.sys.Clock.now()
     s.ends[i].waiting = false
+    s.ends[i].notice(ready)
     if ready.any({ r => r.token.raw == 1 }) || !s.ends[i].rests.is_empty() { s.ends[i].take_in(mut count, now) }
     if ready.any({ r => r.token.raw == OWN }) { s.ends[i].take_own(mut count, now) }
-    if ready.any({ r => r.token.raw == NEWS }) { s.ends[i].watch.rang = true }
-    if ready.any({ r => r.token.raw >= iroh.OURS }) {
-        s.ends[i].notice(ready)
-        s.ends[i].step_links(mut poller, mut count, now)
-    }
+    if ready.any({ r => r.token.raw >= iroh.OURS }) { s.ends[i].step_links(mut poller, mut count, now) }
     s.count = count
     // `after` still comes for these. A handshake does not wait for the app: it is answered now.
     let k: u64 = 0

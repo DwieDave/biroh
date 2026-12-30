@@ -316,26 +316,61 @@ priv fn cut_below(mut a: End, mut b: End) -> str needs { bquic.native.Native, st
 
 priv fn spend(move t: Turn) needs { std.sys.Poll } { if move t is .Wait { poller, .. } { poller_release(move poller) } }
 
+priv fn call_of(token: u64) -> std.sys.PollEvent { std.sys.PollEvent { token: std.sys.Token { raw: token }, readable: true, writable: false, hangup: false, error: false } }
+
 /// Whether a socket that calls so often and has nothing is made anew then, and not before.
-priv fn calls_for_nothing(mut e: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+priv fn calls_for_nothing(mut e: End, token: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let count: u64 = 0
-    let call: Vec<std.sys.PollEvent> = [std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: false, hangup: false, error: false }]
     // Another one does not have this.
     e.socks[0].scouted = 7
-    for _ in 1..CALLS_MOST { spend(move end_turn(mut e, 0, call, mut count)) }
+    for _ in 1..CALLS_MOST { spend(move end_turn(mut e, 0, [call_of(token)], mut count)) }
     let before = e.socks[0].scouted
-    spend(move end_turn(mut e, 0, call, mut count))
+    spend(move end_turn(mut e, 0, [call_of(token)], mut count))
     before == 7 && e.socks.len_linear() == 1 && e.socks[0].scouted == 0 && e.calls == 0
+}
+
+/// Every wait ends at once, with a call of `token`.
+priv layer Calling(token: u64): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+        out.push(call_of(token))
+        n + 1
+    }
+    ..
+}
+
+/// The same for an app that calls `work`, where the round after the last call does it.
+priv fn works_for_nothing(state: std.sync.Shared<std.sync.Mutex<State>>, token: u64) -> bool needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Shared.with_mutex(state) { mut s => s.ends[0].socks[0].scouted = 7 }
+    let (events, ready, before): (Vec<iroh.Event>, Vec<std.sys.PollEvent>, u64) = ([], [], 0)
+    provide { Calling(token) } {
+        for k in 0..CALLS_MOST + 1 {
+            before = std.sync.Shared.with_mutex(state) { mut s => s.ends[0].socks[0].scouted }
+            work_for(state, iroh.Binding { raw: 1 }, mut poller, mut events, mut ready, 0)?
+        }
+    }
+    before == 7 && std.sync.Shared.with_mutex(state) { mut s => s.ends[0].socks.len_linear() == 1 && s.ends[0].socks[0].scouted == 0 }
 }
 
 test "a socket that calls again and again and has nothing is made anew" {
     provide { std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
-        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
-        let anew = calls_for_nothing(mut e)
-        end_close(move e, std.sys.Clock.now())
-        assert anew
+        // The one for everyone, and those for one address.
+        for token in [1u64, OWN] {
+            let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
+            let e = end_bind(key, config, 1)?
+            let anew = calls_for_nothing(mut e, token)
+            end_close(move e, std.sys.Clock.now())
+            assert anew
+            let state = std.sync.Shared.new_mutex<State>(State { ends: Vec.new_linear(), count: 1 })
+            defer shut(move state)
+            let other = end_bind(key, config, 1)?
+            std.sync.Shared.with_mutex(state) { mut s => s.ends.push_linear(move other) }
+            assert works_for_nothing(state, token)?
+        }
     }
 }
 
