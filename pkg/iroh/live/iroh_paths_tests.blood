@@ -522,10 +522,11 @@ test "a connection outlives five seconds without a network" {
 
 /// One of the two moves from one network to another, and the app says so. How long until the other one sees it at another direct
 /// address, of the family that is left, and until there is an answer.
-priv fn moves(first: bool, from: (Router, bool, bool), to: (Router, bool, bool)) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+priv fn moves(first: bool, from: (Router, bool, bool), to: (Router, bool, bool), six_first: bool = false) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
     let (old, new, still) = (Town.build(from.0, from.1, from.2), Town.build(to.0, to.1, to.2), Town.build(.Home, true, true))
     let s = Scene.new([if first { old } else { still }], [if first { still } else { old }])?
     defer s.close()
+    s.six_first = six_first
     // Each says its own line when it fails.
     let met = s.meet()?
     assert met is .Some(_)
@@ -585,14 +586,13 @@ priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool) -> (O
 
 test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
-        for first in [true, false] {
+        // Where IPv6 comes first, connecting takes more rounds. With bquic before 0.3.11 the called side then let the next one wait for some 5 s.
+        for (first, six_first) in [(true, false), (false, false), (true, true), (false, true)] {
             for (v4, v6) in [(true, false), (false, true), (true, true)] {
                 for (to4, to6) in [(true, false), (false, true), (true, true)] {
                     provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
-                        let got = moves(first, (.Home, v4, v6), (.Home, to4, to6))?
-                        // Here it takes less than a second. Right after connecting it can take some five: whoever is called takes five rounds at once
-                        // and then one every 5 s, and connecting used some. By itself the other would look again only after a minute.
-                        assert got.0 is .Some(ms) && ms < 5_000 && got.1 is .Some(_)
+                        let got = moves(first, (.Home, v4, v6), (.Home, to4, to6), six_first)?
+                        assert got.0 is .Some(ms) && ms < 2_000 && got.1 is .Some(_)
                     } } }
                 }
             }
