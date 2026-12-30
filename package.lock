@@ -3,10 +3,9 @@ Lock {
     LockedDep {
       name: "bquic"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.8"
-      ref: "refs/tags/v0.3.8"
-      commit: "76efae72c7817d38888df37ced8d06c51186604a"
-      hash: "blake3:f6773b515007d94de9487645fa6803fb2dc6cd37aae62f4bd93c5db1ef5ed656"
+      version: "0.3.10"
+      commit: "ef4384c0a6f8ecb8a0e0ad7989516dd5350a4e2d"
+      hash: "blake3:0b24929d53e9b1aaf03266abf71d887e9f9189174888e82190c61e9688af7d68"
       path: "pkg/bquic"
       deps: ["bquic.native", "bquic.recovery", "bquic.wire"]
       allow_ffi: true
@@ -14,10 +13,9 @@ Lock {
     LockedDep {
       name: "bquic.live"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.8"
-      ref: "refs/tags/v0.3.8"
-      commit: "76efae72c7817d38888df37ced8d06c51186604a"
-      hash: "blake3:c7278af956fa5b127004e4efa8b248ceb705088304ebecb6435818c5b97e3aee"
+      version: "0.3.10"
+      commit: "ef4384c0a6f8ecb8a0e0ad7989516dd5350a4e2d"
+      hash: "blake3:908ffc649b6351683df3177152e2d9ea51d27751bebf1de39a5a457240e3dbf7"
       path: "pkg/bquic/live"
       deps: ["bquic", "bquic.native", "bquic.recovery", "bquic.wire"]
       caps: [.Clock, .Net]
@@ -26,28 +24,26 @@ Lock {
     LockedDep {
       name: "bquic.native"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.8"
-      ref: "refs/tags/v0.3.8"
-      commit: "76efae72c7817d38888df37ced8d06c51186604a"
-      hash: "blake3:7987d05b3259f6899ea5a5ca0f6fff6f3cf7513c1126e0c73d8eb61dd3ec801d"
+      version: "0.3.10"
+      commit: "ef4384c0a6f8ecb8a0e0ad7989516dd5350a4e2d"
+      hash: "blake3:97e1407d01291a25e70401c4fad4721f080f36239eda0ef1947be45a4cfb093a"
       path: "pkg/bquic/native"
       allow_ffi: true
     }
     LockedDep {
       name: "bquic.recovery"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.8"
-      commit: "76efae72c7817d38888df37ced8d06c51186604a"
-      hash: "blake3:b714356e97212297b38bd4cd04ff325da051131ff71a993ea9acc2c3ce3b11fc"
+      version: "0.3.10"
+      commit: "ef4384c0a6f8ecb8a0e0ad7989516dd5350a4e2d"
+      hash: "blake3:5e0f5a9aafa2962dbabc62e483f8808df4169d0eb23ac1b085c345dcb79b893e"
       path: "pkg/bquic/recovery"
     }
     LockedDep {
       name: "bquic.wire"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.8"
-      ref: "refs/tags/v0.3.8"
-      commit: "76efae72c7817d38888df37ced8d06c51186604a"
-      hash: "blake3:1da6f78597d7114fcba64f967526741cded26197ad592594442663d1a6e0f56f"
+      version: "0.3.10"
+      commit: "ef4384c0a6f8ecb8a0e0ad7989516dd5350a4e2d"
+      hash: "blake3:51f1278dcacdb552ace49a804519463d69c8eb68841010c4136a212fda93856d"
       path: "pkg/bquic/wire"
       deps: ["bquic.native"]
       allow_ffi: true
@@ -56,17 +52,17 @@ Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:1a0788288e84c9a7d8dd8123b6d4aa203e297243196f7e2fe3638c8bc9a1662e"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:7b44134901587554e30a2448af4589fe8e8bf7d1c7ee732c5e4f19dc48d4404c"
       path: "pkg/html"
     }
     LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:3d797222d526f8abce5ea11f8e98f57808a157540b92df39b06b63c5da366517"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f5ffc6d8b65db77945d09d02f06f6831aa0c194062d2b468979c3ae94b0bf827"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -75,8 +71,8 @@ Lock {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54"
       path: "pkg/schedule"
       caps: [.Clock]
     }
@@ -84,8 +80,8 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:0fc3519b29a4a027a03da5eaa22d50248e6969b880cc2a98cc9ad513e634369e"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
     }
@@ -93,8 +89,8 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
