@@ -24,6 +24,7 @@ priv fn Ring.put(mut r: Ring, packet: [u8], due: u64) {
 priv fn Ring.next(r: Ring) -> u64 { if r.head < r.tail { r.due[r.head % SLOTS] } else { std.u64.MAX } }
 
 /// The queue both go through. It holds `room` bytes; what does not fit is dropped.
+@derive(Copy)
 priv struct Neck { room: u64, free: u64 = 0, dropped: u64 = 0 }
 
 priv struct Way { up: Ring, down: Ring, id: Option<bquic.wire.StreamId> = .None, arrived: u64 = 0, sent: u64 = 0, answered: u64 = 0, near: std.sys.SocketAddr, far: std.sys.SocketAddr }

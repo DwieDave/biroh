@@ -116,7 +116,7 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     if threads == 0 || limit < 3 { fail iroh.Error.Invalid { why: "a relay needs a thread beside this one" } }
     if !s.who.is_empty() { fail iroh.Error.Invalid { why: "somebody has logged in by step" } }
     // More than 64 `parallel_for` runs one after the other, and a worker never ends by itself.
-    let threads = std.num.min(std.num.min(threads, 64), limit - 2)
+    let workers = std.num.min(std.num.min(threads, 64), limit - 2)
     let crew: Vec<std.sync.Mutex<Worker>> = Vec.new_linear()
     defer std.Vec.drain_with(move crew) { move w => std.sync.Mutex.into_inner(move w).close() }
     let pollers: Vec<std.sync.Mutex<std.sys.Poller>> = Vec.new_linear()
@@ -124,9 +124,9 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
         let poller = std.sync.Mutex.into_inner(move p)
         std.sys.Poll.close(mut poller) ?? ()
     }
-    let h = Hall.new(threads, s.queue, s.max_clients)?
+    let h = Hall.new(workers, s.queue, s.max_clients)?
     defer h.close(s.numbers)
-    for k in 0..threads {
+    for k in 0..workers {
         let poller = std.sys.Poll.open() catch { e => fail io(e) }
         let made = try poller.waker(std.sys.Token { raw: WAKE })
         crew.push_linear(std.sync.Mutex.new(Worker { k, guests: Vec.new_linear(), at: Map.new(), tick: 0, late: [], said: false, held: .None, helped: 0, numbers: s.meter(), settings: s.settings(), seen: s.seen, rate: s.rate }))
@@ -136,7 +136,7 @@ pub fn RelayServer.run(mut s: RelayServer, threads: u64)
     s.crewed = true
     defer { s.crewed = false }
     scope {
-        let work = fork { std.tasks.parallel_for(threads) { k => pollers[k].with { mut p => work_shift(mut p, crew, k, h) } } }
+        let work = fork { std.tasks.parallel_for(workers) { k => pollers[k].with { mut p => work_shift(mut p, crew, k, h) } } }
         let ended = try s.mind(h)
         h.stop()
         work.join_ok()

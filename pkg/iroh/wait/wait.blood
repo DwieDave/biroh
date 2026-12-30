@@ -388,7 +388,7 @@ pub fn Node.accept(node: Node) -> Peer needs { iroh.Endpoint, Board } fails { Er
 
 /// The same, but hands out a peer that knows us from before as soon as its first bytes are there. `connected` waits for the rest: until
 /// then nobody has proved who it is, and it may all be a copy. Trust it only then, see `iroh.Endpoint.trust`. Needs `Config.take_early`.
-pub fn Node.accept_early(node: Node) -> Caller needs { iroh.Endpoint, Board } fails { Error } {
+pub fn Node.accept_early(node: Node) -> Caller needs { Board } fails { Error } {
     node.until(.None) { if Board.next_caller(node.at) is .Some(c) { .Some(.Ok(c.clone())) } else { node.nobody() } }?
 }
 

@@ -538,7 +538,7 @@ test "a peer has moved once it answers at the new address, and not before" {
 
 /// `b` closes the connection, or with `restart` all it has and starts again with its key. Its goodbye gets lost, and `a` goes on talking. Why
 /// the connection is over for `a`, and after how many ms.
-priv fn without_a_goodbye(restart: bool) -> (Option<iroh.Close>, u64) needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+priv fn without_a_goodbye(restart: bool) -> (Option<iroh.Close>, u64) needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError } {
     let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_paths: 1 }
     let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
     let home = iroh.Endpoint.address(a)?.direct[0]
@@ -743,7 +743,7 @@ test "a polite close ends once the peer has answered, and does not wait long for
     }
 }
 
-priv fn leave_politely(answers: bool) needs { iroh.Endpoint, std.sys.Poll, std.tasks.Tasks, std.test.Asserts } fails { iroh.Error, std.sync.ChannelClosed } {
+priv fn leave_politely(answers: bool) needs { iroh.Endpoint, std.sys.Poll, std.tasks.Tasks, std.test.Asserts } fails { iroh.Error } {
     let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
     let a = bind_as(0x33, config)?
     let b = bind_as(0x77, config)?

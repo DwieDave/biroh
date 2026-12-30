@@ -462,7 +462,7 @@ test "small packets alone and many at once stay in order, whoever sends them" {
 }
 
 /// Puts a client at one of two workers that a test runs by hand, and gives the far end of its connection.
-priv fn seat_by_hand(h: Hall, listener: std.os.Fd, n: u64) -> std.os.Fd needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Admission } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+priv fn seat_by_hand(h: Hall, listener: std.os.Fd, n: u64) -> std.os.Fd needs { bquic.native.Native, std.sys.Net, std.sys.Clock, Admission } fails { std.sys.IoError, std.NotFound } {
     let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
     errdefer std.sys.Net.close_quiet(move far)
     let fd = std.sys.Net.accept(listener)?

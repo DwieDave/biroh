@@ -643,6 +643,7 @@ test "another network and a long sleep are noticed once each, and nothing else i
 
 /// What the system says of an address that came, of a route to everybody, and of one to a single machine, and what it says that is no news.
 /// `Link`: an interface was set up or down.
+@derive(Copy)
 priv enum Notice { Address, Route, Link, Host, Asked }
 
 priv fn message_of(said: Notice) -> [u8; 92] {
@@ -675,6 +676,7 @@ test "of what the system says only addresses and routes that came or went count,
 }
 
 /// An endpoint at work, whose news comes from `from`: how often it looked, and how often that was another network.
+@derive(Copy)
 priv struct Seen { looks: u64 = 0, changes: u64 = 0, last: u64 = 0 }
 
 /// Has `e` work for `ms`.

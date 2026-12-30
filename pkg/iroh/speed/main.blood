@@ -113,6 +113,7 @@ priv fn Ears.next(mut e: Ears, at: iroh.Binding, ms: u64) -> Option<iroh.Event> 
 }
 
 /// What came of a stream, and how much of that in its first 2 seconds, which it needs to get going.
+@derive(Copy)
 priv struct Tally { heard: u64 = 0, start: u64 = 0, early: u64 = 0, since: u64 = 0 }
 
 priv fn Tally.say(t: Tally) needs { std.sys.Stdio } {

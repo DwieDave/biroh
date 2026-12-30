@@ -618,7 +618,7 @@ priv fn RelayServer.welcome(mut s: RelayServer, move fd: std.os.Fd, secure: bool
 }
 
 /// Takes the guest at `i` out, connection and all. The last one gets its place.
-fn lift(mut poller: std.sys.Poller, mut guests: Vec<Guest>, mut at: Map<u64, u64>, i: u64) -> Guest needs { std.sys.Net, std.sys.Poll } fails { std.NotFound } {
+fn lift(mut poller: std.sys.Poller, mut guests: Vec<Guest>, mut at: Map<u64, u64>, i: u64) -> Guest needs { std.sys.Poll } fails { std.NotFound } {
     std.sys.Poll.deregister_fd(mut poller, guests[i].fd.borrow()) ?? ()
     let g = guests.swap_remove(i)?
     let _ = at.remove(g.n)

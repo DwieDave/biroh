@@ -120,7 +120,7 @@ priv fn iroh_moves() -> bool needs { std.sys.Host, bquic.native.Native, std.test
 }
 
 /// A connection that begins directly has the relay behind it all the same, and goes on there when UDP is cut.
-priv fn direct_then_relay(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+priv fn direct_then_relay(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, std.NotFound, std.Malformed } {
     provide { Plug } { provide { CutNet } { provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] }
         let (a, b) = (bind_as(0x33, config)?, bind_as(0x77, config)?)
