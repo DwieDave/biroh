@@ -1,5 +1,9 @@
 # Changes
 
+## 0.4.4
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
+
 ## 0.4.3
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
