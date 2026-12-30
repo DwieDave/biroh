@@ -84,6 +84,16 @@ pub fn EndpointId.verify(id: EndpointId, message: [u8], signature: [u8]) -> bool
     std.crypto.ed25519_verify_bytes(id.key, message, signature) is .Valid
 }
 
+/// Whether it is one of the eight points of small order, however written. No honestly made key is, and `verify` refuses
+/// them all.
+pub fn EndpointId.is_weak(id: EndpointId) -> bool {
+    let y = id.key
+    // The sign of x.
+    y[31] = y[31] & 0x7f
+    let text = std.enc.hex_32(y)
+    WEAK[0..7].any({ w => w == text })
+}
+
 /// An endpoint's private key. Wiped by `SecretKey.wipe`, which must be called once.
 pub linear struct SecretKey {
     priv seed: std.crypto.Secret<[u8; 32]>,
@@ -122,6 +132,17 @@ pub fn SecretKey.wipe(move key: SecretKey) {
     let SecretKey { seed } = move key
     seed.wipe()
 }
+
+/// 0, 1 and p - 1, then 0 and 1 again as p and p + 1, and the two y of order 8.
+priv const WEAK: [str; 7] = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+]
 
 priv const B32: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 priv const Z32: str = "ybndrfg8ejkmcpqxot1uwisza345h769"

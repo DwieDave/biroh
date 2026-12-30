@@ -743,3 +743,23 @@ priv fn leave_politely(answers: bool) needs { iroh.Endpoint, std.sys.Poll, std.t
         if answers { assert soon(of_b, { e => e is .Closed { why: .ByPeer { .. }, .. } }) }
     }
 }
+
+test "a handshake with a key of small order proves nobody, dialled or calling, and one with a proper key does" {
+    for y in [
+        "00000000000000000000000000000000000000000000000000000000000000", "01000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03",
+    ] {
+        for last in if y.starts_with("00") || y.starts_with("01") { ["00", "80"] } else if y.starts_with("26") { ["05", "85"] } else if y.starts_with("c7") { ["7a", "fa"] } else { ["7f", "ff"] } {
+            let id = iroh.EndpointId.parse("$y$last")?
+            assert id.is_weak() && holder_of(id.to_bytes(), .None) == .None && holder_of(id.to_bytes(), .Some(id)) == .None
+        }
+    }
+    let (a, b) = (id_of(0x33), id_of(0x77))
+    assert !a.is_weak() && holder_of(a.to_bytes(), .None) == .Some(a) && holder_of(a.to_bytes(), .Some(a)) == .Some(a) && holder_of(a.to_bytes(), .Some(b)) == .None
+    // No point at all.
+    let none: [u8; 32] = [0u8; 32]
+    none[0] = 2
+    assert holder_of(none, .None) == .None && holder_of(none, .Some(a)) == .None
+}

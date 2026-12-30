@@ -846,6 +846,13 @@ fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.na
 // note: walks all that waits, at most two for each stream, as taking the oldest does. With thousands of streams both want a queue with a set.
 fn End.hint(mut e: End, event: iroh.Event) { if !e.events.contains(event) { e.events.push(event.clone()) } }
 
+/// Who has shown `key` in a handshake. `named`: whom we dialled, or the relay named. None if it is somebody else, or a key that proves nothing.
+fn holder_of(key: [u8; 32], named: Option<iroh.EndpointId>) -> Option<iroh.EndpointId> {
+    // One that was named is known to be a point.
+    let id = named ?? ((try iroh.EndpointId.from_bytes(key)).ok() ?? { return .None })
+    if id.to_bytes() != key || id.is_weak() { .None } else { .Some(id) }
+}
+
 /// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
 /// another way of the same dial was faster.
 priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
@@ -858,10 +865,7 @@ priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.N
         match event {
             .HandshakeCompleted => {
                 let .Some(key) = e.lines[i].quic.peer_raw_key() else { return false }
-                // Whom we dialled, or the relay named, has an id that is known to be a point.
-                let proven = if e.lines[i].peer is .Some(p) && p.to_bytes() == key { e.lines[i].peer } else { (try iroh.EndpointId.from_bytes(key)).ok() }
-                let .Some(peer) = proven else { return false }
-                if (e.lines[i].peer ?? peer) != peer { return false }
+                let .Some(peer) = holder_of(key, e.lines[i].peer) else { return false }
                 if e.find(e.lines[i].raw) is .Some(first) {
                     e.came_second(i, first, now)
                     return false
