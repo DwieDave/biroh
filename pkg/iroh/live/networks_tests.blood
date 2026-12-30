@@ -1467,7 +1467,9 @@ priv fn quiet_time(mut e: End, mut relay: RelayServer, secs: u64) -> (u64, u64, 
     let (ours, theirs, had, had_theirs): (u64, u64, Doubt, u64) = (0, 0, .None, 0)
     for _ in 0..secs {
         Warp.skip(1)
-        for _ in 0..3 {
+        for k in 0..1_000u64 {
+            // A busy machine hands the relay's answer over a little later, and five of these seconds are over in some 15 ms.
+            if k >= 3 && e.links[0].doubt == .None { break }
             alone(mut e, 1, mut count)?
             if !e.relay_up { return (ours, theirs, false) }
             if e.links[0].doubt != had && had == .None { ours += 1 }
