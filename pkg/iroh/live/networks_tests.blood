@@ -74,11 +74,13 @@ priv shareable service Fate {
     /// Counts the attempts to open one.
     fn may_open() -> bool;
     fn opened() -> u64;
-    fn wait();
+    /// Counts a wait that ended. One that the system's news ended counts only if nothing has been read since the news before.
+    fn wait(news: bool);
+    fn read();
     fn waits() -> u64;
 }
 
-priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64 }
+priv struct Fates { ports: Vec<(i32, u16)>, dead: Vec<(i32, i32)>, taken: u16, starved: bool, opened: u64, waits: u64, unread: bool = false }
 
 priv fn drop_fates(move all: std.sync.Shared<std.sync.Mutex<Fates>>) { std.sync.Shared.release_mutex<Fates>(move all) }
 
@@ -106,11 +108,20 @@ priv layer Fate.Told: Fate {
         !s.starved
     } }
     fn opened() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.opened } }
-    fn wait() { std.sync.Shared.with_mutex(all) { mut s => s.waits += 1 } }
+    fn wait(news: bool) { std.sync.Shared.with_mutex(all) { mut s =>
+        if !news || s.unread { s.waits += 1 }
+        s.unread = news || s.unread
+    } }
+    fn read() { std.sync.Shared.with_mutex(all) { mut s => s.unread = false } }
     fn waits() -> u64 { std.sync.Shared.with_mutex(all) { mut s => s.waits } }
 }
 
 priv layer FateNet: std.sys.Net needs { std.sys.Net, Fate } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        Fate.read()
+        n
+    }
     fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
         if !Fate.may_open() || Fate.is_taken(addr.port()) { fail std.sys.io(.Denied, "") }
         std.sys.Net.bind(fd, addr)?
@@ -132,7 +143,7 @@ priv layer FatePoll: std.sys.Poll needs { std.sys.Poll, Fate } {
     fn wait(mut poller: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         let n = std.sys.Poll.wait(mut poller, mut ready, timeout_ns)?
         // On a Mac the system tells every endpoint of each address that nobody could reach, also of those in the tests beside this one.
-        if !ready.any({ r => r.token.raw == NEWS }) { Fate.wait() }
+        Fate.wait(ready.any({ r => r.token.raw == NEWS }))
         n
     }
     ..
