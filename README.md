@@ -6,22 +6,22 @@ biroh connects two programs by their public keys, directly or through a relay se
 iroh's authors have no part in this project. It was formerly called blood-iroh.
 
 ## Add it
-You need Blood 0.0.23. Put this into `package.blood`, then run `blood pkg lock`:
+You need Blood 0.0.28. Put this into `package.blood`, then run `blood pkg lock`:
 ```blood
 deps: [
-    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.6", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
-    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.6", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.8", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
+    Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.7", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
+    Dep { name: "iroh.live", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.7", path: "pkg/iroh/live" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.10", path: "pkg/bquic/native" }, caps: [], allow_ffi: true }
 ]
 grants: [
-    Grant { via: ["iroh.live", "iroh.portmap"], caps: [.Clock, .Net, .Random] }
-    Grant { via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    Grant { via: ["iroh.live", "http", "schedule"], caps: [.Clock] }
-    Grant { via: ["iroh.live", "http", "tls.io"], caps: [.Fs, .Net] }
-    Grant { via: ["iroh.live", "http", "tls"], caps: [.Fs] }
-    Grant { via: ["iroh.live", "bquic"], allow_ffi: true }
-    Grant { via: ["iroh.live", "bquic.live"], caps: [.Clock, .Net], allow_ffi: true }
-    Grant { via: ["iroh.live", "bquic.wire"], allow_ffi: true }
+    Grant { source: .Git { url: "https://github.com/DwieDave/biroh.git", path: "pkg/iroh/portmap" }, via: ["iroh.live", "iroh.portmap"], caps: [.Clock, .Net, .Random] }
+    Grant { source: .Blood, via: ["iroh.live", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    Grant { source: .Blood, via: ["iroh.live", "http", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["iroh.live", "http", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["iroh.live", "http", "tls"], caps: [.Fs] }
+    Grant { source: .Git { url: "https://github.com/DwieDave/bquic.git", path: "pkg/bquic" }, via: ["iroh.live", "bquic"], allow_ffi: true }
+    Grant { source: .Git { url: "https://github.com/DwieDave/bquic.git", path: "pkg/bquic/live" }, via: ["iroh.live", "bquic.live"], caps: [.Clock, .Net], allow_ffi: true }
+    Grant { source: .Git { url: "https://github.com/DwieDave/bquic.git", path: "pkg/bquic/wire" }, via: ["iroh.live", "bquic.wire"], allow_ffi: true }
 ]
 ```
 

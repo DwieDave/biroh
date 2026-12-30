@@ -1,7 +1,7 @@
 /// `iroh.Endpoint` over the network. Links OpenSSL through `bquic`.
 Package {
     name: "iroh.live"
-    version: "0.4.6"
+    version: "0.4.7"
     // No symbols of its own: it only passes on `bquic`'s.
     ffi: Ffi {}
     deps: [

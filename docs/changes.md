@@ -1,5 +1,12 @@
 # Changes
 
+## 0.4.7
+
+Take it when you move to Blood 0.0.28. bquic is v0.3.10 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. biroh itself does nothing differently.
+
+- **biroh needs Blood 0.0.28** and is tested with that alone. Until now it was 0.0.23. Write 0.0.28 where your manifest names the toolchain. If you stay with Blood 0.0.23, stay with biroh 0.4.6.
+- **Every `Grant` in your manifest needs a `source` now,** which says where the package it is for comes from, with the `path` if that is a Git repository. Blood 0.0.28 refuses one without it. The [README](../README.md#add-it) has all those that biroh needs. Write them first, then run `blood pkg update`.
+
 ## 0.4.6
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.8, and no app needs another change.
