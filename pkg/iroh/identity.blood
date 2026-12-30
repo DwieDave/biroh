@@ -159,34 +159,81 @@ priv fn decode_b32(text: [u8]) -> [u8; 32] fails { KeyError } {
 // x² = (y² - 1) / (dy² + 1) has a root exactly when (y² - 1)(dy² + 1) is 0 or a square mod p.
 // Public keys only: none of this runs in constant time.
 
-priv const TOP: u64 = 0x7fff_ffff_ffff_ffff
-priv const P: [u64; 4] = [0xffff_ffff_ffff_ffed, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, TOP]
-priv const P_LESS_1: [u64; 4] = [0xffff_ffff_ffff_ffec, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, TOP]
-priv const D: [u64; 4] = [0x75eb_4dca_1359_78a3, 0x0070_0a4d_4141_d8ab, 0x8cc7_4079_7779_e898, 0x5203_6cee_2b6f_fe73]
+/// A number mod p = 2²⁵⁵ - 19: five digits of 51 bits, a little more between two steps.
+priv const LOW: u64 = 0x0007_ffff_ffff_ffff
+priv const D: [u64; 5] = [929_955_233_495_203, 466_365_720_129_213, 1_662_059_464_998_953, 2_033_849_074_728_123, 1_442_794_654_840_575]
 
-/// a * b + c mod 2p, near enough for further products: 2²⁵⁶ is 38 mod p.
-priv fn mul_add(a: uint.U256, b: uint.U256, c: uint.U256) -> uint.U256 {
-    let wide = uint.U256.mul_add_wide(a, b, c)
-    while !wide.high_u256().is_zero() {
-        wide = uint.U256.mul_add_wide(wide.high_u256(), uint.U256.from_u64(38), wide.low_u256())
+/// a * b. Digits of up to 2⁵³ fit.
+@overflow(wrap)
+priv fn times(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    let out: [u64; 5] = [0u64; 5]
+    let over: u64 = 0
+    for k in 0..5u64 {
+        let (low, high) = (over, 0u64)
+        for i in 0..5u64 {
+            // What goes beyond the fifth digit comes back 19 times: 2²⁵⁵ is 19 mod p.
+            let other = if i > k { 19 * b[k + 5 - i] } else { b[k - i] }
+            let part = std.u64.wrapping_mul(a[i], other)
+            low += part
+            high += std.u64.mul_hi(a[i], other) + (if low < part { 1 } else { 0 })
+        }
+        out[k] = low & LOW
+        over = (high << 13) | (low >> 51)
     }
-    wide.low_u256()
+    out[0] += 19 * over
+    out[1] += out[0] >> 51
+    out[0] = out[0] & LOW
+    out
+}
+
+/// a^(2^n)
+priv fn squared(a: [u64; 5], n: u64) -> [u64; 5] {
+    let r = a
+    for _ in 0..n { r = times(r, r) }
+    r
+}
+
+/// Whether it is 0 or 1 mod p.
+@overflow(wrap)
+priv fn is_bit(a: [u64; 5]) -> bool {
+    let (r, over) = (a, 0u64)
+    // The second round may still go over by one, and then there is next to nothing left for the third.
+    for _ in 0..3 {
+        for k in 0..5 {
+            r[k] += over
+            over = r[k] >> 51
+            r[k] = r[k] & LOW
+        }
+        over *= 19
+    }
+    // Below 2²⁵⁵ now, so 0 and 1 may also be written as p and p + 1.
+    let rest_empty = r[1] == 0 && r[2] == 0 && r[3] == 0 && r[4] == 0
+    let rest_full = r[1] == LOW && r[2] == LOW && r[3] == LOW && r[4] == LOW
+    (rest_empty && r[0] <= 1) || (rest_full && (r[0] == LOW - 18 || r[0] == LOW - 17))
 }
 
 priv fn is_point(bytes: [u8; 32]) -> bool {
-    let raw = bytes
-    raw[31] = raw[31] & 0x7f
-    let y = uint.U256.from_le_bytes(raw)
-    let zero = uint.U256.from_u64(0)
-    let one = uint.U256.from_u64(1)
-    let yy = mul_add(y, y, zero)
-    let n = mul_add(mul_add(yy, one, uint.U256.from_limbs(P_LESS_1)), mul_add(yy, uint.U256.from_limbs(D), one), zero)
-    // n^((p - 1) / 2), whose exponent 2²⁵⁴ - 10 is 254 bits, all set but bits 0 and 3.
-    let r = one
-    for i in 0..254 {
-        r = mul_add(r, r, zero)
-        if i != 250 && i != 253 { r = mul_add(r, n, zero) }
-    }
-    let r = r.rem(uint.U256.from_limbs(P)) catch { std.DivByZero => return false }
-    r == zero || r == one
+    let y: [u64; 5] = [0u64; 5]
+    // Digit k begins at bit 51 k.
+    let places: [(u64, u64); 5] = [(0, 0), (6, 3), (12, 6), (19, 1), (24, 12)]
+    for k in 0..5u64 { y[k] = (std.bytes.load_u64_le(bytes, places[k].0) >> places[k].1) & LOW }
+    let yy = times(y, y)
+    // y² - 1, as y² + (p - 1), and dy² + 1.
+    let (up, down) = (yy, times(yy, D))
+    up[0] += LOW - 19
+    for k in 1..5 { up[k] += LOW }
+    down[0] += 1
+    let n = times(up, down)
+    // n^((p - 1) / 2). The exponent is 2²⁵⁴ - 10, so 2⁴ (2²⁵⁰ - 1) + 6. Each rK is n^(2^K - 1).
+    let n2 = times(n, n)
+    let n9 = times(squared(n2, 2), n)
+    let r5 = times(squared(times(n9, n2), 1), n9)
+    let r10 = times(squared(r5, 5), r5)
+    let r20 = times(squared(r10, 10), r10)
+    let r40 = times(squared(r20, 20), r20)
+    let r50 = times(squared(r40, 10), r10)
+    let r100 = times(squared(r50, 50), r50)
+    let r200 = times(squared(r100, 100), r100)
+    let r250 = times(squared(r200, 50), r50)
+    is_bit(times(squared(r250, 4), times(squared(n2, 1), n2)))
 }

@@ -54,6 +54,17 @@ test "parses what iroh parses and refuses the rest" {
     assert parse_error("0200000000000000000000000000000000000000000000000000000000000000") == .Some(KeyError.BadKey)
 }
 
+test "every public key is a point, and about half of all else" {
+    let points: u64 = 0
+    for k in 0..200u64 {
+        let seed: [u8; 32] = [k.to_u8(); 32]
+        assert is_point(std.crypto.ed25519_public(seed))
+        if is_point(std.hash.blake3(seed)) { points += 1 }
+    }
+    // The same every time.
+    assert points > 80 && points < 120
+}
+
 test "accepts exactly the encodings iroh accepts as points" {
     // Whether each y is a point: 0..63, then the non-canonical p..p+18, each with and without the sign bit.
     let small = "1101111001100011101101011111111011010101101110001001101111101111"
