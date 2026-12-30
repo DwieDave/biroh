@@ -142,9 +142,15 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
         .Relayed => (made_up(0), made_up(raw)),
     }
     let punch = punch_new(false)?
-    let how = if e.plan(raw) is .Some(p) { p.transport } else { e.transport.clone() }
+    let (how, alpns): (bquic.TransportConfig, Vec<str>) = if e.plan(raw) is .Some(p) { (p.transport, p.alpns) } else { (e.transport.clone(), [alpn.clone()]) }
+    // As in iroh, any dial goes on where we were with this peer. Only an early one sends something with it. The first way gets the
+    // ticket and the others have none, unless there are more: nobody sees the same one twice.
+    how.early_data = false
+    how.resume = true
+    let ticket = if e.take_ticket(peer, alpns) is .Some(t) { t.secret } else { std.bytes.Bytes.new() }
+    defer ticket.zeroize()
     let mail_most = how.datagram_receive_buffer
-    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, b"", e.take_token(peer, .Some(far))) catch { q => fail of_quic(q) }
+    let c = bquic.Connection.client_returning(tls, "", how, near, far, now, ticket, e.take_token(peer, .Some(far))) catch { q => fail of_quic(q) }
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
         until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,

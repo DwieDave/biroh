@@ -255,6 +255,81 @@ test "a dial's own room for messages counts, not the endpoint's" {
     }
 }
 
+/// `a` calls `b` as often as there are `raws`, all at once, and hangs up when its tickets have come. Which calls went on with one, as `a`
+/// sees it, and how many did at `b`.
+priv fn ring(mut a: End, mut b: End, raws: Vec<u64>) -> (Vec<bool>, u64)
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
+{
+    let (to, count, tail) = (iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, 50u64, 0u64)
+    for raw in raws { let _ = end_connect(mut a, to, "x", raw, std.sys.Clock.now())? }
+    // Tickets come a moment after the handshake.
+    for _ in 0..400 {
+        alone(mut a, 5, mut count)?
+        alone(mut b, 5, mut count)?
+        if a.lines.len_linear() == raws.len() && b.lines.len_linear() == raws.len() && a.lines.view_linear().all({ l => l.up }) && b.lines.view_linear().all({ l => l.up }) { tail += 1 }
+        if tail > 6 { break }
+    }
+    assert tail > 6
+    let (went, there): (Vec<bool>, u64) = ([], 0)
+    for raw in raws {
+        let .Some(i) = a.find(raw) else { fail .NotOpen }
+        assert a.lines[i].peer == .Some(b.key.id()) && a.lines[i].quic.early_taken() == .None
+        went.push(a.lines[i].quic.is_resumed())
+    }
+    for l in b.lines.view_linear() {
+        assert l.peer == .Some(a.key.id()) && !l.early
+        if l.quic.is_resumed() { there += 1 }
+    }
+    while a.lines.len_linear() > 0 { a.close_line(0, 0, "", std.sys.Clock.now()) }
+    for _ in 0..200 {
+        alone(mut b, 5, mut count)?
+        if b.lines.len_linear() == 0 { break }
+    }
+    (went, there)
+}
+
+/// What went wrong between an `a` and a `b` that keep so many tickets.
+priv fn comes_back(mut a: End, mut b: End, both_keep: bool) -> str
+    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
+{
+    if ring(mut a, mut b, [5])? != ([false], 0) { return "a stranger went on with something" }
+    if !both_keep { return if !a.tickets.is_empty() { "a ticket although one wants none" } else if ring(mut a, mut b, [6])? != ([false], 0) { "went on without a ticket" } else { "" } }
+    let old = a.tickets.clone()
+    if old.len() != 1 { return "${old.len()} tickets after one call" }
+    // The first gets the only ticket, and the other has to do without.
+    if ring(mut a, mut b, [6, 7])? != ([true, false], 1) { return "two calls and one ticket" }
+    if a.tickets.len() != 2 || a.tickets.any({ t => t.secret.view_of() == old[0].secret.view_of() }) { return "a ticket is there again" }
+    // One that was shown before is worth nothing.
+    a.tickets = move old
+    if ring(mut a, mut b, [8])? != ([false], 0) { return "a ticket counted twice" }
+    // Nor is one of a peer that began anew.
+    let seed = b.key.to_bytes()
+    std.mem.replace(mut b.tls, bquic.ServerTlsCtx.with_raw_key(raw_config(seed, ["x"])) catch { q => fail of_quic(q) }).close()
+    if ring(mut a, mut b, [9])? != ([false], 0) { return "a ticket from before the restart" }
+    if ring(mut a, mut b, [10])? != ([true], 1) { "no more tickets after that" } else { "" }
+}
+
+test "the next call to a peer goes on with a ticket, each ticket once, and nobody has to keep any" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
+        defer {
+            k1.wipe()
+            k2.wipe()
+        }
+        for (mine, theirs) in [(256u64, 256u64), (0, 256), (256, 0)] {
+            let a = end_bind(k1, iroh.Config { alpns: ["x"], tickets: mine, listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+            let b = end_bind(k2, iroh.Config { alpns: ["x"], tickets: theirs, listen: [std.sys.SocketAddr.localhost(0)] }, 2) catch { x => {
+                end_close(move a, std.sys.Clock.now())
+                fail x
+            } }
+            let wrong = try comes_back(mut a, mut b, mine > 0 && theirs > 0)
+            end_close(move a, std.sys.Clock.now())
+            end_close(move b, std.sys.Clock.now())
+            assert wrong? == ""
+        }
+    }
+}
+
 test "an external address says where, whole" {
     let config = iroh.Config { alpns: ["x"], external: [std.sys.SocketAddr.localhost(1)] }
     assert (try config.check()).is_ok()

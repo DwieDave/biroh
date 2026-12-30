@@ -366,6 +366,7 @@ priv fn End.let_in(mut e: End, k: u64, settings: Option<iroh.LineSettings>, alpn
         with.reset_key = e.transport.reset_key
         with.qlog = e.transport.qlog.clone()
         with.early_data = e.transport.early_data
+        with.resume = e.transport.resume
     }
     let relayed = e.door.waiting[k].peer.is_some()
     let (open, half) = (0u64, 0u64)

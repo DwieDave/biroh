@@ -7,7 +7,8 @@ namespace iroh.live
 /// What the dial `raw` was told, for as long as it is no connection.
 struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [] }
 
-/// For one more connection to `peer` that speaks `alpn`. Whoever has it can pretend to be us until the handshake is over.
+/// For one more connection to `peer` that speaks `alpn`. No key is proved again with it, so whoever has it can pass for us, and for
+/// the peer, for as long as it counts: two hours with ours.
 struct Ticket { peer: iroh.EndpointId, alpn: str, secret: std.bytes.Bytes }
 
 fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64, now: u64) -> iroh.Conn
@@ -26,7 +27,7 @@ fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64,
     errdefer e.drop_ways(raw)
     e.counts.dialled += 1
     e.plans.push(Plan { raw, alpns: how.alpns.clone(), transport: settings })
-    if how.early && e.take_ticket(to.id, how.alpns) is .Some(t) { e.start_early(t, raw, now)? }
+    if how.early && e.take_ticket(to.id, how.alpns) is .Some(t) { e.start_early(move t, raw, now)? }
     let alpn = how.alpns[0].clone()
     e.add_ways(raw, to, alpn, now)?
     e.seek(raw, to.id, alpn, now, to.is_nowhere())
@@ -37,7 +38,7 @@ fn end_connect_with(mut e: End, to: iroh.EndpointAddr, how: iroh.Dial, raw: u64,
 fn End.plan(e: End, raw: u64) -> Option<Plan> { if e.plans.find_index({ p => p.raw == raw }) is .Some(k) { .Some(e.plans[k].clone()) } else { .None } }
 
 /// The newest ticket for `peer` and the first of `alpns` that has one.
-priv fn End.take_ticket(mut e: End, peer: iroh.EndpointId, alpns: Vec<str>) -> Option<Ticket> {
+fn End.take_ticket(mut e: End, peer: iroh.EndpointId, alpns: Vec<str>) -> Option<Ticket> {
     for a in alpns {
         let k = e.tickets.len()
         while k > 0 {
@@ -59,17 +60,26 @@ fn End.keep_tickets(mut e: End, i: u64) needs { bquic.native.Native } {
     }
 }
 
-/// Begins the one connection of an early dial. It has no way yet: `widen_early` gives it some.
-priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) needs { bquic.native.Native, std.sys.Random } fails { iroh.Error } {
+/// Begins the one connection of an early dial. It has no way yet: `widen_early` gives it some. If the peer takes nothing early,
+/// this does nothing, and the dial is one like any other.
+priv fn End.start_early(mut e: End, move t: Ticket, raw: u64, now: u64) needs { bquic.native.Native, std.sys.Random } fails { iroh.Error } {
     let .Some(plan) = e.plan(raw) else { return }
     let tls = e.client_for(t.peer, plan.alpns)?
     defer tls.close()
     let punch = punch_new(false)?
-    let c = bquic.Connection.client_returning(tls, "", plan.transport, made_up(0), made_up(raw), now, t.secret, e.take_token(t.peer, .None)) catch { q => fail of_quic(q) }
-    let early = c.can_send_early()
+    let how = plan.transport.clone()
+    how.early_data = true
+    let c = bquic.Connection.client_returning(tls, "", how, made_up(0), made_up(raw), now, t.secret, e.take_token(t.peer, .None)) catch { q => fail of_quic(q) }
+    if !c.can_send_early() {
+        // Nothing of it has left.
+        c.destroy()
+        e.tickets.push(move t)
+        return
+    }
+    t.secret.zeroize()
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(t.peer), route: .Relayed, via: 0, near: made_up(0), incoming: false, proven: false, up: false, alpn: t.alpn.clone(),
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most: plan.transport.datagram_receive_buffer, early, wide: .Some([]),
+        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most: plan.transport.datagram_receive_buffer, early: true, wide: .Some([]),
     })
     let i = e.lines.len_linear() - 1
     e.lines[i].cids = e.lines[i].quic.local_scids()

@@ -233,7 +233,7 @@ priv fn transport(config: iroh.Config) -> bquic.TransportConfig {
         send_window: config.send_window ?? 0, initial_rtt_ms: config.first_rtt_ms, initial_packet_size: config.first_packet, packet_size_search: config.find_packet_size,
         datagram_send_buffer: config.datagram_send_buffer, datagram_receive_buffer: config.datagram_receive_buffer,
         qlog: if config.qlog { .Some(bquic.Qlog { title: "biroh" }) } else { .None },
-        early_data: config.take_early, initial_max_data: config.max_unread ?? std.num.max(1, 2 * config.max_streams + config.max_one_way_streams) * config.max_stream_window,
+        early_data: config.take_early, resume: config.tickets > 0, initial_max_data: config.max_unread ?? std.num.max(1, 2 * config.max_streams + config.max_one_way_streams) * config.max_stream_window,
     }
 }
 
@@ -1361,6 +1361,7 @@ priv fn end_close(move e: End, now: u64) needs { bquic.native.Native, std.sys.Ne
     e.shut_door(now)
     while e.lines.len_linear() > 0 { e.close_line(0, 0, "", now) }
     e.wake()
+    for k in 0..e.tickets.len() { e.tickets[k].secret.zeroize() }
     let End { key, tls, caller, poller, waker, socks, links, gone, lines, leaving, owns, talks, trusted, mapper, gauges, news, .. } = move e
     std.Vec.drain_with(move news) { move x => std.sys.Net.close_quiet(move x) }
     drop_gauges(move gauges)

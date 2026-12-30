@@ -1,5 +1,10 @@
 # Changes
 
+## 0.4.2
+
+- **The next connection to a peer is there sooner.** It goes on with a ticket from the last one, as with iroh, and nobody has to sign again. No data is sent early with it. Somebody who watches the line can tell that the two spoke before. `tickets: 0` in `iroh.Config` turns it off. More is in [Coming back to a peer](connections.md#coming-back-to-a-peer).
+- **`bind` does less:** what all calls have in common is made at the first call. An endpoint that is only called never needs it.
+
 ## 0.4.1
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.7, and no app needs another change.

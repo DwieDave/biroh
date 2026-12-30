@@ -234,7 +234,8 @@ pub struct Config {
     pub datagram_receive_buffer: u64 = 327_680
     /// Takes what a known peer sends before the handshake is over (0-RTT). Somebody on the way can send that a second time.
     pub take_early: bool = false
-    /// How many tickets for our own early dials are kept.
+    /// How many tickets of peers we met are kept. With one, the next connection to that peer needs no signature at either end. Each is
+    /// shown once. With 0 we keep none, and without `take_early` we give none out either.
     pub tickets: u64 = 256
     /// Everybody who wants to connect comes as `Knocking` first and waits for `answer_knock`. Answer or ignore each soon: who waits holds a
     /// place, and on a relay that lets in anybody a stranger with many ids can take all that callers there have.

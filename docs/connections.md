@@ -120,6 +120,17 @@ A plain `iroh.Config` has no relay.
 
 Peers agree on X25519 with ML-KEM-768 if both have it, and otherwise on X25519 alone, as iroh does. The first also protects recorded traffic from a future quantum computer. `post_quantum` in `Event.Connected` says which one it was. `key_exchange: .PostQuantumOnly` refuses peers without it, whoever dials.
 
+## Coming back to a peer
+
+After each connection the peer gives us a ticket for the next one, as with iroh. With it both ends agree on new keys as always, but neither signs anything, so the connection is there sooner. It happens by itself, and nothing is sent early: that is [`take_early`](../pkg/iroh/endpoint.blood), which stays off unless you turn it on. A ticket that is too old, or that a peer no longer knows, leads to an ordinary handshake.
+
+- **Whoever watches the line** can tell from the first packet that the caller has a ticket, so that the two spoke before. The ticket doesn't say from which connection it came: it was encrypted when it was given, and each is shown once.
+- **The peer** knows us by our id anyway.
+- **Whoever steals a ticket from the memory of an endpoint** can pass for that endpoint at this one peer, and for the peer at that endpoint, until it runs out: after two hours with biroh. The endpoint's key lies in the same memory, and with it they can do more.
+- **If you turn somebody away, do it by the id** in `Event.Connected` or `Event.Knocking`, every time. It is there after a ticket too.
+
+`tickets` says how many are kept, 256 unless you change it. They are gone when the endpoint closes. With `tickets: 0` an endpoint keeps none, and gives none unless `take_early` is on. Every connection then begins with an ordinary handshake.
+
 ## Settings
 
 Most are in `iroh.Config` and count for every connection of an endpoint: how many streams a peer may open (`max_streams`, `max_one_way_streams`), how much may wait unread (`max_unread`) or unsent (`send_window`), when a silent connection is lost (`idle_ms`, `keep_alive_ms`; every five seconds without news wake the device, as with iroh, so a phone on its battery may want more), the first packets (`first_rtt_ms`, `first_packet`, `find_packet_size`) and room for datagrams (`datagram_send_buffer`, `datagram_receive_buffer`). `set_max_streams`, `set_max_unread` and `set_send_window` change three of them for one connection that is up.
