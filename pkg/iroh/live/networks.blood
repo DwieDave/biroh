@@ -155,6 +155,8 @@ priv const LOOKS_AFTER: u64 = 3
 const NEWS: u64 = 0
 /// So long after the first sign of a change it has to be the same still, as in iroh.
 priv const SETTLED_NS: u64 = 250 * MILLI
+/// So old may the last look be where the system tells us, for news can get lost. Nobody wakes up for it.
+priv const STALE_NS: u64 = 60 * SECOND
 /// While there is no address at all, the next one is not to wait long.
 priv const NOWHERE_NS: u64 = SECOND
 /// When the wall clock gained so much on the other, which stops while the machine sleeps, it slept. As in iroh.
@@ -168,7 +170,8 @@ priv struct Whereabouts { v4: Vec<u32>, out_v4: Option<std.sys.IpAddr>, out_v6: 
 /// `rang`: the system has news. `more`: so many looks are to follow.
 struct Watch { at: u64, v6: Option<std.sys.Ipv6Addr>, had: Option<Whereabouts> = .None, next: Option<Whereabouts> = .None, looked: u64 = 0, checked: u64 = 0, ahead: i64 = 0, told: Vec<std.sys.SocketAddr> = [], rang: bool = false, more: u64 = 0 }
 
-/// Whether a message of the system says that an address or a route came or went. On a Mac its type is the fourth byte, on Linux the fifth
+/// Whether a message of the system says that an address or a route came or went. Linux does not name the IPv4 routes that go with an
+/// interface, so there an interface counts too. On a Mac its type is the fourth byte, on Linux the fifth
 /// and sixth, and there one packet may hold several. The way to a single machine says nothing about where we are, and there are many of those.
 priv fn tells_of_move(all: [u8]) -> bool {
     let at: u64 = 0
@@ -177,7 +180,7 @@ priv fn tells_of_move(all: [u8]) -> bool {
         if len < 16 || len > all.len() - at { return false }
         if std.os.linux() {
             let kind = std.bytes.load_u16_le(all, at + 4)
-            if kind == 20 || kind == 21 || kind == 24 || kind == 25 { return true }
+            if kind == 16 || kind == 17 || kind == 20 || kind == 21 || kind == 24 || kind == 25 { return true }
         } else {
             let kind = all[at + 3]
             if kind == 12 || kind == 13 || (kind >= 1 && kind <= 3 && std.bytes.load_u32_le(all, at + 8) & 4 == 0) { return true }
@@ -273,7 +276,7 @@ fn is_gone(at: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
 priv const FAR_V4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
 priv const FAR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
 
-fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
+priv fn v4_here() -> Vec<u32> needs { std.sys.Net } {
     let v4: Vec<u32> = []
     for ip in std.sys.Net.local_addrs() ?? [] {
         let b = ip.octets()
@@ -281,13 +284,20 @@ fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
         if b[0] != 127 && !(b[0] == 169 && b[1] == 254) { v4.push(ip.bits()) }
     }
     v4.sort()
-    Whereabouts { v4, out_v4: way_out(std.sys.SocketAddr.v4(FAR_V4, 9)), out_v6: way_out(std.sys.SocketAddr.v6(FAR_V6, 9)) }
+    v4
+}
+
+fn here() -> Whereabouts needs { bquic.native.Native, std.sys.Net } {
+    Whereabouts { v4: v4_here(), out_v4: way_out(std.sys.SocketAddr.v4(FAR_V4, 9)), out_v6: way_out(std.sys.SocketAddr.v6(FAR_V6, 9)) }
 }
 
 /// Looks whether the machine is on another network or has slept, and does what the app would with `network_changed`.
 fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
     // `bind` has looked, and later than the system was asked to tell. So nothing is missed until the first news.
-    if e.watch.at == 0 { e.watch.at = if e.news.is_empty_linear() { now + LOOK_OUT_NS } else { NEVER } }
+    if e.watch.at == 0 {
+        e.watch.at = if e.news.is_empty_linear() { now + LOOK_OUT_NS } else { NEVER }
+        e.watch.looked = now
+    }
     let due = now >= e.watch.at
     // Nobody tells of a sleep. For that alone we do not wake up: whoever has a connection or a relay does so anyway.
     if !due && (e.news.is_empty_linear() || now < e.watch.checked + SECOND) { return }
@@ -295,8 +305,11 @@ fn End.watch_tick(mut e: End, now: u64) needs { bquic.native.Native, std.sys.Net
     let slept = e.watch.checked > 0 && ahead - e.watch.ahead > SLEPT_NS
     e.watch.ahead = ahead
     e.watch.checked = now
-    if !due && !slept { return }
+    let late = !due && !slept
+    if late && now < e.watch.looked + STALE_NS { return }
     e.watch.looked = now
+    // The addresses alone: on a Mac the ways out cost six times as much.
+    if late && e.watch.had is .Some(h) && h.v4 == v4_here() { return }
     let there = here()
     let nowhere = there.v4.is_empty() && there.out_v6 == .None
     e.watch.at = if e.news.is_empty_linear() { now + (if nowhere { NOWHERE_NS } else { LOOK_OUT_NS }) } else if e.watch.more > 0 { now + SECOND } else { NEVER }

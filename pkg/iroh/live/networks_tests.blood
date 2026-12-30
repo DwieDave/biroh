@@ -546,16 +546,17 @@ test "another network and a long sleep are noticed once each, and nothing else i
 }
 
 /// What the system says of an address that came, of a route to everybody, and of one to a single machine, and what it says that is no news.
-priv enum Notice { Address, Route, Host, Asked }
+/// `Link`: an interface was set up or down.
+priv enum Notice { Address, Route, Link, Host, Asked }
 
 priv fn message_of(said: Notice) -> [u8; 92] {
     let m: [u8; 92] = [0u8; 92]
     if std.os.linux() {
         std.bytes.store_u32_le_slice(mut m, 0, 92)
-        std.bytes.store_u16_le_slice(mut m, 4, match said { .Address => 20, .Route => 24, .Host | .Asked => 16 })
+        std.bytes.store_u16_le_slice(mut m, 4, match said { .Address => 20, .Route => 24, .Link => 16, .Host | .Asked => 28 })
     } else {
         m[0] = 92
-        m[3] = match said { .Address => 12, .Route | .Host => 1, .Asked => 4 }
+        m[3] = match said { .Address => 12, .Route | .Host => 1, .Link => 14, .Asked => 4 }
         if said is .Host { m[8] = 4 }
     }
     m
@@ -564,6 +565,7 @@ priv fn message_of(said: Notice) -> [u8; 92] {
 test "of what the system says only addresses and routes that came or went count, wherever they stand in it" {
     assert tells_of_move(message_of(.Address)) && tells_of_move(message_of(.Route))
     assert !tells_of_move(message_of(.Host)) && !tells_of_move(message_of(.Asked))
+    assert tells_of_move(message_of(.Link)) == std.os.linux()
     let two = std.bytes.Bytes.new()
     for one in [Notice.Asked, .Address] { two.push_bytes(message_of(one)) }
     assert tells_of_move(two)
@@ -591,7 +593,8 @@ priv fn works(mut e: End, mut seen: Seen, ms: u64) needs { std.sys.Host, bquic.n
             if ready.any({ r => r.token.raw == NEWS }) { e.watch.rang = true }
             let now = std.sys.Clock.now()
             e.tend(mut p, mut count, now)
-            if e.watch.looked != seen.last {
+            // The first round only starts the clock.
+            if seen.last == 0 { seen.last = e.watch.looked } else if e.watch.looked != seen.last {
                 seen.looks += 1
                 seen.last = e.watch.looked
             }
@@ -664,6 +667,39 @@ test "the system says that the network is another, and without a word from it no
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
         let wrong = try hears_system(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert wrong? == ""
+    } }
+}
+
+/// `e` is somewhere else and does not learn it from the system: nothing comes, or only what is no news. What went wrong.
+priv fn misses_news(mut e: End) -> str needs { std.sys.Host, bquic.native.Native, Place } fails { std.sys.IoError } {
+    // A quiet source, since the real one may have something to say.
+    let _ = told_by_us(mut e)?
+    let none: (u64, Vec<str>) = (0, [])
+    if looked(mut e, 1) != none || looked(mut e, 1_001) != none || e.watch.at != NEVER { return "the first look" }
+    Place.move_to(["127.0.0.1", "192.168.1.9"])
+    if looked(mut e, 60_000) != none || e.watch.at != NEVER { return "too soon, or it wakes up for it" }
+    if looked(mut e, 61_001) != none || looked(mut e, 61_251).0 != 1 || e.watch.at != NEVER { return "nothing came" }
+    // Only the interface is named, as on Linux when it is set down. On a Mac that is no news.
+    Place.move_to(["127.0.0.1", "10.0.0.5"])
+    Place.say(message_of(.Link))
+    let poller = e.poller.share()
+    std.sync.Shared.with_mutex(poller) { mut p => e.hear_news(mut p, 62_000 * MILLI) }
+    poller_release(move poller)
+    if Place.has_word() { return "it does not listen" }
+    if std.os.linux() { return if looked(mut e, 62_000) == none && looked(mut e, 62_250).0 == 1 { "" } else { "an interface that was set down" } }
+    if e.watch.at != NEVER { return "no news counts" }
+    if looked(mut e, 120_000) != none || looked(mut e, 121_251) != none || looked(mut e, 121_501).0 != 1 || e.watch.at != NEVER { return "only the interface was named" }
+    ""
+}
+
+test "news that the system never tells is found by a look a minute later, for which nobody wakes up" {
+    provide { std.sys.Host, bquic.native.Native, Place.Told } { provide { PlaceNet, PlaceClock } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.unspecified(0)] }, 1)?
+        let wrong = try misses_news(mut e)
         end_close(move e, std.sys.Clock.now())
         assert wrong? == ""
     } }
