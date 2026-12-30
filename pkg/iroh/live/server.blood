@@ -228,8 +228,10 @@ pub struct Rate {
 
 pub struct RelayServerConfig {
     pub listen: std.sys.SocketAddr
-    /// The URLs clients know this relay by. A login counts only for one of them. Empty: the address
-    /// it listens on.
+    /// The URLs clients know this relay by. Empty: the address it listens on. The path has to be that of one of them, and a signed answer
+    /// to our question counts only for one of them, so that no other relay can pass it on in the client's name. A proof in the first
+    /// request (`iroh.PROOF_HEADER`) names no URL: it counts for this one TLS connection and nowhere else. This keeps no client out who
+    /// knows a URL. For that there is `Admission`.
     pub urls: Vec<str> = []
     /// Without a certificate it speaks http, and only to this machine.
     pub cert: Option<RelayCert> = .None
