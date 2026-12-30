@@ -30,7 +30,8 @@ An endpoint's id is its public key. biroh generates, parses and stores keys and 
 
 A connection has several paths at once, as in iroh. Both ends exchange their addresses and look for a direct path, the fastest one carries the data, and the relay stays open behind it. Streams carry on, and `Event.Moved` tells you. What the peer sends over the new path can come before it: the order of `Event.Opened` and `Event.Moved` is not promised, so don't throw other events away while you wait for one.
 
-- When the direct path dies with data under way, the relay takes over in well under a second. A quiet connection asks after 5 seconds.
+- When the direct path dies, the relay takes over in well under a second if your app sends something and then waits. **An app that keeps sending finds out much later,** also after `network_changed`: in our simulated network the other side heard nothing for 2 seconds with a message every 5 ms, for 8 with one every 20 ms, and for 15 with one every 40 or 100 ms. A quiet connection asks after 5 seconds.
+- If messages arrive over the relay while your side still counts on the direct path, it asks that path at once, every 5 seconds at most.
 - `paths` lists every path, with its round trip and what it carried and lost.
 - An endpoint that was dialled gives its addresses away only after you call `trust`, and until then sends nothing to an address that the caller merely names. iroh does both at once.
 - `add_address` names more addresses of a peer that you found out yourself, during a dial or later.

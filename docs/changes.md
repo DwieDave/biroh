@@ -1,5 +1,14 @@
 # Changes
 
+## 0.4.10
+
+Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.12, and no app needs another change.
+
+- **When a router gives your side a new port while it only listens, the connection is direct again after 1.5 seconds instead of 5.** The other side learns the new port only from a packet of yours. Now yours asks as soon as messages arrive over the relay. We measured this with a message every 5 ms. The silence before the relay takes over is still 1.5 seconds. iroh had messages again after 29 ms in half of our rounds, and after 0.4 to 4.3 seconds in the others. With a message every 20 ms or less often nothing changes: the silence lasts 5 seconds, as before.
+- **A server that doesn't know its public address no longer loses callers that change networks.** This is about connections without a relay, when the new network lacks the address family in use. With 0.4.9 the connection ended if the server had named other addresses. Now the caller also tries the address it dialled, a second after the others.
+- **The caller keeps an address that it dialled until it has a socket for it,** if there is none right after the change of network. And if it knows no address of its own, it tries those it dialled at once.
+- **A correction:** the docs said that the relay takes over in well under a second when the direct path dies. For an app that keeps sending that is wrong, in this version too. See [From the relay to a direct path](connections.md#from-the-relay-to-a-direct-path).
+
 ## 0.4.9
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.12, and no app needs another change.
