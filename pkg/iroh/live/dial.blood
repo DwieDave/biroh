@@ -24,7 +24,11 @@ priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now:
 
 /// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
 fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
-    for p in mut e.plans { if p.raw == raw { keep_relays(mut p.relays, to) } }
+    for p in mut e.plans {
+        if p.raw != raw { continue }
+        keep_relays(mut p.relays, to)
+        keep_direct(mut p.direct, to)
+    }
     // The links to its relays, those that this dial has already and those that are new.
     let (vias, fresh): (Vec<u64>, Vec<u64>) = (e.vias(raw), [])
     for url in to.relays() {
@@ -53,6 +57,8 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
 }
 
 priv fn keep_relays(mut had: Vec<str>, of: iroh.EndpointAddr) { for url in of.relays() { if had.len() < MAX_RELAYS && !had.contains(url) { had.push(url.clone()) } } }
+
+fn keep_direct(mut had: Vec<std.sys.SocketAddr>, of: iroh.EndpointAddr) { for a in of.direct { if had.len() < MAX_WAYS && !had.contains(a) { had.push(a) } } }
 
 /// A connection whose relay is gone, `link_gone`, goes on by the next of its peer's. The peer follows when
 /// it hears from there. All links that this takes stay as long as the connection, so that each keeps its own pauses, however often it goes round.
@@ -104,7 +110,10 @@ fn End.add_address(mut e: End, raw: u64, to: iroh.EndpointAddr, now: u64) -> boo
     let .Some((peer, alpn)) = who else { return false }
     if peer != .Some(to.id) { fail .Invalid { why: "an address of another peer" } }
     if e.find(raw) is .Some(i) {
-        if !e.lines[i].incoming { keep_relays(mut e.lines[i].relays, to) }
+        if !e.lines[i].incoming {
+            keep_relays(mut e.lines[i].relays, to)
+            keep_direct(mut e.lines[i].direct, to)
+        }
         // Who was called opens no paths.
         if to.direct.find_index({ a => sock_for(e, a) is .Some(_) }) is .Some(k) && !e.lines[i].incoming && e.lines[i].quic.is_multipath() {
             e.lines[i].punch.known = .Some(to.direct[k])

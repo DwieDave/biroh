@@ -5,7 +5,7 @@
 namespace iroh.live
 
 /// What the dial `raw` was told, for as long as it is no connection.
-struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [] }
+struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [], direct: Vec<std.sys.SocketAddr> = [] }
 
 /// For one more connection to `peer` that speaks `alpn`. No key is proved again with it, so whoever has it can pass for us, and for
 /// the peer, for as long as it counts. With ours that ends two hours after the last handshake without one.

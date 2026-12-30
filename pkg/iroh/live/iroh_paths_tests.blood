@@ -397,8 +397,8 @@ priv fn Scene.meet(mut s: Scene) -> Option<(iroh.Conn, iroh.Conn)> needs { std.s
     met
 }
 
-/// a's connection to b at `there` and b's to a, which b trusts.
-priv fn Scene.call(mut s: Scene, there: iroh.EndpointAddr) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
+/// a's connection to b at `there` and b's to a, which b trusts, or not.
+priv fn Scene.call(mut s: Scene, there: iroh.EndpointAddr, trusted: bool = true) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     let ours = iroh.Endpoint.connect(s.a, there, NET)?
     let (up, theirs): (bool, Option<iroh.Conn>) = (false, .None)
     for _ in 0..4_000 {
@@ -406,7 +406,7 @@ priv fn Scene.call(mut s: Scene, there: iroh.EndpointAddr) -> Option<(iroh.Conn,
             if e is .Connected { conn, .. } { if first { up = true } else { theirs = .Some(conn) } }
         }
         if up && theirs is .Some(t) {
-            iroh.Endpoint.trust(t)
+            if trusted { iroh.Endpoint.trust(t) }
             return .Some((ours, t))
         }
     }
@@ -560,14 +560,16 @@ test "whoever leaves a router that cannot be got through for one that can goes d
 }
 
 /// a, which called b on an open address without a relay, moves from one network to another. `silent`: they have a relay, which falls
-/// silent at that moment. The same as from `moves`.
-priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool, silent: bool) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+/// silent at that moment. `trusted`: b names its addresses. a dials `dead` others first, where nobody is. The same as from `moves`.
+priv fn moves_alone(from: (bool, bool), to: (bool, bool), six_first: bool, silent: bool, trusted: bool, dead: u64) -> (Option<u64>, Option<u64>) needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
     let (old, new, still) = (Town.build(.Home, from.0, from.1), Town.build(.Home, to.0, to.1), Town.build(.Street, true, true))
     let s = Scene.with([old], [still], std.sys.SocketAddr.localhost(0), false, silent)?
     defer s.close()
     s.six_first = six_first
-    let there = iroh.EndpointAddr { id: id_of(0x77), direct: houses_of(s.b)? }
-    let .Some(pair) = (if silent { s.meet()? } else { s.call(there)? }) else { fail std.NotFound {} }
+    let there = iroh.EndpointAddr { id: id_of(0x77) }
+    for k in 0..dead { there.direct.push(std.sys.SocketAddr.parse(if k % 2 == 0 { "192.0.2.${100 + k}:9" } else { "[2001:db8::${100 + k}]:9" }) ?? std.sys.SocketAddr.localhost(9)) }
+    for x in houses_of(s.b)? { there.direct.push(x) }
+    let .Some(pair) = (if silent { s.meet()? } else { s.call(there, trusted)? }) else { fail std.NotFound {} }
     if s.direct(pair, 5_000)? is .None || s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
     // What is still on its way would go to a socket that is about to be replaced, and the town would wait for it.
     for _ in 0..40u64 { let _ = s.step()? }
@@ -605,10 +607,11 @@ test "a connection goes with whoever changes the network, over IPv4 and IPv6" {
 test "without a relay, or with one that falls silent, a caller goes on from another network too, over the other family if it has to" {
     provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         // With both it uses the one that came first, here IPv6 if that is `six_first`. The last one can stay where it is.
-        for silent in [false, true] {
+        // Whoever is not trusted has only the addresses it dialled. Those where nobody is may not take the paths that the others need.
+        for (silent, trusted, dead) in [(false, true, 0u64), (true, true, 0), (false, false, 0), (false, false, 4), (false, true, 12)] {
             for (from, to, six_first) in [((true, false), (false, true), false), ((false, true), (true, false), false), ((true, true), (false, true), false), ((true, true), (true, false), true), ((true, true), (true, true), false)] {
                 provide { Town.Built } { provide { TownClock, TownNet } { provide { Live } {
-                    let got = moves_alone(from, to, six_first, silent)?
+                    let got = moves_alone(from, to, six_first, silent, trusted, dead)?
                     assert got.0 is .Some(ms) && ms < 1_000 && got.1 is .Some(_)
                 } } }
             }

@@ -78,6 +78,8 @@ priv struct Punch {
     doubted: Vec<std.sys.SocketAddr> = [],
     /// Until then the next round waits for the relay to bring news of the peer. It may be as silent as the path.
     waits: u64 = 0,
+    /// Those of the line's `direct` that have not been tried since our network changed.
+    untried: Vec<std.sys.SocketAddr> = [],
 }
 
 priv fn punch_new(incoming: bool) -> Punch needs { std.sys.Random } fails { iroh.Error } {
@@ -320,6 +322,7 @@ priv fn punch_tick(mut e: End, i: u64, now: u64) needs { bquic.native.Native, st
         let relay = made_up(e.lines[i].raw)
         e.lines[i].punch.doubted = if e.lines[i].incoming { [] } else { e.lines[i].quic.paths().map({ p => p.remote }).filter({ x => x != relay }) }
         e.lines[i].punch.waits = now + RECHECK_NS
+        e.lines[i].punch.untried = e.lines[i].direct.clone()
         e.lines[i].quic.network_changed([], now) ?? ()
     }
     if now < e.lines[i].punch.at { return }
@@ -401,18 +404,33 @@ priv fn roam(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.
     for p in e.lines[i].quic.paths() {
         if p.remote == relay { relayed = true } else if p.in_use && p.proven && p.smoothed_rtt_ns <= GOOD_NS { if e.lines[i].punch.doubted.contains(p.remote) { was = true } else { good = true } }
         if e.lines[i].punch.known == .Some(p.remote) { e.lines[i].punch.known = .None }
+        e.lines[i].punch.untried.retain { a => a != p.remote }
     }
+    // Over the relay the peer hears of our new address, so there the round waits for that, or until the path falls silent. If the relay is
+    // silent, too, QUIC keeps the path and says nothing.
+    let waits = was && relayed && now < e.lines[i].punch.waits
     if !relayed && e.is_linked(e.lines[i].via) && (try e.lines[i].quic.open_path(made_up(0), relay, true, now)).is_err() { e.lines[i].punch.at = now + SECOND }
     if e.lines[i].punch.known is .Some(to) && e.sock_to(to) is .Some(s) {
         // The peer first has to make room for one more.
         if (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, to, true, now)).is_err() { e.lines[i].punch.at = now + ROUND_NS }
     }
-    if good { return }
-    // Over the relay the peer hears of our new address, so there the round waits for that, or until the path falls silent. If the relay is
-    // silent, too, QUIC keeps the path and says nothing.
-    if was && relayed && now < e.lines[i].punch.waits {
+    if good {
+        e.lines[i].punch.untried.clear()
+        return
+    }
+    if waits {
         e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, e.lines[i].punch.waits)
         return
+    }
+    // Several at once, as in a dial. Two paths stay free for what the round finds. One that leads nowhere is given up only after many seconds,
+    // so behind five of those (with 8 `max_paths`) the next may come too late.
+    for a in e.lines[i].punch.untried.clone() {
+        if e.lines[i].quic.paths().len() + 2 >= e.transport.max_paths { break }
+        if e.sock_to(a) is .Some(s) && (try e.lines[i].quic.open_path(e.socks.view_linear()[s].near, a, true, now)).is_err() {
+            e.lines[i].punch.at = std.num.min(e.lines[i].punch.at, now + ROUND_NS)
+            break
+        }
+        e.lines[i].punch.untried.retain { x => x != a }
     }
     let next = e.next_look(i)
     let early = now < next && e.may_be_early(i)
