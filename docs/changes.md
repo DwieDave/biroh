@@ -5,6 +5,7 @@
 bquic is v0.3.8 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. No app needs another change.
 
 - **The next connection to a peer is there sooner.** It goes on with a ticket from the last one, as with iroh, and nobody has to sign again. No data is sent early with it. Somebody who watches the line can tell that the two spoke before. `tickets: 0` in `iroh.Config` turns it off. More is in [Coming back to a peer](connections.md#coming-back-to-a-peer).
+- **With `take_early` on, a ticket now ends two hours after both ends last signed.** Until now each connection with a ticket brought a new one for two hours more, so a stolen one could be used without end.
 - **`bind` does less:** what all calls have in common is made at the first call. An endpoint that is only called never needs it.
 
 ## 0.4.1
