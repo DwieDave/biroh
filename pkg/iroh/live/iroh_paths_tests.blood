@@ -212,6 +212,17 @@ priv layer TownClock: std.sys.Clock needs { std.sys.Clock, Town } {
 }
 
 priv layer TownNet: std.sys.Net needs { std.sys.Net, Town } {
+    // A connection that is not up yet is on its way like a packet, or the made-up clock would not wait for it.
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let begun = std.sys.Net.connect_start(addr)?
+        if begun is .InProgress { .. } { Town.flies(1) }
+        begun
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let done = try std.sys.Net.connect_finish(fd)
+        if !(done is .Err(e) && e.kind == .WouldBlock) { Town.lands(1) }
+        done?
+    }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let from = std.sys.Net.local_port(fd)?
         if Town.is_hired(from) {
@@ -332,10 +343,10 @@ priv fn Scene.step(mut s: Scene) -> Vec<(bool, iroh.Event)> needs { std.sys.Host
     let news: Vec<(bool, iroh.Event)> = []
     let (events, ready): (Vec<iroh.Event>, Vec<std.sys.PollEvent>) = ([], [])
     // The system takes real time to hand over what was sent, and nothing may come late because of that. What is not there
-    // after half a second is not coming.
+    // after five seconds is not coming.
     let still = false
-    let until = std.perf.now_ns() + SECOND / 2
-    for k in 0..25_000u64 {
+    let until = std.perf.now_ns() + 5 * SECOND
+    for k in 0..250_000u64 {
         // A few looks at least, also when this machine was busy with something else.
         if k > 100 && std.perf.now_ns() >= until { break }
         if !Town.is_stalled() { for k in 0..s.relay.len_linear() { s.relay[k].step(0)? } }
@@ -500,9 +511,12 @@ priv fn moves(first: bool, from: (Router, bool, bool), to: (Router, bool, bool))
     let (old, new, still) = (Town.build(from.0, from.1, from.2), Town.build(to.0, to.1, to.2), Town.build(.Home, true, true))
     let s = Scene.new([if first { old } else { still }], [if first { still } else { old }])?
     defer s.close()
-    let .Some(pair) = s.meet()? else { fail std.NotFound {} }
-    if from.0 != .Strict { if s.direct(pair, 15_000)? is .None { fail std.NotFound {} } }
-    if s.ping(pair, 15_000)? is .None { fail std.NotFound {} }
+    // Each says its own line when it fails.
+    let met = s.meet()?
+    assert met is .Some(_)
+    let .Some(pair) = met else { fail std.NotFound {} }
+    if from.0 != .Strict { assert s.direct(pair, 15_000)? is .Some(_) }
+    assert s.ping(pair, 15_000)? is .Some(_)
     let other = if first { pair.1 } else { pair.0 }
     let before: Vec<Option<std.sys.SocketAddr>> = []
     for p in iroh.Endpoint.paths(other)? { before.push(p.direct) }
