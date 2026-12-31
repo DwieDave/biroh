@@ -1,5 +1,18 @@
 # Changes
 
+## 0.4.11
+
+bquic is v0.3.13 now. Change the tags of `iroh`, `iroh.live` and `bquic.native`. No app needs another change.
+
+- **When the direct path dies while your app keeps sending, the relay takes over after 0.2 to 0.4 seconds.** Until now every new packet put off the moment at which a dead path was noticed. We measured it with a router that gives the listening side a new port. With a message every 5 ms the silence lasted 0.2 seconds instead of 1.5, and with one every 20 or 100 ms 0.2 and 0.4 seconds instead of 5. In our simulated network, where a path dies for good, it was 0.33 to 0.41 seconds instead of 2.3 to 15. On a line with 300 ms there and back it still takes some 2 seconds.
+- **After such a new port the connection is also direct again at that moment.** 0.4.10 took 1.5 seconds with a message every 5 ms, and 5 seconds with one every 20 or 100 ms.
+- **If the other side's router lets in only those it has sent something to,** the silence after a change of network lasts 0.5 seconds with a message every 5 or 20 ms, instead of 1.8 and 5.7. With one every 100 ms it was 0.7 seconds instead of 15.
+- **Whoever sends needs this version.** A peer with 0.4.10 or older can still go on into the dead path for up to 15 seconds.
+- **A transfer that starts right after connecting now finds the larger packets on a line that loses some.** With `.Cubic` and 2 % loss it stayed at 1,200 bytes a packet until now, and never tried more. Now it reached 1,452 bytes in every run, within half a second, and carried 23 % more data. **iroh still carries more there:** we are 10 % behind it, and were 26 % behind. With `.Bbr` 20 of 20 connections found the larger packets instead of 15, and the speed is level with bquic v0.3.12 and with iroh's BBR.
+- **On a line that loses 30 %, small messages cost more packets than before:** 5 % more with a message every 20 ms, and 8 % more with one every 100 ms. 4 of 12 connections also went over the relay for a moment. At 2 and 10 % loss we measured no difference, nor at 30 % with a message every 5 ms.
+
+The times with a router and the transfers were measured on real sockets on one Mac, before the release, with the changes that are now in bquic v0.3.13.
+
 ## 0.4.10
 
 Change the tags of `iroh` and `iroh.live`. bquic stays at v0.3.12, and no app needs another change.
