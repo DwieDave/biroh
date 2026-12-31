@@ -679,14 +679,15 @@ priv fn renamed_by_router() -> (u64, u64) needs { std.sys.Host, bquic.native.Nat
     fail std.NotFound {}
 }
 
-/// a loses IPv6, over which its direct path leads, and nobody hears of it. It sends a message every `every` ms. When the first one gets to b, in ms.
+/// a loses IPv4 or IPv6, whichever its direct path leads over, and nobody hears of it. It sends a message every `every` ms. When the first one gets to b, in ms.
 priv fn heard_from_a_steady_sender(every: u64) -> Option<u64> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error, std.sys.IoError, std.NotFound } {
-    let (old, new) = (Town.build(.Home, true, true), Town.build(.Home, true, false))
-    let s = Scene.new([old], [Town.build(.Street, true, true)])?
+    let s = Scene.new([Town.build(.Home, true, true)], [Town.build(.Street, true, true)])?
     defer s.close()
     let .Some(pair) = s.meet()? else { fail std.NotFound {} }
     if s.direct(pair, 5_000)? is .None || s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
-    if iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && !(p.direct is .Some(a) && !a.is_v4()) }) { fail std.NotFound {} }
+    // Mostly it is IPv6, but on a busy machine IPv4 can be first.
+    let on_v4 = iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && p.direct is .Some(a) && a.is_v4() })
+    let new = Town.build(.Home, !on_v4, on_v4)
     for x in houses_of(s.a)? { Town.move_in(x, [new]) }
     let got = std.bytes.Bytes.new()
     for k in 0..3_000 / s.tick {
