@@ -79,9 +79,17 @@ test "a peer that nobody finds holds up no other dial, two at once to one peer b
         let _ = come_up(mut servers, a, b, [], 10, mut over)?
         let two = iroh.Endpoint.connect(a, there, "x")?
         assert come_up(mut servers, a, b, [one, two], 2_000, mut over)? == 2 && over.is_empty()
+        // Whoever was called may still wait for a handshake's last packet, and gives such a one up after ten seconds, too.
+        for _ in 0..200 { if iroh.Endpoint.counters(b)?.accepted < 2 { let _ = come_up(mut servers, a, b, [], 10, mut over)? } }
+        assert iroh.Endpoint.counters(b)?.accepted == 2 && over.is_empty()
         Warp.skip(10)
+        // A slow machine has three seconds for it. If anything else ends, it shows in the 100 ms after.
+        for _ in 0..30 { if over.is_empty() { let _ = come_up(mut servers, a, b, [], 100, mut over)? } }
         let _ = come_up(mut servers, a, b, [], 100, mut over)?
-        assert over == [(nobody, iroh.Close.Lost { why: "looking up where it is takes too long" })]
+        let ended = std.text.join(over.map({ x => "${if x.0 == nobody { "nobody" } else if x.0 == one { "one" } else { "two" }}: ${std.text.show(x.1)}" }), ", ")
+        let right = over == [(nobody, iroh.Close.Lost { why: "looking up where it is takes too long" })]
+        if !right { std.sys.Stdio.eprintln("ended: ${ended}") }
+        assert right
         iroh.Endpoint.close(a)?
         iroh.Endpoint.close(b)?
     } } }
