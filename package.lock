@@ -3,9 +3,10 @@ Lock {
     LockedDep {
       name: "bquic"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.12"
-      commit: "26abb7ce0e410e578e8f73d2fa258e54b0822fc9"
-      hash: "blake3:d7dd5870cfa7d628825d2c0c9350c2cc522dc2caddfdcbdd81f427d55ad1cf98"
+      version: "0.3.13"
+      ref: "refs/tags/v0.3.13"
+      commit: "ac0ed2572e75f82a8b173b5af5c473e1893b0188"
+      hash: "blake3:a3f7ac279b2337bc0eed1a6bf9afc2336580b829d7a2290070a6c7bfd0ce91b0"
       path: "pkg/bquic"
       deps: ["bquic.native", "bquic.recovery", "bquic.wire"]
       allow_ffi: true
@@ -13,9 +14,10 @@ Lock {
     LockedDep {
       name: "bquic.live"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.12"
-      commit: "26abb7ce0e410e578e8f73d2fa258e54b0822fc9"
-      hash: "blake3:5a4a7c9484af80eb588a1b2fa39cfc032cf6969260961d3c5dde73ce5750f434"
+      version: "0.3.13"
+      ref: "refs/tags/v0.3.13"
+      commit: "ac0ed2572e75f82a8b173b5af5c473e1893b0188"
+      hash: "blake3:1d5f95fd10569d677b02089c4fe294b63629a6772ab20990e91fcb0dcb75ed05"
       path: "pkg/bquic/live"
       deps: ["bquic", "bquic.native", "bquic.recovery", "bquic.wire"]
       caps: [.Clock, .Net]
@@ -24,26 +26,28 @@ Lock {
     LockedDep {
       name: "bquic.native"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.12"
-      commit: "26abb7ce0e410e578e8f73d2fa258e54b0822fc9"
-      hash: "blake3:d86073f5b2a5bf87803a239a8e0bc17eb7181e5c826318029c590b9defe3c6ee"
+      version: "0.3.13"
+      ref: "refs/tags/v0.3.13"
+      commit: "ac0ed2572e75f82a8b173b5af5c473e1893b0188"
+      hash: "blake3:659e69afa6784c0a55b964c6ead743d56377c8bbbbd3c91d29c14c8db7c22fc4"
       path: "pkg/bquic/native"
       allow_ffi: true
     }
     LockedDep {
       name: "bquic.recovery"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.12"
-      commit: "26abb7ce0e410e578e8f73d2fa258e54b0822fc9"
-      hash: "blake3:1dbd224bf418221c5ec1df77f44d4e3185d549e79fce07b0f09f8e3b72bebe2b"
+      version: "0.3.13"
+      commit: "ac0ed2572e75f82a8b173b5af5c473e1893b0188"
+      hash: "blake3:b8e36718806a014233a49c4c966f9a25d4908ef045c9a75784a09c76ddb035c1"
       path: "pkg/bquic/recovery"
     }
     LockedDep {
       name: "bquic.wire"
       url: "https://github.com/DwieDave/bquic.git"
-      version: "0.3.12"
-      commit: "26abb7ce0e410e578e8f73d2fa258e54b0822fc9"
-      hash: "blake3:57721dcafd5272deabf1badfaed4f7a4d3b8064eca24ece1d68c035d6c315420"
+      version: "0.3.13"
+      ref: "refs/tags/v0.3.13"
+      commit: "ac0ed2572e75f82a8b173b5af5c473e1893b0188"
+      hash: "blake3:d2b49761ad4c4ea1c344304e9f14d26f488014f846f28da5dcbdce55993266fc"
       path: "pkg/bquic/wire"
       deps: ["bquic.native"]
       allow_ffi: true
