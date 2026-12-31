@@ -30,7 +30,7 @@ test "an HTTP answer counts once it is all there" {
 }
 
 /// Runs `e` until `done`, for five seconds at most.
-priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 0
     for _ in 0..500 {
         if done(e) { return true }
@@ -40,7 +40,7 @@ priv fn go_on(mut e: End, done: |End| -> bool) -> bool needs { bquic.native.Nati
 }
 
 /// `two` and `three` end the relays at these places.
-priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<bool>) -> str needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let start = std.sys.Clock.now()
     let up = go_on(mut e, { e => e.relay_up })?
     // Long before the dead ones are given up.
@@ -67,7 +67,7 @@ priv fn settles(mut e: End, two: std.sync.Atomic<bool>, three: std.sync.Atomic<b
 }
 
 test "one of several relays becomes ours at once, and another when that goes away" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
         let (up_two, up_three) = (std.sync.Channel.new<Up>(1), std.sync.Channel.new<Up>(1))
         defer std.sync.Channel.release(move up_two)
         defer std.sync.Channel.release(move up_three)
@@ -113,7 +113,7 @@ priv fn passes(p: Pair, text: str) -> str needs { iroh.Endpoint } fails { iroh.E
 priv fn relay_of(at: iroh.Binding) -> Option<str> needs { iroh.Endpoint } fails { iroh.Error } { iroh.Endpoint.address(at)?.relay }
 
 /// The connection of two endpoints on relay `one` outlives every change of relays at one of them.
-priv fn changes_relays(one: str, two: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+priv fn changes_relays(one: str, two: str) needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
     provide { Live } {
         let first = iroh.RelayUrl.parse(one)?.canonical()
         let second = iroh.RelayUrl.parse(two)?.canonical()
@@ -148,7 +148,7 @@ priv fn changes_relays(one: str, two: str) needs { std.sys.Host, bquic.native.Na
 }
 
 test "relays come and go while a stream runs, down to the last one and back" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(2)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -164,7 +164,7 @@ test "relays come and go while a stream runs, down to the last one and back" {
 }
 
 /// An endpoint with relays that nobody dials, at these ports.
-priv fn with_relays(ports: Vec<u64>) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn with_relays(ports: Vec<u64>) -> End needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let relays: Vec<iroh.Relay> = []
@@ -222,7 +222,7 @@ priv fn pauses(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } fai
 }
 
 test "a relay that comes or goes leaves what is known of the others, and gets around no pause" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_relays([1, 2, 3])?
         let said = try places(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -235,7 +235,7 @@ test "a relay that comes or goes leaves what is known of the others, and gets ar
 }
 
 /// True when a connection to iroh's endpoint lives on while its relay is taken from ours, and another of iroh's becomes ours.
-priv fn iroh_stays() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+priv fn iroh_stays() -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let path = peer_path()?
     let near = spawn(path, ["serve", "--relay"])?
     defer near.abort()
@@ -263,7 +263,7 @@ priv fn iroh_stays() -> bool needs { std.sys.Host, bquic.native.Native, std.test
 
 @tag("iroh")
 test "a connection to iroh stays while our relays change" {
-    provide { std.sys.Host, bquic.native.Native } { assert iroh_stays()? }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert iroh_stays()? }
 }
 
 /// What is wrong with a relay that is named a second after a round began, or "fine".
@@ -307,7 +307,7 @@ priv fn hears_of_twin(mut e: End) -> Vec<(bool, u64)> needs { bquic.native.Nativ
 }
 
 test "what changes at the relay with another endpoint of our key wakes the app in time" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_relays([1])?
         e.watch.at = NEVER
         e.survey.portal.due = NEVER
@@ -320,7 +320,7 @@ test "what changes at the relay with another endpoint of our key wakes the app i
 }
 
 test "a relay that is named while we have none is dialled at once, and measured at once beside ours" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_relays([1])?
         let said = try named_soon(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -351,7 +351,7 @@ priv fn one_round(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer, mu
 }
 
 test "a relay whose host answers by QUIC is as near as that says, if it is there by HTTPS, too" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -384,7 +384,7 @@ test "a relay whose host answers by QUIC is as near as that says, if it is there
 }
 
 test "no more than five relays are measured by QUIC, and a round leaves nothing of it behind" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -409,7 +409,7 @@ test "no more than five relays are measured by QUIC, and a round leaves nothing 
 }
 
 test "a socket that is lost while relays are measured by QUIC takes that along" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move mute)
         let port = std.sys.Net.local_port(mute)?
@@ -435,7 +435,7 @@ test "a socket that is lost while relays are measured by QUIC takes that along" 
 
 /// What an endpoint thinks of whoever answers in the place of its relay's host with `answer`, or with nothing, and what it was asked for. With
 /// `has_udp` it knows its address already.
-priv fn at_portal(host: str, answer: str, has_udp: bool) -> (Portal, str) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
+priv fn at_portal(host: str, answer: str, has_udp: bool) -> (Portal, str) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, std.Malformed } {
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move door)
     std.sys.Net.set_nonblocking(door, true)?
@@ -454,7 +454,7 @@ priv fn at_portal(host: str, answer: str, has_udp: bool) -> (Portal, str) needs 
 }
 
 /// Lets `e` go on until it knows, or has given up, for three seconds at most.
-priv fn at_door(mut e: End, door: std.os.Fd, answer: str, mut asked: std.bytes.Bytes) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
+priv fn at_door(mut e: End, door: std.os.Fd, answer: str, mut asked: std.bytes.Bytes) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
     let guests: Vec<std.os.Fd> = Vec.new_linear()
     defer std.Vec.drain_with(move guests) { move g => std.sys.Net.close_quiet(move g) }
     let (count, answered): (u64, bool) = (0, false)
@@ -478,7 +478,7 @@ priv fn at_door(mut e: End, door: std.os.Fd, answer: str, mut asked: std.bytes.B
 }
 
 test "whoever answers in the place of a relay's host is found out" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let right = "HTTP/1.1 204 No Content\r\nx-iroh-response: response ts_relay.example\r\n\r\n"
         let (free, asked) = at_portal("relay.example", right, false)?
         assert free.captive == .Some(false)
@@ -497,7 +497,7 @@ test "whoever answers in the place of a relay's host is found out" {
 }
 
 test "without an answer nobody knows, and with UDP or a relay on this machine nobody is asked" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (silent, asked) = at_portal("relay.example", "", false)?
         assert silent.captive == .None && silent.via == 0 && asked != ""
         assert at_portal("relay.example", "nonsense\r\n\r\n", false)?.0.captive == .None
@@ -509,7 +509,7 @@ test "without an answer nobody knows, and with UDP or a relay on this machine no
 }
 
 test "behind a proxy nobody asks whether somebody answers in the place of the relay's host" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for proxy in [Option<str>.None, .Some("http://127.0.0.1:1")] {
             let key = iroh.SecretKey.from_bytes([0x33u8; 32])
             defer key.wipe()
@@ -549,7 +549,7 @@ priv fn remembers(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } 
 }
 
 test "the best time of the last five minutes counts, however many rounds there were" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_relays([1, 2])?
         let wrong = remembers(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -558,7 +558,7 @@ test "the best time of the last five minutes counts, however many rounds there w
 }
 
 /// Three relays with a port for QUIC, of which number 0 is ours. `up`: and we are connected to it.
-priv fn with_ours(up: bool) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn with_ours(up: bool) -> End needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let relays: Vec<iroh.Relay> = []
@@ -608,7 +608,7 @@ priv fn only_quic(mut e: End) -> str needs { bquic.native.Native, std.sys.Net } 
 }
 
 test "a relay that only QUIC reaches is no use: we take the next, or keep ours and stay connected" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_ours(true)?
         let wrong = only_quic(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -625,7 +625,7 @@ test "a relay that only QUIC reaches is no use: we take the next, or keep ours a
 }
 
 test "the relays are asked by QUIC first, and by HTTPS after 200 ms where nothing came" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = with_ours(true)?
         by_quic_at(mut e, 1_000, [30, 0, 0])
         let asked = asked_now(e)

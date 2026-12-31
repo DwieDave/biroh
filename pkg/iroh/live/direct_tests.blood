@@ -95,7 +95,7 @@ priv fn both_move(p: Pair, ms: u64) -> (Option<std.sys.SocketAddr>, Option<std.s
     if conn == p.ours.conn { (x, y) } else { (y, x) }
 }
 
-priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>, paths: u64) -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Plug } { provide { CutNet } { provide { Live } {
         let p = on_relay(url, reflector, paths)?
         // b's app has answered but does not trust a, so b has told it nothing, not even by a packet to where a says it is, and
@@ -156,7 +156,7 @@ priv fn relay_to_direct_and_back(url: str, reflector: Option<std.sys.SocketAddr>
 }
 
 /// An app that found the peer's address by itself brings the connection there, though the peer trusts nobody. True if so.
-priv fn told_by_hand(url: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+priv fn told_by_hand(url: str) -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Live } {
         let p = on_relay(url, .None, 8)?
         let to = iroh.Endpoint.address(p.b)?
@@ -228,7 +228,7 @@ priv fn direct_after(p: Pair, v4: bool, words: str, ms: u64) -> (u64, u64) needs
 /// How long it takes until both are direct again when one of them changes its network, whoever dialled if `first`. From IPv6 to IPv4 while the
 /// connection is quiet, so that nothing under way shows that a path is gone. Then back, while both say something: until they are direct, and until
 /// that is heard.
-priv fn there_and_back(url: str, first: bool) -> (u64, u64, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+priv fn there_and_back(url: str, first: bool) -> (u64, u64, u64) needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Leaving.Kept } { provide { LeftNet } { provide { Live } {
         // The other one's address has to be known by then, one's own is new.
         if first { Leaving.name() }
@@ -255,7 +255,7 @@ priv fn there_and_back(url: str, first: bool) -> (u64, u64, u64) needs { std.sys
 }
 
 test "a connection that was quiet is direct again right after either side changed its network" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -282,7 +282,7 @@ priv fn pings(e: End) -> u64 {
 /// How many paths line 0 of `a` has, and how many PINGs it sends for one word of a new network, for five in one go, and for five one after
 /// the other.
 priv fn asked_paths(mut a: End, mut b: End) -> (u64, Vec<u64>)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let (count, asked): (u64, Vec<u64>) = (50, [])
     for (words, apart) in [(0u64, 0u64), (1, 0), (5, 0), (5, 1)] {
@@ -301,7 +301,7 @@ priv fn asked_paths(mut a: End, mut b: End) -> (u64, Vec<u64>)
 }
 
 test "after a change of the network each path is asked once, by whoever called and by whoever was called" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for called in [false, true] {
             let (a, b) = two_here()?
             let _ = try meet(mut a, mut b)
@@ -316,7 +316,7 @@ test "after a change of the network each path is asked once, by whoever called a
 }
 
 test "a relayed connection goes direct, and back to the relay when the direct path is cut" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -333,7 +333,7 @@ test "a relayed connection goes direct, and back to the relay when the direct pa
 }
 
 /// Runs `e` alone for `ms`, or until it has an event.
-priv fn alone(mut e: End, ms: u64, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn alone(mut e: End, ms: u64, mut count: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let end = std.sys.Clock.now() + ms * MILLI
     let ready: Vec<std.sys.PollEvent> = []
     loop {
@@ -348,7 +348,7 @@ priv fn alone(mut e: End, ms: u64, mut count: u64) needs { bquic.native.Native, 
 
 /// What the reflector told the first socket of `e`, once it has.
 priv fn seen_by(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let count: u64 = 1
     for _ in 0..50 {
@@ -361,7 +361,7 @@ priv fn seen_by(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
 
 /// Sends `probe` to line 0 of `e` from a socket of its own, and has `e` take it in.
 priv fn poke(mut e: End, sock: std.os.Fd, probe: std.bytes.Bytes)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let _ = std.sys.Net.send_to(sock, e.socks[0].near, probe.view_of()) catch { x => fail io(x) }
     until_there(e.socks[0].fd)?
@@ -371,7 +371,7 @@ priv fn poke(mut e: End, sock: std.os.Fd, probe: std.bytes.Bytes)
 
 /// Probe 1 has the wrong secret, probe 2 the right one: the first answer, and the peer's addresses after each.
 priv fn poke_twice(mut e: End, theirs: iroh.ProbeKey) -> (std.bytes.Bytes, u64, u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch { x => fail io(x) }
     defer std.sys.Net.close_quiet(move sock)
@@ -391,7 +391,7 @@ priv fn poke_twice(mut e: End, theirs: iroh.ProbeKey) -> (std.bytes.Bytes, u64, 
 }
 
 test "a probe with the wrong secret gets no answer" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -407,7 +407,7 @@ test "a probe with the wrong secret gets no answer" {
 
 /// Whether the only endpoint of `state` still has its room for packets after one round of `work`, `ago` after its last packet.
 priv fn keeps_room(state: std.sync.Shared<std.sync.Mutex<State>>, mut poller: std.sys.Poller, ago: u64) -> bool
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     std.sync.Shared.with_mutex(state) { mut s =>
         s.ends[0].burst = [bquic.Burst.new()]
@@ -419,7 +419,7 @@ priv fn keeps_room(state: std.sync.Shared<std.sync.Mutex<State>>, mut poller: st
 }
 
 test "the room for packets outlives the pause between two keys, and goes when it stays quiet" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let state = std.sync.Shared.new_mutex<State>(State { ends: Vec.new_linear(), count: 1 })
@@ -454,7 +454,7 @@ priv fn until_there(fd: std.os.Fd) needs { std.sys.Poll } fails { iroh.Error } {
 
 /// Whether the only endpoint of `state`, long without a packet, still has its room soon after `packet` came from `sock`.
 priv fn keeps_room_after(state: std.sync.Shared<std.sync.Mutex<State>>, mut poller: std.sys.Poller, sock: std.os.Fd, packet: [u8]) -> bool
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let near: std.sys.SocketAddr = std.sync.Shared.with_mutex(state) { mut s =>
         s.ends[0].used = std.sys.Clock.now() - QUIET_ROOM_NS
@@ -470,7 +470,7 @@ priv fn keeps_room_after(state: std.sync.Shared<std.sync.Mutex<State>>, mut poll
 }
 
 test "a probe is answered and does not keep the room for packets, another packet does" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let state = std.sync.Shared.new_mutex<State>(State { ends: Vec.new_linear(), count: 1 })
@@ -503,7 +503,7 @@ test "a probe is answered and does not keep the room for packets, another packet
 }
 
 /// Both ends work in turn until each has `lines` connections and has asked for a socket of its own, for two seconds at most.
-priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 50
     for _ in 0..200 {
         alone(mut a, 5, mut count)?
@@ -517,7 +517,7 @@ priv fn until_own(mut a: End, mut b: End, lines: u64) -> bool needs { bquic.nati
 }
 
 /// Whether what `a` tells `b` over QUIC arrives.
-priv fn gets_through(mut a: End, mut b: End) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn gets_through(mut a: End, mut b: End) -> bool needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     b.lines[0].mail.clear()
     a.lines[0].touched = true
     a.lines[0].quic.send_datagram("anything") ?? ()
@@ -535,7 +535,7 @@ priv fn has_own(e: End, to: std.sys.SocketAddr) -> bool { e.owns.len_linear() ==
 
 /// Two direct connections over one socket of their own, which loses their packets, and paths that are left. What went wrong.
 priv fn own_sockets(mut a: End, mut b: End, sink: std.os.Fd) -> str
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let (from, to) = (a.socks[0].near, b.socks[0].near)
     for raw in [5u64, 6] { let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [to] }, "x", raw, std.sys.Clock.now())? }
@@ -609,7 +609,7 @@ priv fn own_sockets(mut a: End, mut b: End, sink: std.os.Fd) -> str
 
 /// Whether a connection with several paths gets through after the socket for its address began to lose everything.
 priv fn outlives_own(mut a: End, mut b: End, sink: std.os.Fd) -> bool
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let to = b.socks[0].near
     meet(mut a, mut b)?
@@ -639,7 +639,7 @@ priv fn outlives_own(mut a: End, mut b: End, sink: std.os.Fd) -> bool
 
 test "a connection with several paths gives up a socket of its own on which nothing comes" {
     if std.os.linux() { return }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
             k1.wipe()
@@ -661,7 +661,7 @@ test "a connection with several paths gives up a socket of its own on which noth
 
 test "a direct connection has a socket of its own, and lives without it" {
     if std.os.linux() { return }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
             k1.wipe()
@@ -684,7 +684,7 @@ test "a direct connection has a socket of its own, and lives without it" {
 }
 
 test "a reflector tells an endpoint its address" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r = Reflector.bind(std.sys.SocketAddr.localhost(0))?
         defer r.close()
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
@@ -746,7 +746,7 @@ priv fn seen_by_two(mut e: End, dead: u16, lost: u64) -> (u64, u64, u16) needs {
 }
 
 test "two reflectors that see two ports of ours are no change, and one that falls silent is left for the other" {
-    provide { std.sys.Host, bquic.native.Native, Asks.Kept } { provide { AskedNet } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, Asks.Kept } { provide { AskedNet } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let both = [std.sys.SocketAddr.parse("192.0.2.7:1001")?, std.sys.SocketAddr.parse("192.0.2.8:1002")?]
@@ -762,7 +762,7 @@ test "two reflectors that see two ports of ours are no change, and one that fall
 }
 
 test "on another network every reflector is asked, not only the one that answered on the last" {
-    provide { std.sys.Host, bquic.native.Native, Asks.Kept } { provide { AskedNet } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, Asks.Kept } { provide { AskedNet } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let both = [std.sys.SocketAddr.parse("192.0.2.7:1001")?, std.sys.SocketAddr.parse("192.0.2.8:1002")?]
@@ -793,7 +793,7 @@ priv fn answered_late(mut e: End) -> (bool, u64) needs { std.sys.Host, bquic.nat
 }
 
 test "an answer from the last network does not count on the next" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let at = std.sys.SocketAddr.parse("192.0.2.7:1")?
@@ -807,7 +807,7 @@ test "an answer from the last network does not count on the next" {
 
 /// What `e` learns from `r`, which is where the relay's name leads. None before somebody looked the name up.
 priv fn seen_by_name(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let count: u64 = 1
     alone(mut e, 5, mut count)?
@@ -833,7 +833,7 @@ priv fn seen_by_name(mut e: End, mut r: Reflector) -> Option<std.sys.SocketAddr>
 }
 
 test "a reflector under the relay's name is asked once the name is looked up, however late" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let r = Reflector.bind(std.sys.SocketAddr.localhost(0))?
@@ -852,7 +852,7 @@ test "a reflector under the relay's name is asked once the name is looked up, ho
 }
 
 test "the relay's word for who sent a packet is only taken if it is a key" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -867,7 +867,7 @@ test "the relay's word for who sent a packet is only taken if it is a key" {
 }
 
 /// Connects `a` to `b` directly.
-priv fn meet(mut a: End, mut b: End) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn meet(mut a: End, mut b: End) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", 5, std.sys.Clock.now())?
     let count: u64 = 50
     for _ in 0..200 {
@@ -878,7 +878,7 @@ priv fn meet(mut a: End, mut b: End) needs { bquic.native.Native, std.sys.Net, s
 }
 
 /// `a` is told of another network, but its path without a relay is fine and only quiet. What went wrong.
-priv fn doubts_quiet(mut a: End, mut b: End) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn doubts_quiet(mut a: End, mut b: End) -> str needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let count: u64 = 50
     for _ in 0..40 {
@@ -911,7 +911,7 @@ priv fn doubts_quiet(mut a: End, mut b: End) -> str needs { bquic.native.Native,
 }
 
 test "after a word of another network a path that was only quiet stays, and only the peer's own packet speaks for it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let wrong = try doubts_quiet(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -946,7 +946,7 @@ priv layer StrayNet: std.sys.Net needs { std.sys.Net, Strangers } {
 }
 
 /// Connects them, and goes on until the round trip that `meet` saw is forgotten: it is some 25 ms now, so `a` looks for a better path.
-priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     for _ in 0..40 {
         a.lines[0].touched = true
@@ -958,7 +958,7 @@ priv fn far_apart(mut a: End, mut b: End, mut count: u64) needs { bquic.native.N
 
 /// `b` takes back an address and names another, `times` times, some 25 ms apart. When `a` may look next after its last round.
 priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
 {
     let count: u64 = 50
     far_apart(mut a, mut b, mut count)?
@@ -981,7 +981,7 @@ priv fn renamed(mut a: End, mut b: End, times: u64) -> u64
 test "a peer that names ever more addresses makes us send no faster" {
     // As many as a peer with many addresses has, and more than that.
     for (times, wait) in [(40u64, LEAST_NS), (100, LOOK_NS)] {
-        provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        provide { std.os.Libc, std.sys.Host, bquic.native.Native, Counted, StrayNet } {
             let (a, b) = two_here()?
             let got: Option<u64> = try renamed(mut a, mut b, times)
             end_close(move a, std.sys.Clock.now())
@@ -995,7 +995,7 @@ test "a peer that names ever more addresses makes us send no faster" {
 
 /// Rounds that `a` begins while `b` names seven addresses one after another, from the `first` on.
 priv fn rounds_for(mut a: End, mut b: End, first: u16, mut count: u64) -> u64
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
 {
     let (rounds, last): (u64, Option<u64>) = (0, .None)
     for k in 0..7u16 {
@@ -1013,7 +1013,7 @@ priv fn rounds_for(mut a: End, mut b: End, first: u16, mut count: u64) -> u64
 /// How many early rounds `a` has had once `b` named so many addresses. Then somebody outside sees `a` at another address: the rounds for as many more,
 /// and how many early ones it has had by then. Last, the same on another network, before `b` names any.
 priv fn early_rounds(mut a: End, mut b: End) -> (u64, u64, u64, u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error }
 {
     let count: u64 = 50
     far_apart(mut a, mut b, mut count)?
@@ -1027,7 +1027,7 @@ priv fn early_rounds(mut a: End, mut b: End) -> (u64, u64, u64, u64)
 }
 
 test "whoever says that we have another address gets a peer no more early rounds, and only another network does" {
-    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, Counted, StrayNet } {
         let (a, b) = two_here()?
         let got: Option<(u64, u64, u64, u64)> = try early_rounds(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -1048,7 +1048,7 @@ priv fn rounds_after_loss(mut a: End) -> u64 {
 }
 
 test "a peer that drops one direct path after another gets no more early rounds than with new addresses" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let met = try meet(mut a, mut b)
         a.lines[0].punch.early = 0
@@ -1089,7 +1089,7 @@ priv fn round_gaps(mut a: End, cause: str, dialled: Vec<std.sys.SocketAddr>) -> 
 
 test "a round that finds no good path is followed by one more after 5 s, once for each cause" {
     for (cause, want) in [("a name", [5u64, 60, 60]), ("an address of ours", [5, 60, 60]), ("nothing", [60, 60, 60]), ("none of ours is known", [60, 60, 60])] {
-        provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+        provide { std.os.Libc, std.sys.Host, bquic.native.Native, Counted, StrayNet } {
             let (a, b) = two_here()?
             let met: Option<u64> = try renamed(mut a, mut b, 1)
             let dialled: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.localhost(20_001), std.sys.SocketAddr.localhost_v6(20_001)]
@@ -1108,7 +1108,7 @@ test "a round that finds no good path is followed by one more after 5 s, once fo
 
 /// Whether `a` asks an address of `b`'s as soon as it hears of it, though its round has long been under way.
 priv fn asked_at_once(mut a: End, mut b: End) -> bool
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, Strangers } fails { iroh.Error, bquic.Error }
 {
     let count: u64 = 50
     far_apart(mut a, mut b, mut count)?
@@ -1126,7 +1126,7 @@ priv fn asked_at_once(mut a: End, mut b: End) -> bool
 }
 
 test "an address that a peer names late is asked at once" {
-    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, Counted, StrayNet } {
         let (a, b) = two_here()?
         let got: Option<bool> = try asked_at_once(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -1151,7 +1151,7 @@ priv fn offered(mut e: End, ms: u64) -> u64 needs { bquic.native.Native, std.sys
 }
 
 test "a peer that makes one offer after another makes us send no faster" {
-    provide { std.sys.Host, bquic.native.Native, Counted, StrayNet } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, Counted, StrayNet } {
         let config = iroh.Config { alpns: ["x"], max_paths: 1, listen: [std.sys.SocketAddr.localhost(0)] }
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
@@ -1176,7 +1176,7 @@ test "a peer that makes one offer after another makes us send no faster" {
 /// Moves `a`'s connection between its two sockets `times` times, with something said both ways on each path. How many ids
 /// each side had by then, 0 when something did not arrive.
 priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     meet(mut a, mut b)?
     let count: u64 = 50
@@ -1200,7 +1200,7 @@ priv fn wander(mut a: End, mut b: End, times: u64) -> (u64, u64)
 }
 
 test "a connection that changes its path again and again is found by each new id" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
             k1.wipe()
@@ -1243,7 +1243,7 @@ priv layer Leaping: std.sys.Clock needs { std.sys.Clock } {
 /// How many times of 20 `a` would sleep for more than a millisecond after it sent one small packet, with nothing else to
 /// send. And how many timers it handles once more in a round when one is due each time somebody looks, since `b` never answers:
 /// after a burst, and after a single packet. Last whether a packet counts as single that goes out when a large one came in.
-priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let count: u64 = 50
     for _ in 0..20 {
@@ -1280,7 +1280,7 @@ priv fn timers_of(mut a: End, mut b: End) -> (u64, u64, u64, bool) needs { bquic
 }
 
 test "a packet with none behind it leaves no timer to sleep for, a burst's is slept for, and one that is always due does not hold the round" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
             k1.wipe()
@@ -1327,7 +1327,7 @@ priv layer MeasuredNet: std.sys.Net needs { std.sys.Net, Longest } {
 }
 
 /// The longest packet, either way, of 2 MB from one endpoint to another.
-priv fn longest_with(from: u64, to: u64) -> u64 needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error } {
+priv fn longest_with(from: u64, to: u64) -> u64 needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error } {
     provide { Longest.Kept } { provide { MeasuredNet } { provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_packet: from }
         let a = bind_as(0x33, config)?
@@ -1356,7 +1356,7 @@ priv fn longest_with(from: u64, to: u64) -> u64 needs { std.sys.Host, bquic.nati
 }
 
 test "packets grow to what both ends allow and no further" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks } {
         for (from, to) in [(1_200u64, 1_200u64), (1_452, 8_940), (8_940, 1_452), (8_940, 8_940)] { assert longest_with(from, to)? == std.num.min(from, to) }
         provide { Live } {
             for bad in [1_199u64, 8_941] { assert (try bind_as(0x33, iroh.Config { alpns: [NET.clone()], max_packet: bad })) is .Err(.Invalid { .. }) }
@@ -1374,7 +1374,7 @@ priv fn lose(mut e: End) -> u64 needs { std.sys.Net } {
 
 /// `a` says goodbye and `b` does not get it, but says something itself, unless `silent`: after how many ms `b` knows, 9,999 if not within two seconds,
 /// and how many connections `a` still keeps two seconds later.
-priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let count: u64 = 50
     if silent {
@@ -1404,7 +1404,7 @@ priv fn goodbye_lost(mut a: End, mut b: End, silent: bool) -> (u64, u64) needs {
 
 /// How many packets `a` sends when it closes a connection and 10,000 packets come for it afterwards: the goodbye, which may arrive late, and all
 /// that it says again.
-priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     meet(mut a, mut b)?
     let (now, count, packet) = (std.sys.Clock.now(), 50u64, std.bytes.Bytes.new())
     b.lines[0].touched = true
@@ -1417,7 +1417,7 @@ priv fn answers_to_flood(mut a: End, mut b: End) -> u64 needs { bquic.native.Nat
 }
 
 /// Which connections `a` still knows of three that it has closed, when it may keep two.
-priv fn last_to_leave(mut a: End, mut b: End) -> Vec<u64> needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn last_to_leave(mut a: End, mut b: End) -> Vec<u64> needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 50
     for raw in [11u64, 12, 13] {
         let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", raw, std.sys.Clock.now())?
@@ -1437,7 +1437,7 @@ priv fn last_to_leave(mut a: End, mut b: End) -> Vec<u64> needs { bquic.native.N
 }
 
 /// Two endpoints on this machine.
-priv fn two_here() -> (End, End) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn two_here() -> (End, End) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
     defer {
         k1.wipe()
@@ -1453,7 +1453,7 @@ priv fn two_here() -> (End, End) needs { std.sys.Host, bquic.native.Native } fai
 }
 
 test "a goodbye that got lost is said again to a peer that still sends, and nothing is kept of it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try goodbye_lost(mut a, mut b, false)
         end_close(move a, std.sys.Clock.now())
@@ -1464,7 +1464,7 @@ test "a goodbye that got lost is said again to a peer that still sends, and noth
 }
 
 test "a goodbye that got lost is said again to a peer that says nothing" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try goodbye_lost(mut a, mut b, true)
         end_close(move a, std.sys.Clock.now())
@@ -1475,7 +1475,7 @@ test "a goodbye that got lost is said again to a peer that says nothing" {
 }
 
 test "10,000 packets to a closed connection get a handful of answers" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try answers_to_flood(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -1488,7 +1488,7 @@ test "10,000 packets to a closed connection get a handful of answers" {
 
 /// Which connections still have something to read, of three that ended with a message of `bytes` each: with room for two, and a
 /// minute after somebody asked last.
-priv fn left_of_three(mut a: End, mut b: End, bytes: u64) -> (Vec<u64>, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn left_of_three(mut a: End, mut b: End, bytes: u64) -> (Vec<u64>, u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let count: u64 = 50
     for raw in [11u64, 12, 13] {
         let _ = end_connect(mut a, iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, "x", raw, std.sys.Clock.now())?
@@ -1517,7 +1517,7 @@ priv fn left_of_three(mut a: End, mut b: End, bytes: u64) -> (Vec<u64>, u64) nee
 
 /// `b` opens all the streams it may and sends a byte on each. On two of them more follows, of which the first packet gets lost, and then
 /// the connection ends. How many of its streams `a` keeps something of, how much that is, and how much came behind the gaps.
-priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error } {
+priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error, bquic.Error } {
     meet(mut a, mut b)?
     let ids: Vec<bquic.wire.StreamId> = []
     for n in 0..256 {
@@ -1560,7 +1560,7 @@ priv fn left_with_gaps(mut a: End, mut b: End) -> (u64, u64, u64) needs { bquic.
 }
 
 test "of what a peer sent only that is kept after its goodbye which can still be read" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got: Option<(u64, u64, u64)> = try left_with_gaps(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -1572,7 +1572,7 @@ test "of what a peer sent only that is kept after its goodbye which can still be
 }
 
 test "what nobody reads after a goodbye is let go of: the oldest of too many or too much first, and all after a minute" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for (bytes, kept) in [(10u64, 2u64), (40_000_000, 1)] {
             let (a, b) = two_here()?
             let got = try left_of_three(mut a, mut b, bytes)
@@ -1585,7 +1585,7 @@ test "what nobody reads after a goodbye is let go of: the oldest of too many or 
 }
 
 test "of too many that leave the oldest is forgotten first" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try last_to_leave(mut a, mut b)
         end_close(move a, std.sys.Clock.now())
@@ -1595,7 +1595,7 @@ test "of too many that leave the oldest is forgotten first" {
 }
 
 /// `a` says goodbye and is gone at once, while `b` still sends over the socket that it has for `a` alone: what went wrong.
-priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
+priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error } {
     let ready = try {
         meet(mut a, mut b)?
         b.lines[0].punch.trusted = true
@@ -1629,7 +1629,7 @@ priv fn gone_at_once(move a: End, mut b: End, refused: bool) -> str needs { bqui
 test "a peer that says goodbye and is gone at once is heard, though its port no longer answers" {
     // Linux has no socket for one address alone.
     if std.os.linux() { return }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try gone_at_once(move a, mut b, false)
         end_close(move b, std.sys.Clock.now())
@@ -1639,7 +1639,7 @@ test "a peer that says goodbye and is gone at once is heard, though its port no 
 
 test "a goodbye is read although the socket has an error to tell, too" {
     if std.os.linux() { return }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let got = try gone_at_once(move a, mut b, true)
         end_close(move b, std.sys.Clock.now())
@@ -1649,7 +1649,7 @@ test "a goodbye is read although the socket has an error to tell, too" {
 
 /// Two ends on one relay with one or two connections, the older of which has moved to the direct path. One says its last words and
 /// leaves while the other's thread does nothing. How many goodbyes that one hears once it runs again.
-priv fn heard_late(url: str, moved: bool, two: bool, dialler: bool) -> u64 needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
+priv fn heard_late(url: str, moved: bool, two: bool, dialler: bool) -> u64 needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.Malformed, std.NotFound, iroh.Error } {
     provide { Live } {
         let p = on_relay(url, .None, 8)?
         if moved {
@@ -1674,7 +1674,7 @@ priv fn heard_late(url: str, moved: bool, two: bool, dialler: bool) -> u64 needs
 }
 
 test "a goodbye is heard by a peer whose thread was busy meanwhile, on every path" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)

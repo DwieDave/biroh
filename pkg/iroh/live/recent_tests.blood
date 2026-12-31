@@ -69,7 +69,7 @@ test "a dial by id asks the app all the same, and does not wait for it if the pe
 }
 
 /// What `a` keeps of `b` after a connection in which others were named: by `b`, and by a server.
-priv fn kept_of(mut a: End, mut b: End, named: [std.sys.SocketAddr]) -> (bool, Option<iroh.EndpointAddr>, u64) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn kept_of(mut a: End, mut b: End, named: [std.sys.SocketAddr]) -> (bool, Option<iroh.EndpointAddr>, u64) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let (peer, far, now) = (b.key.id(), b.socks[0].near, std.sys.Clock.now())
     // One more than there is room for in all.
     for k in 0..256u64 { a.recent.push(Recent { addr: iroh.EndpointAddr { id: id_of((k % 100).to_u8()), direct: [far] }, until: NEVER }) }
@@ -88,7 +88,7 @@ priv fn kept_of(mut a: End, mut b: End, named: [std.sys.SocketAddr]) -> (bool, O
 }
 
 test "of a peer only the ways that a connection went are kept, not what it or a server named, and only so many peers" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = two_here()?
         let far = b.socks[0].near
         let got = try kept_of(mut a, mut b, [std.sys.SocketAddr.localhost(20_001), std.sys.SocketAddr.localhost(20_002)])

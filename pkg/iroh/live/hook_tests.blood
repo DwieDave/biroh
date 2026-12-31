@@ -184,7 +184,7 @@ test "a relay lets in whom its owner's page says yes to, by step and with thread
 
 @tag("iroh")
 test "our endpoints and iroh's get in by a page, and talk through a relay with a rate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Hook } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Hook } {
         let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?
         let (book, there) = (std.sync.Channel.new<std.sys.SocketAddr>(1), std.sync.Channel.new<std.sys.SocketAddr>(1))
         defer book.release()
