@@ -685,6 +685,7 @@ priv fn heard_from_a_steady_sender(every: u64) -> Option<u64> needs { std.sys.Ho
     defer s.close()
     let .Some(pair) = s.meet()? else { fail std.NotFound {} }
     if s.direct(pair, 5_000)? is .None || s.ping(pair, 5_000)? is .None { fail std.NotFound {} }
+    if iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && p.direct is .None }) { fail std.NotFound {} }
     // Mostly it is IPv6, but on a busy machine IPv4 can be first.
     let on_v4 = iroh.Endpoint.paths(pair.0)?.any({ p => p.in_use && p.direct is .Some(a) && a.is_v4() })
     let new = Town.build(.Home, !on_v4, on_v4)
