@@ -204,7 +204,7 @@ test "a relay without files for more callers asks again once a second, and takes
 }
 
 /// An endpoint with IPv4 alone that asks `at` for its address.
-priv fn wonders_at(at: std.sys.SocketAddr) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+priv fn wonders_at(at: std.sys.SocketAddr) -> End needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
     let e = asker(iroh.Relay { url: "https://localhost:1", ca_sha256: .Some(test_pin()?), discovery_port: .Some(at.port()) }, .None)?
     e.reflectors = [at]
     e
@@ -232,7 +232,7 @@ priv fn agreed_there(mut e: End, mut a: DiscoveryServer) -> (u64, Option<str>) n
 }
 
 test "the keys of a question for our address hold against a quantum computer, and whoever answers takes no messages" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -244,7 +244,7 @@ test "the keys of a question for our address hold against a quantum computer, an
 }
 
 test "an answer to the question for our address counts although it comes two seconds late" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -264,7 +264,7 @@ test "an answer to the question for our address counts although it comes two sec
 }
 
 test "a question for our address that nobody answers does not hold up closing" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move mute)
         let e = wonders_at(std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?))?

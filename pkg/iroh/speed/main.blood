@@ -342,7 +342,7 @@ pub fn main() -> u8 fails { iroh.Error, bquic.Error, std.sys.IoError, std.Malfor
         ids.push(key.id())
         key.wipe()
     }
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, iroh.live.Live, iroh.live.Admission.Listed(ids, .Some("speed")) } {
         let args = std.os.args()
         // beside FIRST SECOND JOIN_MS END_MS WINDOW QUEUE, for beside.py
         if args.len() == 7 && args[0] == "beside" {

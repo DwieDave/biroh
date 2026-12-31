@@ -165,7 +165,7 @@ priv fn hello_from(tls: bquic.ClientTlsCtx, far: std.sys.SocketAddr, now: u64) -
 priv fn made_up_host(n: u64) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse("127.${1 + n / 62_500}.${n / 250 % 250}.${1 + n % 250}:7000")? }
 
 /// An endpoint that nobody drives but the test.
-priv fn end_with(config: iroh.Config) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn end_with(config: iroh.Config) -> End needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x77u8; 32])
     defer key.wipe()
     end_bind(key, config, 1)?
@@ -199,7 +199,7 @@ priv fn told_whole(mut e: End) -> (u64, u64, u64) needs { std.sys.Host, bquic.na
 }
 
 test "a knock is told once its first message is whole, with the caller's protocols in its order" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<(u64, u64, u64)> = try told_whole(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -224,7 +224,7 @@ priv fn gives_up_in_time(mut e: End) -> bool needs { std.sys.Host, bquic.native.
 }
 
 test "nobody waits longer than a handshake may take" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<bool> = try gives_up_in_time(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -264,7 +264,7 @@ priv fn takes_real_one(mut e: End) -> bool needs { std.sys.Host, bquic.native.Na
 }
 
 test "made-up addresses take few places, and whoever is where it says still gets one" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<bool> = try takes_real_one(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -298,7 +298,7 @@ priv fn fills_bytes(mut e: End) -> (bool, bool, bool) needs { std.sys.Host, bqui
 }
 
 test "no more wait than max_waiting, and no more is held than fits" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let few = asking()
         few.max_waiting = 10
         let r_of = end_with(few)?
@@ -322,7 +322,7 @@ priv fn fills_one_id(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Nativ
 }
 
 test "of one peer on the relay only so many wait" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<u64> = try fills_one_id(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -354,7 +354,7 @@ priv fn says_again(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native,
 }
 
 test "an answer is said again to whoever did not hear it, until 1,024 newer ones" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<u64> = try says_again(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -383,7 +383,7 @@ priv fn takes_noise(mut e: End) -> bool needs { std.sys.Host, bquic.native.Nativ
 }
 
 test "nothing that anyone sends to an endpoint that asks first breaks it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let r_of = end_with(asking())?
         let r: Option<bool> = try takes_noise(mut r_of)
         end_close(move r_of, std.sys.Clock.now())
@@ -423,7 +423,7 @@ priv fn shows_token_elsewhere(mut e: End) -> (u64, u64, bool) needs { std.sys.Ho
 }
 
 test "a token shown from an address it is not for is no knock, and does no harm at the right one" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = end_with(asking())?
         let r: Option<(u64, u64, bool)> = try shows_token_elsewhere(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -515,7 +515,7 @@ test "an early dial gets in too, also with settings of its own and after a Retry
 }
 
 /// Whether knocks through the relay at `url` say who it is and get their answers.
-priv fn knocks_by_relay(url: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing } {
+priv fn knocks_by_relay(url: str) needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing } {
     provide { Live } {
         let config = iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }) }
         let a = bind_as(0x33, config)?
@@ -559,7 +559,7 @@ priv fn knocks_by_relay(url: str) needs { std.sys.Host, bquic.native.Native, std
 }
 
 test "whoever knocks through the relay is named, and gets the same answers" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -638,7 +638,7 @@ test "iroh knocks through our relay" {
 }
 
 /// The next event of `e`, or none after a millisecond.
-priv fn turn_of(mut e: End, mut count: u64) -> Option<iroh.Event> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn turn_of(mut e: End, mut count: u64) -> Option<iroh.Event> needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let (end, ready): (u64, Vec<std.sys.PollEvent>) = (std.sys.Clock.now() + MILLI, [])
     loop {
         let turn = end_turn(mut e, end, ready, mut count)
@@ -652,7 +652,7 @@ priv fn turn_of(mut e: End, mut count: u64) -> Option<iroh.Event> needs { std.sy
 
 /// `a` dials `b` at 16 addresses, each a socket that only passes packets on, and through the relay at `url`, while strangers hold every place
 /// that is for made-up addresses. How many knocks came of it, how often each end got a connection, and how many ways failed for the app.
-priv fn by_17_ways(mut a: End, mut b: End, url: str) -> (u64, u64, u64, u64) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, iroh.Error, std.Malformed, std.sys.IoError } {
+priv fn by_17_ways(mut a: End, mut b: End, url: str) -> (u64, u64, u64, u64) needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { bquic.Error, iroh.Error, std.Malformed, std.sys.IoError } {
     let tls = caller_tls(b)?
     defer tls.close()
     let (of_a, of_b, end) = (1_000u64, 1_000_000u64, std.sys.Clock.now() + 9 * SECOND)
@@ -705,7 +705,7 @@ priv fn by_17_ways(mut a: End, mut b: End, url: str) -> (u64, u64, u64, u64) nee
 }
 
 test "a dial with 17 ways gets in while strangers hold the places for made-up addresses" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -813,7 +813,7 @@ priv fn shows_tokens(mut e: End) -> Vec<bool> needs { std.sys.Host, bquic.native
 }
 
 test "a token counts once, for one host, for two weeks, and only if it is ours" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = end_with(asking())?
         let r: Option<Vec<bool>> = try shows_tokens(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -840,7 +840,7 @@ priv fn passes_strangers(mut e: End) -> Vec<u64> needs { std.sys.Host, bquic.nat
 }
 
 test "without ask_first a token gets its caller in while strangers hold their places" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for give in [true, false] {
             let e = end_with(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], give_tokens: give })?
             let r: Option<Vec<u64>> = try passes_strangers(mut e)
@@ -851,7 +851,7 @@ test "without ask_first a token gets its caller in while strangers hold their pl
 }
 
 test "of the tokens of others only so many are kept, and each is shown once, to whoever gave it, where it did" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = end_with(asking())?
         let (here, there) = (std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2))
         e.door.keep(id_of(2), here, std.bytes.Bytes.new())
@@ -930,7 +930,7 @@ priv fn takes_number_once(mut e: End, answer: Option<iroh.Answer>) -> bool needs
 }
 
 test "after a Retry through the relay a caller has its number again, and nobody ever has it twice" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for answer in [Option<iroh.Answer>.Some(yes()), .Some(.Refuse), .Some(.Ignore), .None] {
             let e = end_with(asking())?
             let r: Option<bool> = try takes_number_once(mut e, answer)
@@ -953,7 +953,7 @@ priv fn comes_when_there_is_room(mut e: End) -> (u64, u64, bool) needs { std.sys
 }
 
 test "whoever answered a Retry through the relay counts among the 64 of its id, and keeps its number until there is room" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = end_with(asking())?
         let r: Option<(u64, u64, bool)> = try comes_when_there_is_room(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -1002,7 +1002,7 @@ priv fn past_five(mut e: End, relayed: bool) -> (bool, u64) needs { std.sys.Host
 }
 
 test "five that fill the door shut nobody out, neither directly nor through the relay" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for relayed in [false, true] {
             let e = end_with(asking())?
             let r: Option<(bool, u64)> = try past_five(mut e, relayed)
@@ -1031,7 +1031,7 @@ priv fn is_shown_in_two(mut e: End) -> bool needs { std.sys.Host, bquic.native.N
 }
 
 test "whoever got in with its first packet gets in with its second, too" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let e = end_with(asking())?
         let r: Option<bool> = try is_shown_in_two(mut e)
         end_close(move e, std.sys.Clock.now())
@@ -1086,7 +1086,7 @@ priv fn strangers_go_first(mut e: End) -> (u64, u64, u64) needs { std.sys.Host, 
 }
 
 test "when all places are taken whoever holds the most makes room, and nobody gets more by coming often" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let few = asking()
         few.max_waiting = 10
         let e = end_with(few)?

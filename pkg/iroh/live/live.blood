@@ -285,7 +285,7 @@ priv fn raw_config(seed: [u8; 32], alpns: Vec<str>, exchange: iroh.KeyExchange =
 }
 
 priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error }
 {
     config.check()?
     let external = iroh.externals(config.external)?
@@ -965,7 +965,7 @@ fn End.take_udp(mut e: End, s: u64, packet: [u8], from: std.sys.SocketAddr, mut 
 }
 
 /// Does everything that can be done without waiting.
-priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+priv fn End.step(mut e: End, mut poller: std.sys.Poller, mut count: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     // Of all lines together, so here and not where one of them says it.
     e.more = false
@@ -1050,7 +1050,7 @@ priv fn End.take_burst(mut e: End, b: bquic.Burst, at: u64, end: u64, s: u64, mu
 }
 
 /// Closes the sockets that are of no more use, and opens others in their place.
-priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } {
     // What is about to be closed may hold a peer's last words: when it has gone, sending to it fails, and its goodbye lies there.
     if e.owns.view_linear().any({ o => !o.fd.is_empty_linear() && (o.broken || o.stale || now >= o.heard + SILENT_NS) }) {
         e.take_own(mut count, now)
@@ -1065,7 +1065,7 @@ priv fn End.refit(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u
 }
 
 /// Does what is due, and sends what there is to send.
-fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if e.watch.rang || (e.watch.apart > 0 && now >= e.watch.apart) { e.hear_news(mut poller, now) }
     e.watch_tick(now)
     // Before anything goes out: an answer to the old socket would be lost.
@@ -1257,7 +1257,7 @@ priv fn End.hand_out(mut e: End) -> Option<Turn> {
 
 /// One step. `ready`: what the wait before it found.
 priv fn end_turn(mut e: End, end: u64, ready: Vec<std.sys.PollEvent>, mut count: u64) -> Turn
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs }
 {
     e.waiting = false
     e.notice(ready)
@@ -1279,7 +1279,7 @@ priv fn end_turn(mut e: End, end: u64, ready: Vec<std.sys.PollEvent>, mut count:
 }
 
 priv fn State.turn(mut s: State, at: iroh.Binding, end: u64, ready: Vec<std.sys.PollEvent>) -> Turn
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let i = s.end(at.raw)?
     let count = s.count
@@ -1290,7 +1290,7 @@ priv fn State.turn(mut s: State, at: iroh.Binding, end: u64, ready: Vec<std.sys.
 
 /// The first half of `work`: does what is due, and says how long there is nothing to do.
 priv fn State.before(mut s: State, at: iroh.Binding, mut poller: std.sys.Poller, limit: u64) -> u64
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let i = s.end(at.raw)?
     let count = s.count
@@ -1343,7 +1343,7 @@ priv fn State.lend(mut s: State, at: iroh.Binding) -> std.sys.Poller needs { std
 }
 
 priv fn work_for(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, mut poller: std.sys.Poller, mut events: Vec<iroh.Event>, mut ready: Vec<std.sys.PollEvent>, limit: u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let ns = std.sync.Shared.with_mutex(state) { mut s => s.before(at, mut poller, limit)? }
     std.sys.Poll.wait(mut poller, mut ready, .Some(ns)) catch { e => fail io(e) }
@@ -1362,7 +1362,7 @@ priv fn wait_on(move poller: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, ns
 
 /// Waits without the state, so that other tasks can use the endpoint meanwhile.
 priv fn next_event(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, timeout_ms: u64) -> Option<iroh.Event>
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } fails { iroh.Error }
 {
     let end = std.sys.Clock.now() + timeout_ms * 1_000_000
     let ready: Vec<std.sys.PollEvent> = []
@@ -1616,7 +1616,7 @@ priv fn close_at(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding
 
 /// Says goodbye to everybody, and closes once each has answered or can be given up, or after `ms`.
 priv fn close_politely(state: std.sync.Shared<std.sync.Mutex<State>>, at: iroh.Binding, ms: u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs } fails { iroh.Error }
 {
     let end = std.sys.Clock.now() + std.num.min(ms, 60_000) * MILLI
     std.sync.Shared.with_mutex(state) { mut s =>
@@ -1656,7 +1656,7 @@ priv fn close_all(move s: State) needs { bquic.native.Native, std.sys.Net, std.s
     std.Vec.drain_with(move ends) { move e => end_close(move e, now) }
 }
 
-priv fn State.bind(mut s: State, key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error } {
+priv fn State.bind(mut s: State, key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { iroh.Error } {
     s.count += 1
     let e = end_bind(key, config, s.count)?
     s.ends.push_linear(move e)
@@ -1832,7 +1832,7 @@ priv fn State.stop(mut s: State, stream: iroh.Stream, code: u64) needs { bquic.n
 priv fn State.address(s: State, at: iroh.Binding) -> iroh.EndpointAddr needs { std.sys.Net } fails { iroh.Error } { s.ends[s.end(at.raw)?].address() }
 
 /// Direct paths go past the proxy that a relay may name.
-pub layer Live: iroh.Endpoint needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } {
+pub layer Live: iroh.Endpoint needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State { ends: Vec.new_linear(), count: 0 })
     defer shut(move state)
     fn bind(key: iroh.SecretKey, config: iroh.Config) -> iroh.Binding fails { iroh.Error } { std.sync.Shared.with_mutex(state) { mut s => s.bind(key, config)? } }
