@@ -157,7 +157,7 @@ priv fn fill(mut e: End, hosts: u64) needs { std.sys.Host, bquic.native.Native }
     let seed: [u8; 32] = [5u8; 32]
     let tls = bquic.ClientTlsCtx.with_raw_key(raw_config(seed, [NET.clone()]), e.key.id().to_bytes())?
     defer tls.close()
-    let raw: u64 = 1000
+    let raw: u64 = 1000 + e.lines.len_linear()
     for h in 0..hosts {
         for k in 0..MAX_OF_ONE {
             // One home: a /56, of which every host here has a /64.
@@ -200,6 +200,54 @@ test "one home with ipv6 does not keep everybody out" {
         defer key.wipe()
         let e = end_bind(key, config, 1)?
         assert measure(move e) == .Some((true, true))
+    }
+}
+
+/// What `e` does when callers that proved their address hold all places for handshakes: whether one more of them, and one whose address may be
+/// made up, may still begin, and how many handshakes there are after 16 more, the oldest of them by its number.
+priv fn when_full(mut e: End) -> (bool, bool, u64, u64) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed } {
+    fill(mut e, MAX_HALF / MAX_OF_ONE)?
+    let far = std.sys.SocketAddr.parse("192.0.2.1:7")?
+    let (proven, unproven) = (End.has_room(e, .None, far, true), End.has_room(e, .None, far, false))
+    fill(mut e, MAX_HALF / MAX_OF_ONE + 1)?
+    let oldest = NEVER
+    for l in e.lines.view_linear() { oldest = std.num.min(oldest, l.raw) }
+    (proven, unproven, e.lines.len_linear(), oldest)
+}
+
+test "no more handshakes are open than there are places for, and the oldest goes for whoever proved its address" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let r: Option<(bool, bool, u64, u64)> = try when_full(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((true, false, MAX_HALF, 1017))
+    }
+}
+
+/// A caller that the app lets in while handshakes hold all places for them: the error, whether it still waits, how many handshakes there are
+/// then, and how many once one of them is over and the app tries again.
+priv fn lets_in_when_full(mut e: End) -> (iroh.Error, u64, u64, u64) needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.Malformed, iroh.Error, Missing } {
+    fill(mut e, MAX_HALF / MAX_OF_ONE)?
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (far, now) = (made_up_host(1)?, std.sys.Clock.now())
+    hear_from(mut e, hello_from(tls, far, now)?, .None, far, now)
+    let raw = e.door.waiting[0].raw
+    let .Err(why) = try e.answer_knock(iroh.Knock { raw }, yes(), now) else { fail Missing { what: "an error", instead: "it is in" } }
+    let (waits, half) = (e.door.waiting.len(), e.lines.len_linear())
+    e.drop_line(0, .None)
+    e.answer_knock(iroh.Knock { raw }, yes(), now)?
+    (why, waits, half, e.lines.len_linear())
+}
+
+test "an app lets nobody in beyond the places for handshakes, and whoever waits goes on waiting" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(asking())?
+        let r: Option<(iroh.Error, u64, u64, u64)> = try lets_in_when_full(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((iroh.Error.Invalid { why: "too many connections" }, 1, MAX_HALF, MAX_HALF))
     }
 }
 
