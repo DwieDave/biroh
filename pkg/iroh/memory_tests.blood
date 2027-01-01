@@ -490,10 +490,37 @@ test "in memory a peer has so many connections at most, too, and so have all tog
         let _ = Endpoint.connect(c, Endpoint.address(b)?, ALPN)?
         assert Endpoint.next(c, 0)? is .Some(.Connected { .. }) && Endpoint.next(b, 0)? is .Some(.Connected { .. })
         // All are taken, until one ends.
-        assert dial_fails(c, Endpoint.address(b)?, ALPN)? == "timed out"
+        for alpn in [ALPN, "another/1"] { assert dial_fails(c, Endpoint.address(b)?, alpn)? == "timed out" }
         Endpoint.close_conn(first, 0, "")?
         let _ = Endpoint.connect(c, Endpoint.address(b)?, ALPN)?
         assert Endpoint.next(c, 0)? is .Some(.Connected { .. })
-        assert (try bound(4, Config { max_connections: 65_537, ..listening() })) is .Err(.Invalid { .. })
+        for (all, each) in [(65_537u64, 1u64), (1, 65_537)] { assert (try bound(4, Config { max_connections: all, max_connections_each: each, ..listening() })) is .Err(.Invalid { .. }) }
+    }
+}
+
+test "in memory the share of a peer goes by its id, and one over it that sent early is gone again for both" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, again, b) = (bound(1, listening())?, bound(1, listening())?, bound(2, Config { take_early: true, max_connections_each: 1, ..listening() })?)
+        let to = Endpoint.address(b)?
+        let _ = Endpoint.connect(a, to, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. }) && Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        let conn = Endpoint.connect_with(a, to, Dial { alpns: [ALPN], early: true })?
+        assert Endpoint.next(a, 0)? == .Some(.EarlyOver { conn, taken: true }) && Endpoint.next(a, 0)? is .Some(.Connected { .. })
+        assert Endpoint.next(a, 0)? == .Some(.Closed { conn, why: .ByPeer { code: 0, reason: TOO_MANY.clone() } })
+        let Some(.Early { conn: theirs, .. }) = Endpoint.next(b, 0)? else { fail Error.NotOpen }
+        assert Endpoint.next(b, 0)? == .Some(.Closed { conn: theirs, why: .Lost { why: TOO_MANY.clone() } }) && Endpoint.next(b, 0)? == .None
+        let _ = Endpoint.connect(again, to, ALPN)?
+        assert Endpoint.next(again, 0)? is .Some(.Connected { .. }) && Endpoint.next(again, 0)? is .Some(.Closed { .. })
+        assert Endpoint.counters(b)?.refused == 2
+    }
+}
+
+test "in memory nobody is let in who knocks when there is no place" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let (a, b) = (bound(1, listening())?, bound(2, Config { max_connections: 0, ..asking() })?)
+        let (_, knock, _) = call(a, b, ALPN)?
+        assert (try Endpoint.answer_knock(b, knock, yes())) == .Err(Error.Invalid { why: TOO_MANY.clone() })
+        // It goes on waiting.
+        assert Endpoint.next(a, 0)? == .None
     }
 }

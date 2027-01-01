@@ -290,32 +290,34 @@ priv fn Network.join(mut n: Network, from: u64, conn: Conn, to: EndpointAddr, kn
     } else { n.meet(conn, how.alpns, n.ends[there].alpns.clone(), early) }
 }
 
-/// How many connections others, or `from` alone, have open to `there`.
-fn Network.count(n: Network, there: u64, from: Option<u64>) -> u64 { n.conns.filter({ c => c.open && c.ends[1] == there && (from ?? c.ends[0]) == c.ends[0] }).len() }
+/// How many connections others, or `peer` alone, have open to `there`.
+fn Network.count(n: Network, there: u64, peer: Option<EndpointId>) -> u64 {
+    n.conns.filter({ c => c.open && c.ends[1] == there && (peer == .None || peer == .Some(n.ends[c.ends[0]].addr.id)) }).len()
+}
 
 /// The dial `conn` comes up if the other end `takes` one of its protocols.
 fn Network.meet(mut n: Network, conn: Conn, alpns: Vec<str>, takes: Vec<str>, early: bool) {
     let (from, there) = (n.conns[conn.index()].ends[0], n.conns[conn.index()].ends[1])
+    // With all places taken nobody is answered, whatever it asks for.
+    if n.count(there, .None) >= n.ends[there].max_connections { return n.tell(conn, .Closed { conn, why: .Lost { why: "timed out" } }) }
     let alpn = ""
     for a in alpns { if alpn == "" && takes.contains(a) { alpn = a.clone() } }
     if alpn == "" { return n.tell(conn, .Closed { conn, why: .NoProtocol }) }
     let (us, them) = (n.ends[from].addr.id, n.ends[there].addr.id)
-    if n.count(there, .None) >= n.ends[there].max_connections { return n.tell(conn, .Closed { conn, why: .Lost { why: "timed out" } }) }
-    if n.count(there, .Some(from)) >= n.ends[there].max_connections_each {
-        // The handshake is over before the other end knows who we are.
-        n.ends[there].refused += 1
-        n.conns[conn.index()].given_up = true
-        n.tell(conn, .Connected { conn, peer: them, alpn, incoming: false, post_quantum: true })
-        return n.tell(conn, .Closed { conn, why: .ByPeer { code: 0, reason: TOO_MANY.clone() } })
-    }
-    n.conns[conn.index()].open = true
-    n.conns[conn.index()].up = true
+    let fits = n.count(there, .Some(us)) < n.ends[there].max_connections_each
+    n.conns[conn.index()].open = fits
+    n.conns[conn.index()].up = fits
     if early {
         n.tell(conn, .EarlyOver { conn, taken: true })
         n.tell(conn.other(), .Early { conn: conn.other(), peer: .None, alpn: alpn.clone() })
     }
     n.tell(conn, .Connected { conn, peer: them, alpn: alpn.clone(), incoming: false, post_quantum: true })
-    n.tell(conn.other(), .Connected { conn: conn.other(), peer: us, alpn: alpn.clone(), incoming: true, post_quantum: true })
+    if fits { return n.tell(conn.other(), .Connected { conn: conn.other(), peer: us, alpn: alpn.clone(), incoming: true, post_quantum: true }) }
+    // The handshake is over before the other end knows who we are.
+    n.ends[there].refused += 1
+    n.conns[conn.index()].given_up = true
+    n.tell(conn, .Closed { conn, why: .ByPeer { code: 0, reason: TOO_MANY.clone() } })
+    if early { n.tell(conn.other(), .Closed { conn: conn.other(), why: .Lost { why: TOO_MANY.clone() } }) }
 }
 
 priv fn Network.peer(n: Network, at: Binding, id: EndpointId) -> Option<PeerStatus> fails { Error } {
