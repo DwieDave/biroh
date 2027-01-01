@@ -22,7 +22,7 @@ An endpoint's id is its public key. biroh generates, parses and stores keys and 
 ## Dialling
 
 - `connect` tries the relay and up to 16 direct addresses at once. The first that reaches the right id becomes the connection, and the peer's app sees only that one.
-- A wrong answer from one address doesn't stop the others, so a stranger at an old address can't end the dial. The price: a peer that doesn't speak your protocol is refused only after every other address has failed. That takes about ten seconds if one of them is silent.
+- A wrong answer from one address doesn't stop the others, so a stranger at an old address can't end the dial. The price: a peer that doesn't speak your protocol is refused only after every other address has failed. That takes about ten seconds if one of them is silent. The reason then names both: `timed out (at 192.0.2.1:4433: no such protocol)`. Whoever said so hasn't proved that it is the peer.
 - If the relay was first and a direct address works too, the connection moves there. This also works with iroh.
 - `Event.Connected` says who the peer is.
 

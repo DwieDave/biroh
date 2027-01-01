@@ -45,6 +45,47 @@ test "a dial that leads nowhere ends once" {
     }
 }
 
+/// What the app hears of two dials to two places each. The first is refused at one of them: what it hears then, and once the other is silent
+/// for too long. The second is refused the same way, and the link to the peer's relay never comes up.
+priv fn refused_and_silent(mut e: End) -> Vec<iroh.Event> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let (one, two, now) = (std.sys.SocketAddr.parse("127.0.0.1:7001")?, std.sys.SocketAddr.parse("127.0.0.1:7002")?, std.sys.Clock.now())
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: [one, two] }, NET, 5, now)?
+    e.drop_line(0, .Some(.NoProtocol))
+    if !e.events.is_empty() { return e.events.clone() }
+    e.drop_line(0, .Some(TIMED_OUT))
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), relay: .Some("http://127.0.0.1:1"), direct: [one] }, NET, 6, now)?
+    e.drop_line(0, .Some(.Lost { why: "the peer holds another key" }))
+    e.end_ways(now + TRY_NS)
+    e.events.clone()
+}
+
+test "a dial that is refused at one address and hears nothing at the others tells both" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1" }) })?
+        let r: Option<Vec<iroh.Event>> = try refused_and_silent(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some([
+            iroh.Event.Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: no such protocol)" } }
+            iroh.Event.Closed { conn: iroh.Conn { raw: 6 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: the peer holds another key)" } }
+        ])
+    }
+}
+
+@tag("iroh")
+test "whoever wants post-quantum keys alone hears that iroh has none, also when another of its addresses is silent" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let child = spawn(peer_path()?, ["serve", "--classic"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?)?
+        let there = said(mut child, mut seen, "addr")?
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], key_exchange: .PostQuantumOnly })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, direct: [std.sys.SocketAddr.parse(there)?, quiet_port()?] }, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? == .Closed { conn, why: .Lost { why: "timed out (at $there: peer is incompatible: NoKxGroupsInCommon)" } }
+        iroh.Endpoint.close(a)?
+    }
+}
+
 test "a dial that is closed is over, and the peer never hears of a connection" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)

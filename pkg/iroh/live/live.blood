@@ -522,7 +522,7 @@ fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { bquic.nati
     e.keep_ways(i)
     let taken = try take_line(mut e.lines, i)
     let .Ok(gone) = move taken else { return }
-    let (raw, up, incoming, early) = (gone.raw, gone.up, gone.incoming, gone.early)
+    let (raw, up, incoming, early, route) = (gone.raw, gone.up, gone.incoming, gone.early, gone.route)
     let told = why is .Some(_) && (up || (incoming && early) || !incoming && !e.is_trying(raw))
     if told || up || early { e.keep_log(raw, mut gone.quic) }
     if up && why.is_some() {
@@ -535,7 +535,8 @@ fn End.drop_line(mut e: End, i: u64, why: Option<iroh.Close>) needs { bquic.nati
     end_line(move gone)
     if up && !incoming { e.drop_ways(raw) }
     if why is .Some(_) && !up && !incoming && !e.is_trying(raw) { e.counts.failed += 1 }
-    if told && why is .Some(w) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: w.clone() }) }
+    if why is .Some(w) && !up && !incoming && !told { e.keep_refusal(raw, route, w) }
+    if told && why is .Some(w) { e.events.push(.Closed { conn: iroh.Conn { raw }, why: if !up && w == TIMED_OUT { .Lost { why: e.with_refusal(raw, "timed out") } } else { w.clone() } }) }
 }
 
 priv fn end_line(move l: Line) needs { bquic.native.Native } {
@@ -1099,7 +1100,7 @@ fn End.tend(mut e: End, mut poller: std.sys.Poller, mut count: u64, now: u64) ne
             let r = try e.lines[i].quic.handle_expiry(now)
             e.after(i, broken_by(r), now)
         } else if !e.lines[i].up && now >= e.lines[i].until {
-            e.drop_line(i, .Some(iroh.Close.Lost { why: "timed out" }))
+            e.drop_line(i, .Some(TIMED_OUT))
         } else if e.lines[i].heard {
             e.lines[i].heard = false
             e.after(i, .None, now)

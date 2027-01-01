@@ -4,8 +4,8 @@
 /// at once, and it stays where the answer comes from. The peer takes the copies for what they are.
 namespace iroh.live
 
-/// What the dial `raw` was told, for as long as it is no connection.
-struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [], direct: Vec<std.sys.SocketAddr> = [] }
+/// What the dial `raw` was told, for as long as it is no connection. `refused`: where it was refused last, and why, or "".
+struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [], direct: Vec<std.sys.SocketAddr> = [], refused: str = "" }
 
 /// For one more connection to `peer` that speaks `alpn`. No key is proved again with it, so whoever has it can pass for us, and for
 /// the peer, for as long as it counts. With ours that ends two hours after the last handshake without one.
