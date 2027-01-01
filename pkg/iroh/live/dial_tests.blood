@@ -45,17 +45,22 @@ test "a dial that leads nowhere ends once" {
     }
 }
 
-/// What the app hears of two dials to two places each. The first is refused at one of them: what it hears then, and once the other is silent
-/// for too long. The second is refused the same way, and the link to the peer's relay never comes up.
+/// What the app hears of three dials. The first is refused at one of four places: what it hears then, and once the others said nothing, one
+/// of them with a goodbye. The second is refused, too, and the link to the peer's relay never comes up. The third is refused on the relay.
 priv fn refused_and_silent(mut e: End) -> Vec<iroh.Event> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
-    let (one, two, now) = (std.sys.SocketAddr.parse("127.0.0.1:7001")?, std.sys.SocketAddr.parse("127.0.0.1:7002")?, std.sys.Clock.now())
-    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: [one, two] }, NET, 5, now)?
+    let (one, now) = (std.sys.SocketAddr.parse("127.0.0.1:7001")?, std.sys.Clock.now())
+    let all: Vec<std.sys.SocketAddr> = [one]
+    for port in 7_002..7_005 { all.push(std.sys.SocketAddr.parse("127.0.0.1:$port")?) }
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: all }, NET, 5, now)?
     e.drop_line(0, .Some(.NoProtocol))
     if !e.events.is_empty() { return e.events.clone() }
-    e.drop_line(0, .Some(TIMED_OUT))
+    for why in [iroh.Close.Lost { why: "\r\n" }, TIMED_OUT, TIMED_OUT] { e.drop_line(0, .Some(why.clone())) }
     let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), relay: .Some("http://127.0.0.1:1"), direct: [one] }, NET, 6, now)?
     e.drop_line(0, .Some(.Lost { why: "the peer holds another key" }))
     e.end_ways(now + TRY_NS)
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: [one] }, NET, 7, now)?
+    e.keep_refusal(7, .Relayed, .ByPeer { code: 3, reason: "go away" })
+    e.drop_line(0, .Some(TIMED_OUT))
     e.events.clone()
 }
 
@@ -67,7 +72,14 @@ test "a dial that is refused at one address and hears nothing at the others tell
         assert r == .Some([
             iroh.Event.Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: no such protocol)" } }
             iroh.Event.Closed { conn: iroh.Conn { raw: 6 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: the peer holds another key)" } }
+            iroh.Event.Closed { conn: iroh.Conn { raw: 7 }, why: .Lost { why: "timed out (through the relay: go away)" } }
         ])
+    }
+}
+
+test "a goodbye without a word that can be shown is told by its code" {
+    for (reason, why) in [("", "connection error 10"), ("\r\n", "connection error 10"), ("no\r\n", "no")] {
+        assert end_of(bquic.CloseInfo { is_application: false, code: 10, frame_type: 0, reason: reason.clone() }) == .Lost { why: why.clone() }
     }
 }
 

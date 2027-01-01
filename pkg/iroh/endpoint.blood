@@ -417,8 +417,8 @@ pub enum Close {
     /// The peer closed it, with its code and reason.
     ByPeer { code: u64, reason: str },
     /// The peer does not speak the protocol we asked for: one of the two needs an update. Whoever says so has not proved its
-    /// id yet, so a dial first tries every other address, and ends with what the last one said. If that one says nothing it is `Lost`, and
-    /// what was said before stands in its `why`.
+    /// id yet, so a dial first tries every other address, and ends with what the last one said. If that one says nothing, or
+    /// its relay or a lookup fails, it is `Lost`, and what was said before stands in its `why`, after the reason.
     NoProtocol,
     /// Not reachable, not who we dialled, or silent for too long.
     Lost { why: str },

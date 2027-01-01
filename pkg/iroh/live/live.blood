@@ -825,6 +825,13 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
     e.begin(e.lines.len_linear() - 1, now)
 }
 
+/// What the app hears of the peer's goodbye.
+priv fn end_of(info: bquic.CloseInfo) -> iroh.Close {
+    let said = iroh.tidy(info.reason)
+    // The TLS alert no_application_protocol.
+    if !info.is_application && info.code == 0x178 { .NoProtocol } else if info.is_application { .ByPeer { code: info.code, reason: said } } else if info.code == 2 { .Lost { why: "refused" } } else if said == "" { .Lost { why: "connection error ${info.code}" } } else { .Lost { why: said } }
+}
+
 /// After line `i` took a packet or a timer: passes its events on, sends its answers, drops it when over.
 /// `broken` is why QUIC gave up on it, if it did.
 fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
@@ -838,8 +845,7 @@ fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.na
     e.flush(i, now)
     if broken == .None && !e.lines[i].quic.is_closed() && !e.lines[i].quic.is_draining() { return }
     let why: iroh.Close = match e.lines[i].quic.close_info() {
-        // The TLS alert no_application_protocol.
-        .Some(info) => if !info.is_application && info.code == 0x178 { .NoProtocol } else if info.is_application { .ByPeer { code: info.code, reason: iroh.tidy(info.reason) } } else if info.code == 2 { .Lost { why: "refused" } } else if info.reason == "" { .Lost { why: "connection error ${info.code}" } } else { .Lost { why: iroh.tidy(info.reason) } },
+        .Some(info) => end_of(info),
         .None => .Lost { why: broken.clone() ?? "timed out" },
     }
     if !e.lines[i].up && broken != .None {

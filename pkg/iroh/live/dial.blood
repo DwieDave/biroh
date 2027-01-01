@@ -210,8 +210,9 @@ fn End.is_trying(e: End, raw: u64) -> bool { e.has_way(raw) || e.seeks.any({ s =
 
 /// A way of the dial `raw` was refused, and others go on. Should they all end in silence, the app hears of this, too: somebody was there.
 fn End.keep_refusal(mut e: End, raw: u64, route: Route, why: iroh.Close) {
-    if why == TIMED_OUT { return }
-    let said = match why { .Lost { why: w } => w.clone(), .NoProtocol => "no such protocol", .ByPeer { reason, .. } => reason.clone() }
+    let said = iroh.tidy(match why { .Lost { why: w } => w.clone(), .NoProtocol => "no such protocol", .ByPeer { reason, .. } => reason.clone() })
+    // A silence, or a goodbye without a word, does not take the place of what was said before.
+    if why == TIMED_OUT || said == "" { return }
     for p in mut e.plans { if p.raw == raw { p.refused = match route { .Direct(at) => "at ${at.text()}: $said", .Relayed => "through the relay: $said" } } }
 }
 
