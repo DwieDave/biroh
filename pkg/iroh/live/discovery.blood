@@ -14,7 +14,7 @@ pub linear struct DiscoveryServer {
     pub addr: std.sys.SocketAddr,
 }
 
-pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> DiscoveryServer needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> DiscoveryServer needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
     // As iroh's: no streams, and whoever says nothing for 35 seconds is forgotten.
     let transport = bquic.TransportConfig { send_observed: true, max_idle_timeout_ms: 35_000, initial_max_streams_bidi: 0, initial_max_streams_uni: 0 }
     let server = bquic.live.Server.bind(at, bquic.ServerConfig { cert_pem: cert.chain.clone(), key_pem: cert.key.clone(), alpn: [DISCOVERY], transport, max_connections: 4_096 }) catch { e => fail of_quic(e) }
@@ -24,7 +24,7 @@ pub fn DiscoveryServer.bind(at: std.sys.SocketAddr, cert: RelayCert) -> Discover
 
 /// Answers what has arrived, after waiting up to `timeout_ms` for something. Call it in a loop. It fails only when our own
 /// socket or poller does, never for what a client sent or where it is.
-pub fn DiscoveryServer.step(mut s: DiscoveryServer, timeout_ms: u64) needs { bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
+pub fn DiscoveryServer.step(mut s: DiscoveryServer, timeout_ms: u64) needs { std.sys.Net, bquic.native.Native, std.sys.Poll, std.sys.Clock } fails { iroh.Error } {
     s.quic.drive_once(timeout_ms) catch { e => fail of_quic(e) }
     while s.quic.next_event() is .Some(_) {}
 }

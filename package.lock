@@ -4,18 +4,19 @@ Lock {
       name: "bquic"
       url: "https://github.com/pomazanbohdan/bquic.git"
       version: "0.3.14"
-      commit: "009132d829f32d0d4194265947260346bd42c3e7"
-      hash: "blake3:0e2a6c0e89a075c8591c2e0f8dc221e2bbe4b341cc17d9048d5b9a0b80804304"
+      commit: "4e9261fb1095f23e757df07d1e1fa897faee16e6"
+      hash: "blake3:5231fee8accbac29e2048e149dbfcad95ddaf20affdb31b22fd80568c33e5b12"
       path: "pkg/bquic"
       deps: ["bquic.native", "bquic.recovery", "bquic.wire"]
+      caps: [.Net]
       allow_ffi: true
     }
     LockedDep {
       name: "bquic.live"
       url: "https://github.com/pomazanbohdan/bquic.git"
       version: "0.3.14"
-      commit: "009132d829f32d0d4194265947260346bd42c3e7"
-      hash: "blake3:c31182304d4dc899ae1ec4d5a6e6b267a288abc9a3bccb2ce258d3a01af96b67"
+      commit: "4e9261fb1095f23e757df07d1e1fa897faee16e6"
+      hash: "blake3:e38037aa1b349d68e018a64cf1cb23381254947af9606e7283100987db1601f0"
       path: "pkg/bquic/live"
       deps: ["bquic", "bquic.native", "bquic.recovery", "bquic.wire"]
       caps: [.Clock, .Net]
@@ -25,8 +26,8 @@ Lock {
       name: "bquic.native"
       url: "https://github.com/pomazanbohdan/bquic.git"
       version: "0.3.14"
-      commit: "009132d829f32d0d4194265947260346bd42c3e7"
-      hash: "blake3:00216a99e96f3927049dd9874f9182b476f37e13740b0c4baffa2a0812b949d0"
+      commit: "4e9261fb1095f23e757df07d1e1fa897faee16e6"
+      hash: "blake3:3474cabaa2668288fb341ba5b9271527857b271c4cf23d5453c264913c6c53e9"
       path: "pkg/bquic/native"
       allow_ffi: true
     }
@@ -34,7 +35,7 @@ Lock {
       name: "bquic.recovery"
       url: "https://github.com/pomazanbohdan/bquic.git"
       version: "0.3.14"
-      commit: "009132d829f32d0d4194265947260346bd42c3e7"
+      commit: "4e9261fb1095f23e757df07d1e1fa897faee16e6"
       hash: "blake3:2640740c4d996723a07cb1a90bb3622a2fe8b43c25e83be803aabc5221cfe0e3"
       path: "pkg/bquic/recovery"
     }
@@ -42,7 +43,7 @@ Lock {
       name: "bquic.wire"
       url: "https://github.com/pomazanbohdan/bquic.git"
       version: "0.3.14"
-      commit: "009132d829f32d0d4194265947260346bd42c3e7"
+      commit: "4e9261fb1095f23e757df07d1e1fa897faee16e6"
       hash: "blake3:2cb34df152189ef355da80d859756a8caa8830cddbfe0efad32b5ec7a5d20606"
       path: "pkg/bquic/wire"
       deps: ["bquic.native"]

@@ -1,7 +1,7 @@
 namespace iroh.live
 
 /// Our server's certificate is for localhost and this machine's addresses.
-priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.NotFound } {
+priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.NotFound } {
     let .Some(cert) = https().cert else { fail std.NotFound {} }
     let v4 = DiscoveryServer.bind(std.sys.SocketAddr.localhost(0), cert)?
     errdefer v4.close()
