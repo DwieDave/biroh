@@ -678,7 +678,7 @@ test "a relay tells who asks that nobody stands between them" {
 }
 
 /// Whether our endpoint finds somebody between it and the relay whose answers it gets at `port`.
-priv fn is_caught(mut relay: RelayServer, port: u16) -> Option<bool> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { iroh.Error } {
+priv fn is_caught(mut relay: RelayServer, port: u16) -> Option<bool> needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(iroh.Relay { url: "https://relay.example:1/" }), listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -698,7 +698,7 @@ priv fn is_caught(mut relay: RelayServer, port: u16) -> Option<bool> needs { std
 }
 
 test "a relay with a certificate answers that one page in the open, and nothing else there" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Admission.Listed([], .None) } {
         let config = https()
         config.captive = .Some(std.sys.SocketAddr.localhost(0))
         let relay = RelayServer.bind(config)?
@@ -895,7 +895,7 @@ fn https() -> RelayServerConfig needs { std.sys.Fs } {
 }
 
 /// Our endpoint and iroh's talk through the relay at `url`, whose CA is in the file `ca`.
-priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
+priv fn every_pair(url: str, ca: str) -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { Missing, std.sys.IoError, std.Malformed, std.NotFound, iroh.Error } {
     let pin: [u8; 32] = [0u8; 32]
     let _ = std.enc.hex_decode(TEST_CA_SHA256, mut pin)?
     let relay = iroh.Relay { url: url.clone(), ca_sha256: .Some(pin) }
@@ -938,7 +938,7 @@ priv fn every_pair(url: str, ca: str) -> bool needs { std.sys.Host, bquic.native
 
 @tag("iroh")
 test "our endpoints and iroh's talk through our https relay, in every combination" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77), id_of(0x42), id_of(0x19)], .None) } {
         let ca = std.sys.Fs.resolve("$TESTDATA/ca.pem")?
         let up = std.sync.Channel.new<Up>(1)
         defer std.sync.Channel.release(move up)
@@ -970,7 +970,7 @@ priv fn serve_named(port: u16, up: std.sync.Channel<Up>, stop: std.sync.Atomic<b
 }
 
 /// How long it takes to get in at a relay on 127.0.0.1 whose name has these addresses.
-priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { Missing, iroh.Error, std.sync.ChannelClosed } {
+priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission } fails { Missing, iroh.Error, std.sync.ChannelClosed } {
     let probe = RelayServer.bind(plain())?
     let port = probe.addr.port()
     probe.close()
@@ -995,7 +995,7 @@ priv fn time_to_get_in(all: Vec<str>) -> u64 needs { std.sys.Host, bquic.native.
 }
 
 test "a relay whose name has several addresses is found at the one that answers" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33)], .None) } {
         // Nobody listens at ::1, which refuses at once.
         for names in ["127.0.0.1", "::1 127.0.0.1", "::1 ::1 127.0.0.1", "127.0.0.1 ::1"] { assert time_to_get_in(names.split(" "))? < SECOND }
         // On a Mac nothing at all comes back from 127.0.0.2.
@@ -1239,7 +1239,7 @@ test "of two endpoints with one key both stay at the relay, the later one gets w
 }
 
 /// Two of ours with one key at iroh's relay. True when each time only the one whose turn it is talks to iroh, and the first one hears of it.
-priv fn twins_at_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn twins_at_iroh() -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let child = spawn(peer_path()?, ["serve", "--relay"])?
     defer child.abort()
     let seen = std.bytes.Bytes.new()
@@ -1265,7 +1265,7 @@ priv fn twins_at_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.t
 
 @tag("iroh")
 test "of two endpoints with one key at iroh's relay the later one is reached, and then the earlier one again" {
-    provide { std.sys.Host, bquic.native.Native } { assert (try { if twins_at_iroh()? { "" } else { "no" } } catch { Missing { what, instead } => "no $what, but: $instead", _ => ? }) == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert (try { if twins_at_iroh()? { "" } else { "no" } } catch { Missing { what, instead } => "no $what, but: $instead", _ => ? }) == "" }
 }
 
 test "a relay that hangs up on the earlier of two endpoints with one key is dialled ever more slowly" {

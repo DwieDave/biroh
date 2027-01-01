@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["pkg/iroh", "pkg/iroh/live", "pkg/iroh/portmap", "pkg/iroh/speed", "pkg/iroh/wait", "examples/ios"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

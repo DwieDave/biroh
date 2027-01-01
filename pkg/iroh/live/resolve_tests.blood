@@ -228,7 +228,7 @@ priv fn question_in(got: [u8], by_http: bool) -> Option<Vec<u8>> {
 priv struct Sum { up: bool, why: str, by_udp: u64, by_tcp: u64, forged: bool, ms: u64 }
 
 /// Dials an endpoint of which only `servers` know, and `n` if it is asked. `roots`: trust the test CA alone.
-priv fn by_id(mut n: Namer, servers: Vec<iroh.NameServer>, roots: bool) -> Sum needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn by_id(mut n: Namer, servers: Vec<iroh.NameServer>, roots: bool) -> Sum needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     provide { Here } {
         provide { Live } {
             let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }
@@ -262,7 +262,7 @@ priv fn by_id(mut n: Namer, servers: Vec<iroh.NameServer>, roots: bool) -> Sum n
 }
 
 /// The same for one server that is as `way` and `how` say.
-priv fn asked_by(way: Way, how: How) -> Sum needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, bquic.Error } {
+priv fn asked_by(way: Way, how: How) -> Sum needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError, bquic.Error } {
     let n = namer_open(way, how, "")?
     let servers: Vec<iroh.NameServer> = [n.server()]
     let sum: Result<Sum, iroh.Error> = try by_id(mut n, servers, true)
@@ -271,7 +271,7 @@ priv fn asked_by(way: Way, how: How) -> Sum needs { std.sys.Host, bquic.native.N
 }
 
 test "a name server is asked by UDP, TCP, TLS and HTTPS" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for way in [Way.Udp, .Tcp, .Tls, .Https] {
             let sum = asked_by(way, .Good)?
             assert sum.up && (if way == .Udp { sum.by_udp == 1 && sum.by_tcp == 0 } else { sum.by_udp == 0 && sum.by_tcp == 1 })
@@ -280,7 +280,7 @@ test "a name server is asked by UDP, TCP, TLS and HTTPS" {
 }
 
 test "an answer that does not fit into UDP is fetched by TCP, and so is one that does not come" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let cut = asked_by(.Udp, .Cut)?
         assert cut.up && cut.by_udp == 1 && cut.by_tcp == 1 && cut.ms < 1_000
         // In the fourth round, after 1.1 seconds or up to a fifth less.
@@ -290,7 +290,7 @@ test "an answer that does not fit into UDP is fetched by TCP, and so is one that
 }
 
 test "a name server that does not know EDNS is asked without, however it is spoken to" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for way in [Way.Udp, .Tcp, .Tls, .Https] {
             let sum = asked_by(way, .Old)?
             assert sum.up && sum.by_udp + sum.by_tcp == 2
@@ -299,14 +299,14 @@ test "a name server that does not know EDNS is asked without, however it is spok
 }
 
 test "only the name server that was asked can answer, and only that question" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let sum = asked_by(.Udp, .Pushed)?
         assert sum.up && !sum.forged
     }
 }
 
 test "a name server that cannot tell, hangs up or names more bytes than come is told of, and another is asked" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let bad = asked_by(.Udp, .Failing)?
         assert !bad.up && bad.why.contains("it answers with the error 2") && bad.ms < 1_000
         for (way, how) in [(Way.Tcp, How.Long), (.Tls, .Long), (.Tcp, .Rude), (.Tls, .Rude), (.Https, .Rude)] {
@@ -324,7 +324,7 @@ test "a name server that cannot tell, hangs up or names more bytes than come is 
 }
 
 test "a name server with a certificate for somebody else, or of somebody unknown, is not even asked" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for way in [Way.Tls, .Https] {
             for is_known in [true, false] {
                 let n = namer_open(way, .Good, "")?
@@ -354,7 +354,7 @@ test "what cannot be a name server is refused, on both layers" {
 }
 
 /// How often a record was fetched from a server at `peers.test`, whose name only `n` knows, and what `n` was asked for.
-priv fn by_host(mut n: Namer, mut s: Pkarr) -> (u64, Vec<str>) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn by_host(mut n: Namer, mut s: Pkarr) -> (u64, Vec<str>) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     provide { Here } {
         provide { Live } {
             let roots = std.sys.Fs.read_text("$TESTDATA/ca.pem") ?? ""
@@ -375,7 +375,7 @@ priv fn by_host(mut n: Namer, mut s: Pkarr) -> (u64, Vec<str>) needs { std.sys.H
 }
 
 test "the name of a server is looked up by our name servers, and the system is not asked" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         for way in [Way.Udp, .Tcp, .Tls, .Https] {
             let n = namer_open(way, .Good, "")?
             let opened = try pkarr_open(0)
@@ -393,7 +393,7 @@ test "the name of a server is looked up by our name servers, and the system is n
 }
 
 test "names of this machine and of name servers go to the system, each other one is asked for once" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], name_servers: [.Https { url: "https://dns.test/dns-query" }] }

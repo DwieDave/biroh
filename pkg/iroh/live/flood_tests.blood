@@ -194,7 +194,7 @@ priv fn measure(move e: End) -> Option<(bool, bool)> needs { std.sys.Host, bquic
 }
 
 test "one home with ipv6 does not keep everybody out" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let config = iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
@@ -230,7 +230,7 @@ priv fn is_up_at_once(mut e: End) -> bool needs { std.sys.Host, bquic.native.Nat
 }
 
 test "who finished a handshake has its place before the next packet is looked at" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -241,7 +241,7 @@ test "who finished a handshake has its place before the next packet is looked at
 }
 
 /// How many packets `e` sends to a peer whose first message, which takes two, has come whole.
-priv fn answers_to_two(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
+priv fn answers_to_two(mut e: End) -> u64 needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
     let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
     defer tls.close()
     let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -270,7 +270,7 @@ priv fn answers_to_two(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Nat
 }
 
 test "a first message in two packets is answered once, not for each of them" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -303,7 +303,7 @@ priv fn answered_by(mut e: End) -> Vec<u64> needs { std.sys.Host, bquic.native.N
 }
 
 test "a relay cannot draw a connection to itself with a packet that is not the peer's" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()] }, 1)?
@@ -348,7 +348,7 @@ priv fn callers_by_turn(mut e: End) -> (Vec<u64>, bool) needs { std.sys.Host, bq
 }
 
 test "a turn takes in 256 packets at most, however many lie there, and loses none" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?

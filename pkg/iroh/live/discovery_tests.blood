@@ -1,7 +1,7 @@
 namespace iroh.live
 
 /// Our server's certificate is for localhost and this machine's addresses.
-priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.NotFound } {
+priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.NotFound } {
     let .Some(cert) = https().cert else { fail std.NotFound {} }
     let v4 = DiscoveryServer.bind(std.sys.SocketAddr.localhost(0), cert)?
     errdefer v4.close()
@@ -9,7 +9,7 @@ priv fn tellers() -> (DiscoveryServer, DiscoveryServer) needs { std.sys.Host, bq
 }
 
 /// An endpoint with a socket each for IPv4 and IPv6 whose relay is on this machine.
-priv fn asker(relay: iroh.Relay, roots: Option<str>) -> End needs { std.sys.Host, bquic.native.Native } fails { iroh.Error } {
+priv fn asker(relay: iroh.Relay, roots: Option<str>) -> End needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error } {
     let key = iroh.SecretKey.from_bytes([0x33u8; 32])
     defer key.wipe()
     let e = end_bind(key, iroh.Config { alpns: ["x"], relay: .Some(relay.clone()), roots: roots.clone(), listen: [std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost_v6(0)] }, 1)?
@@ -38,7 +38,7 @@ priv fn test_pin() -> [u8; 32] fails { std.Malformed } {
 }
 
 test "each socket learns its address by QUIC, by a pinned CA or by roots of our own" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -61,7 +61,7 @@ test "each socket learns its address by QUIC, by a pinned CA or by roots of our 
 }
 
 test "whoever tells us our address does not set the pace at which everybody hears of it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let key = iroh.SecretKey.from_bytes([0x33u8; 32])
         defer key.wipe()
         let e = end_bind(key, iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
@@ -79,7 +79,7 @@ test "whoever tells us our address does not set the pace at which everybody hear
 }
 
 test "nobody without the right certificate tells us an address" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -148,7 +148,7 @@ priv fn in_a_flood(mut e: End, mut a: DiscoveryServer, mut b: DiscoveryServer) -
 }
 
 test "a flood of first packets from nowhere does not keep a real client from its address" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -165,7 +165,7 @@ test "a flood of first packets from nowhere does not keep a real client from its
 }
 
 test "the address of a relay that a link knows already is asked, without another lookup" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let relay = iroh.Relay { url: "https://relay.example:1", discovery_port: .Some(7) }
         let e = asker(relay, .None)?
         e.links[0].homes = [std.sys.SocketAddr.localhost(1)]
@@ -178,7 +178,7 @@ test "the address of a relay that a link knows already is asked, without another
 }
 
 test "a dead address is left for the next one, and a new address of ours is noticed" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
@@ -196,7 +196,7 @@ test "a dead address is left for the next one, and a new address of ours is noti
 }
 
 /// Asks iroh's relay, then has iroh ask ours. True when both heard the truth.
-priv fn both_ways() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, Missing, std.NotFound, iroh.Error } {
+priv fn both_ways() -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow, Missing, std.NotFound, iroh.Error } {
     let path = peer_path()?
     let host = spawn(path, ["serve", "--relay", "--tls"])?
     defer host.abort()
@@ -229,7 +229,7 @@ priv fn both_ways() -> bool needs { std.sys.Host, bquic.native.Native, std.test.
 
 @tag("iroh")
 test "iroh's relay tells us our address, and our server tells iroh" {
-    provide { std.sys.Host, bquic.native.Native } { assert both_ways()? }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert both_ways()? }
 }
 
 /// Whether iroh's endpoint, not a relay's host, says rightly where our packets come from.

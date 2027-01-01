@@ -91,12 +91,12 @@ fn End.lose(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.nati
 }
 
 /// A shared socket at `near`, or at another port if somebody has that one, unless `only` this will do.
-priv fn sock_open(near: std.sys.SocketAddr, only: bool, mut poller: std.sys.Poller) -> Sock needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn sock_open(near: std.sys.SocketAddr, only: bool, mut poller: std.sys.Poller) -> Sock needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     sock_of(std.sys.bind_udp(near) catch { x => if only { fail x } else { std.sys.bind_udp(near.with_port(0))? } }, near, mut poller)?
 }
 
 /// `fd`, which was bound to `near`, as a shared socket.
-fn sock_of(move fd: std.os.Fd, near: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Sock needs { bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+fn sock_of(move fd: std.os.Fd, near: std.sys.SocketAddr, mut poller: std.sys.Poller) -> Sock needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     if std.sys.Net.native_fd(fd) is .Some(_) { bquic.tune(fd, false) }
@@ -106,7 +106,7 @@ fn sock_of(move fd: std.os.Fd, near: std.sys.SocketAddr, mut poller: std.sys.Pol
 }
 
 /// Makes what is lost anew. Connections live on: their paths are looked for again, and until one is there the relay carries them.
-fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+fn End.mend(mut e: End, mut poller: std.sys.Poller, now: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } {
     if !e.lost.any({ l => now >= l.at }) { return }
     let (back, news) = (false, false)
     for l in std.mem.take(mut e.lost) {

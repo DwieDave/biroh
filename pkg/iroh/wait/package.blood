@@ -2,5 +2,6 @@
 Package {
     name: "iroh.wait"
     version: "0.4.12"
+    ffi: Ffi {}
     deps: [Dep { name: "iroh", caps: [.Clock, .Net, .Random] }]
 }

@@ -388,15 +388,23 @@ priv fn Scene.until(mut s: Scene, ms: u64, want: |bool, iroh.Event| -> bool) -> 
     .None
 }
 
+/// Whether the first relay has both.
+priv fn Scene.both_inside(s: Scene) -> bool {
+    let first = inside(s.relay[0], 0x33)
+    let second = inside(s.relay[0], 0x77)
+    first == 1 && second == 1
+}
+
 /// a's connection to b and b's to a: it begins on the relay, and b trusts a.
 priv fn Scene.meet(mut s: Scene) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     let there: u64 = 0
     for _ in 0..1_000 {
         for (_, e) in s.step()? { if e is .Address(x) && x.relay != .None { there += 1 } }
-        if inside(s.relay.view_linear()[0], 0x33) == 1 && inside(s.relay.view_linear()[0], 0x77) == 1 && there >= 2 { break }
+        if s.both_inside() && there >= 2 { break }
     }
     let met = s.call(iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])) })?
-    if met is .Some(p) && is_direct(p.0)? { return .None }
+    let direct = if met is .Some(p) { is_direct(p.0)? } else { false }
+    if direct { return .None }
     met
 }
 
@@ -837,7 +845,7 @@ priv fn over(road: Road, first: bool, dice: u64, limit: u64) -> u64 needs { std.
 }
 
 /// Over every bad road, on the way to the `first` of the two or to the other. How many packets were lost.
-priv fn over_all(first: bool, rows: bool) -> u64 needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.NotFound } {
+priv fn over_all(first: bool, rows: bool) -> u64 needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, std.test.Asserts } fails { iroh.Error, std.sys.IoError, std.NotFound } {
     let all: u64 = 0
     for k in 0..9u64 {
         let (rate, ms, some, burst) = BAD_ROADS[k]
@@ -849,11 +857,11 @@ priv fn over_all(first: bool, rows: bool) -> u64 needs { std.sys.Host, bquic.nat
 
 // Two tests of eighteen talks each, since each switches between threads so often that it takes many times as long on a busy machine.
 test "two find each other over a bad line that loses packets in rows" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, true)? + over_all(false, true)? > 0 }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, true)? + over_all(false, true)? > 0 }
 }
 
 test "two find each other over a bad line that loses packets one by one" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, false)? + over_all(false, false)? > 50 }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { assert over_all(true, false)? + over_all(false, false)? > 50 }
 }
 
 /// Which way is taken in the end, when IPv4 and IPv6 take so long one way: 4, 6, or 0 for the relay.
@@ -985,7 +993,7 @@ test "which of two relays is taken over several rounds" {
 }
 
 /// What the first `n` who knock at `door` say, while `e` goes on for five seconds at most.
-priv fn asked_at(mut e: End, door: std.os.Fd, n: u64) -> Vec<str> needs { std.sys.Host, bquic.native.Native } {
+priv fn asked_at(mut e: End, door: std.os.Fd, n: u64) -> Vec<str> needs { std.os.Libc, std.sys.Host, bquic.native.Native } {
     let asked: Vec<str> = []
     let count: u64 = 1
     for _ in 0..500 {
@@ -1006,7 +1014,7 @@ priv fn asked_at(mut e: End, door: std.os.Fd, n: u64) -> Vec<str> needs { std.sy
 }
 
 test "how far relays are is asked through the proxy, too" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
@@ -1023,7 +1031,7 @@ test "how far relays are is asked through the proxy, too" {
 }
 
 test "a relay that is named by an IPv6 address tells us ours" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (a, b) = tellers()?
         defer a.close()
         defer b.close()
