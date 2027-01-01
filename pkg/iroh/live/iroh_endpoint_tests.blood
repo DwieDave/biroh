@@ -351,7 +351,7 @@ priv fn turned_away(upgrades: bool, version: str) -> str needs { iroh.Endpoint, 
 
 test "a relay that speaks no version of ours is reported, also when it lets us in with another" {
     provide { std.sys.Host, bquic.native.Native, Live } {
-        for version in ["iroh-relay-v2", ""] { assert turned_away(false, version)? == "the relay refused the connection (HTTP 426)" }
+        for version in ["iroh-relay-v2", ""] { assert turned_away(false, version)? == "the relay refused the connection (HTTP 426): it does not speak version 3 of the relay protocol, and Relay.is_old allows older ones" }
         assert turned_away(true, "iroh-relay-v2")? == "the relay refused the connection (HTTP 101)"
     }
 }

@@ -68,6 +68,12 @@ An `http://` relay gets a token only if it is on this machine with no proxy in b
 
 **What stands after the `?` in a relay's URL is public.** Your address has the whole URL and carries it to everybody who may find you. A token belongs in `iroh.Relay.token`, which goes to that relay only.
 
+## Old relays
+
+biroh offers a relay version 3 of the relay protocol and no other. A relay that doesn't speak it answers with HTTP 426, or 400 if it is very old, and `Event.RelayFailed` says so. Set `is_old` in its `iroh.Relay` to offer it versions 2 and 1 as well. biroh never does that by itself: in those versions a login doesn't say which relay it is for, so the relay, or whoever answers in its place, could log in as you at another old relay.
+
+iroh's relay speaks version 3 from 1.6 on, but only if its configuration names the URLs that clients know it by. It is better to add those than to set `is_old`.
+
 ## When your relay goes away
 
 An endpoint dials it again, after pauses that grow to 30 seconds. They vary by a fifth, so that not all clients come back at once.
