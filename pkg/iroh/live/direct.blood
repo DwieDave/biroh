@@ -160,7 +160,7 @@ priv fn own_for(e: End, to: std.sys.SocketAddr) -> Option<u64> { e.owns.view_lin
 /// Opens a socket for each address that lines are on directly, and closes those no line needs any more: two lines may be
 /// on one address, and the system gives that socket the packets of both. Only where somebody watches the path, and only for
 /// a peer our app trusts. Without one the socket for everyone does it all.
-priv fn plug(mut e: End, mut poller: std.sys.Poller, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Poll } {
+priv fn plug(mut e: End, mut poller: std.sys.Poller, now: u64) needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll } {
     let fine = e.owns.view_linear().all({ o => !o.stale && !o.broken && now < o.heard + SILENT_NS && e.lines.view_linear().any({ l => l.route == .Direct(o.to) }) })
     let old = if fine { Vec.new_linear() } else { std.mem.replace(mut e.owns, Vec.new_linear()) }
     std.Vec.drain_with(move old) { move o =>

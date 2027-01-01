@@ -6,6 +6,6 @@ Package {
     deps: [
         Dep { name: "iroh", caps: [.Clock, .Net, .Random] }
         Dep { name: "iroh.live", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "bquic.native", source: .Git { url: "https://github.com/DwieDave/bquic.git", tag: "v0.3.14", path: "pkg/bquic/native" }, allow_ffi: true }
+        Dep { name: "bquic.native", source: .Git { url: "https://github.com/pomazanbohdan/bquic.git", rev: "009132d829f32d0d4194265947260346bd42c3e7", path: "pkg/bquic/native" }, allow_ffi: true }
     ]
 }

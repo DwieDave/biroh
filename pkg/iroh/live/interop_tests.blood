@@ -95,7 +95,7 @@ priv fn refusal(url: str, ca_sha256: Option<[u8; 32]>) -> str needs { iroh.Endpo
 
 /// Dials the Rust peer and talks to it. True when it went through. A `classic` one
 /// has no post-quantum key exchange.
-priv fn dial(by: By, classic: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn dial(by: By, classic: bool) -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let path = peer_path()?
     let relayed = by != .Udp
     let args: Vec<str> = ["serve"]
@@ -207,7 +207,7 @@ priv fn take_call(at: iroh.Binding, path: str, how: Vec<str>) -> bool needs { ir
 }
 
 /// Lets the Rust peer dial us, and echoes what it says. True as for `dial`.
-priv fn answer(relayed: bool, classic: bool, moves: bool) -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn answer(relayed: bool, classic: bool, moves: bool) -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let path = peer_path()?
     // The relay runs inside a serving peer.
     let host = spawn(path, ["serve", "--relay"])?
@@ -244,19 +244,19 @@ priv fn answer(relayed: bool, classic: bool, moves: bool) -> bool needs { std.sy
 
 /// "" when we got through to iroh, or it to us, or else what was waited for in vain. Of an error that ends a test only the
 /// name is printed.
-priv fn missed(by: By, dials_us: bool, classic: bool = false, moves: bool = false) -> str needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
+priv fn missed(by: By, dials_us: bool, classic: bool = false, moves: bool = false) -> str needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, iroh.Error } {
     let went = try { if dials_us { answer(by == .Relay, classic, moves)? } else { dial(by, classic)? } } catch { Missing { what, instead } => { return "no $what, but: $instead" }, _ => ? }
     if went { "" } else { "it ended otherwise" }
 }
 
 @tag("iroh")
 test "dials iroh through a relay" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.Relay, false)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.Relay, false)? == "" }
 }
 
 @tag("iroh")
 test "dials iroh through an https relay with a pinned CA, and no other" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.TlsRelay, false)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.TlsRelay, false)? == "" }
 }
 
 /// Whether a link takes this relay.
@@ -286,27 +286,27 @@ test "a token leaves this machine only over https, and only https has a CA to pi
 
 @tag("iroh")
 test "dials iroh directly, and refuses another id" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.Udp, false)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.Udp, false)? == "" }
 }
 
 @tag("iroh")
 test "iroh dials us through a relay" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.Relay, true)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.Relay, true)? == "" }
 }
 
 @tag("iroh")
 test "iroh dials us through a relay, and goes direct once we trust it" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.Relay, true, false, true)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.Relay, true, false, true)? == "" }
 }
 
 @tag("iroh")
 test "iroh dials us directly" {
-    provide { std.sys.Host, bquic.native.Native } { assert missed(.Udp, true)? == "" }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert missed(.Udp, true)? == "" }
 }
 
 @tag("iroh")
 test "an iroh without post-quantum key exchange and we get through to each other, unless we are told not to" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         assert missed(.Udp, false, true)? == ""
         assert missed(.Udp, true, true)? == ""
     }
@@ -361,7 +361,7 @@ priv fn called_twice(at: iroh.Binding) -> (u64, u64) needs { iroh.Endpoint } fai
 }
 
 /// Whether iroh gets through twice in a row, the second time without a ticket, since we give out none.
-priv fn answer_twice() -> bool needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn answer_twice() -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let path = peer_path()?
     provide { Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] })?
@@ -377,7 +377,7 @@ priv fn answer_twice() -> bool needs { std.sys.Host, bquic.native.Native } fails
 }
 
 /// iroh's second connection to us, which takes what comes early: what it says of that, and what we heard before we knew it.
-priv fn iroh_is_early() -> (str, bool) needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn iroh_is_early() -> (str, bool) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let path = peer_path()?
     provide { Live } {
         let at = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], take_early: true })?
@@ -409,7 +409,7 @@ priv fn iroh_is_early() -> (str, bool) needs { std.sys.Host, bquic.native.Native
 }
 
 /// Whether iroh took what we said early on our second connection to it, and what came back.
-priv fn early_at_iroh() -> (bool, str) needs { std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
+priv fn early_at_iroh() -> (bool, str) needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error } {
     let path = peer_path()?
     let host = spawn(path, ["serve"])?
     defer host.abort()
@@ -438,7 +438,7 @@ priv fn early_at_iroh() -> (bool, str) needs { std.sys.Host, bquic.native.Native
 
 @tag("iroh")
 test "iroh is early at ours, and we at iroh's" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         // Whether we heard it before the handshake was over hangs on how the packets came, but it has to be taken.
         assert iroh_is_early()?.0 == "taken"
         assert early_at_iroh()? == (true, "early to rust")
@@ -447,11 +447,11 @@ test "iroh is early at ours, and we at iroh's" {
 
 @tag("iroh")
 test "iroh calls again as soon as it has hung up, and finds no ticket of ours" {
-    provide { std.sys.Host, bquic.native.Native } { assert answer_twice()? }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert answer_twice()? }
 }
 
 /// True as for `dial`.
-priv fn asked_of_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
+priv fn asked_of_iroh() -> bool needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Missing, iroh.Error, iroh.KeyError } {
     let path = peer_path()?
     provide { Live } {
         let child = spawn(path, ["serve"])?
@@ -509,7 +509,7 @@ priv fn asked_of_iroh() -> bool needs { std.sys.Host, bquic.native.Native, std.t
 
 @tag("iroh")
 test "iroh gets the key we export, and as many streams as we allow at the moment" {
-    provide { std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } { assert asked_of_iroh()? }
 }
 
 @tag("iroh")

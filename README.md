@@ -6,7 +6,7 @@ biroh connects two programs by their public keys, directly or through a relay se
 iroh's authors have no part in this project. It was formerly called blood-iroh.
 
 ## Add it
-You need Blood 0.0.28. Put this into `package.blood`, then run `blood pkg lock`:
+You need Blood 0.0.30. Put this into `package.blood`, then run `blood pkg lock`:
 ```blood
 deps: [
     Dep { name: "iroh", source: .Git { url: "https://github.com/DwieDave/biroh.git", tag: "v0.4.12", path: "pkg/iroh" }, caps: [.Clock, .Net, .Random] }
