@@ -388,15 +388,23 @@ priv fn Scene.until(mut s: Scene, ms: u64, want: |bool, iroh.Event| -> bool) -> 
     .None
 }
 
+/// Whether the first relay has both.
+priv fn Scene.both_inside(s: Scene) -> bool {
+    let first = inside(s.relay[0], 0x33)
+    let second = inside(s.relay[0], 0x77)
+    first == 1 && second == 1
+}
+
 /// a's connection to b and b's to a: it begins on the relay, and b trusts a.
 priv fn Scene.meet(mut s: Scene) -> Option<(iroh.Conn, iroh.Conn)> needs { std.sys.Host, bquic.native.Native, std.tasks.Tasks, Admission, iroh.Endpoint, Town } fails { iroh.Error } {
     let there: u64 = 0
     for _ in 0..1_000 {
         for (_, e) in s.step()? { if e is .Address(x) && x.relay != .None { there += 1 } }
-        if inside(s.relay.view_linear()[0], 0x33) == 1 && inside(s.relay.view_linear()[0], 0x77) == 1 && there >= 2 { break }
+        if s.both_inside() && there >= 2 { break }
     }
     let met = s.call(iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url_of(s.relay.view_linear()[0])) })?
-    if met is .Some(p) && is_direct(p.0)? { return .None }
+    let direct = if met is .Some(p) { is_direct(p.0)? } else { false }
+    if direct { return .None }
     met
 }
 
