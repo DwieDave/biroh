@@ -205,7 +205,7 @@ test "an early dial goes through the relay as well" {
 }
 
 /// `b` is on `two` only, and `a` names `one` first, where it is itself.
-priv fn early_on_one_of(one: str, two: str) needs { std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
+priv fn early_on_one_of(one: str, two: str) needs { std.os.Libc, std.sys.Host, bquic.native.Native, std.test.Asserts } fails { iroh.Error, Missing, std.NotFound, std.Malformed } {
     provide { Live } {
         let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: one.clone() }) })?
         let b = bind_as(0x77, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: two.clone() }), take_early: true })?
@@ -217,7 +217,7 @@ priv fn early_on_one_of(one: str, two: str) needs { std.sys.Host, bquic.native.N
 }
 
 test "an early dial goes through every relay that is named" {
-    provide { std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native, std.tasks.PoolTasks, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } {
         let up = std.sync.Channel.new<Up>(2)
         defer std.sync.Channel.release(move up)
         let stop = std.sync.Atomic.new(false)
@@ -260,7 +260,7 @@ test "a dial's own room for messages counts, not the endpoint's" {
 /// `a` calls `b` as often as there are `raws`, all at once, and hangs up when its tickets have come. Which calls went on with one, as `a`
 /// sees it, and how many did at `b`.
 priv fn ring(mut a: End, mut b: End, raws: Vec<u64>) -> (Vec<bool>, u64)
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
 {
     let (to, count, tail) = (iroh.EndpointAddr { id: b.key.id(), direct: [b.socks[0].near] }, 50u64, 0u64)
     for raw in raws { let _ = end_connect(mut a, to, "x", raw, std.sys.Clock.now())? }
@@ -292,7 +292,7 @@ priv fn ring(mut a: End, mut b: End, raws: Vec<u64>) -> (Vec<bool>, u64)
 
 /// What went wrong between an `a` and a `b` that keep so many tickets.
 priv fn comes_back(mut a: End, mut b: End, both_keep: bool) -> str
-    needs { bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
+    needs { std.os.Libc, bquic.native.Native, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { iroh.Error }
 {
     if ring(mut a, mut b, [5])? != ([false], 0) { return "a stranger went on with something" }
     if !both_keep { return if !a.tickets.is_empty() { "a ticket although one wants none" } else if ring(mut a, mut b, [6])? != ([false], 0) { "went on without a ticket" } else { "" } }
@@ -317,7 +317,7 @@ priv fn comes_back(mut a: End, mut b: End, both_keep: bool) -> str
 }
 
 test "the next call to a peer goes on with a ticket, each ticket once, and nobody has to keep any" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let (k1, k2) = (iroh.SecretKey.from_bytes([0x33u8; 32]), iroh.SecretKey.from_bytes([0x77u8; 32]))
         defer {
             k1.wipe()

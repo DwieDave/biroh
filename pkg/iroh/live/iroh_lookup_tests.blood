@@ -96,7 +96,7 @@ test "a peer that nobody finds holds up no other dial, two at once to one peer b
 }
 
 test "a lookup server is asked through the proxy that is named for it" {
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
@@ -152,7 +152,7 @@ test "a dial waits for the app's own lookup as long as the app wants, and server
 }
 
 /// How long the second question to a name server that says nothing has to wait, for each of eight dials.
-priv fn second_rounds() -> Vec<u64> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
+priv fn second_rounds() -> Vec<u64> needs { std.os.Libc, std.sys.Host, bquic.native.Native } fails { iroh.Error, std.sys.IoError } {
     let mute = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move mute)
     let config = iroh.Config { alpns: ["x"], listen: [std.sys.SocketAddr.localhost(0)], lookup: .Some(iroh.Lookup { url: "http://127.0.0.1:1", publish: false, dns: .Some("example"), name_servers: [std.sys.SocketAddr.localhost(std.sys.Net.local_port(mute)?)] }) }
@@ -177,7 +177,7 @@ test "the pauses between questions to name servers vary by a fifth" {
         assert vary(ns, 0) == ns - ns / 5 && vary(ns, 255) == ns + ns / 5
         for luck in 1..=255u64 { assert vary(ns, luck.to_u8()) >= vary(ns, (luck - 1).to_u8()) }
     }
-    provide { std.sys.Host, bquic.native.Native } {
+    provide { std.os.Libc, std.sys.Host, bquic.native.Native } {
         let all = second_rounds()?
         assert all.len() == 8 && all.all({ ns => ns >= 160 * MILLI && ns <= 240 * MILLI })
         // One in 256 is the same by chance.
