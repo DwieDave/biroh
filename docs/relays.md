@@ -70,7 +70,7 @@ An `http://` relay gets a token only if it is on this machine with no proxy in b
 
 ## Old relays
 
-biroh offers a relay version 3 of the relay protocol and no other. A relay that doesn't speak it answers with HTTP 426, or 400 if it is very old, and `Event.RelayFailed` says so. Set `is_old` in its `iroh.Relay` to offer it versions 2 and 1 as well. biroh never does that by itself: in those versions a login doesn't say which relay it is for, so the relay, or whoever answers in its place, could log in as you at another old relay.
+biroh offers a relay version 3 of the relay protocol and no other. A relay that doesn't speak it answers with HTTP 426, and `Event.RelayFailed` says that this is why. A very old one answers with HTTP 400, which can mean other things too, so there you only hear the number. Set `is_old` in its `iroh.Relay` to offer it versions 2 and 1 as well. biroh never does that by itself: in those versions a login doesn't say which relay it is for, so the relay, or whoever answers in its place, could log in as you at another old relay.
 
 iroh's relay speaks version 3 from 1.6 on, but only if its configuration names the URLs that clients know it by. It is better to add those than to set `is_old`.
 
