@@ -421,21 +421,38 @@ test "an endpoint without places for others lets nobody in who knocks, and dials
     }
 }
 
-test "whoever sends early and has all its connections already is gone again for the app, too" {
+test "whoever comes when all places are taken does not even begin a handshake" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for most in [0u64, 1] {
+            let e = end_with(holding(most, 8))?
+            let begins = End.has_room(e, .None, std.sys.SocketAddr.localhost(7), true)
+            end_close(move e, std.sys.Clock.now())
+            assert begins == (most == 1)
+        }
+    }
+}
+
+test "whoever sends early and has all its connections already is gone again for the app, too, and leaves its log" {
     provide { std.sys.Host, bquic.native.Native, Live } {
-        let (a, b) = (taking(0x33, true)?, bind_as(0x77, iroh.Config { take_early: true, ..holding(8, 1) })?)
+        let (a, b) = (taking(0x33, true)?, bind_as(0x77, iroh.Config { take_early: true, qlog: true, ..holding(8, 1) })?)
         let to = iroh.Endpoint.address(b)?
         be_known(a, b, to)?
         assert heard_of_dial(a, b)?.0 == ["connected"]
         let conn = iroh.Endpoint.connect_with(a, to, at_once())?
         say(iroh.Endpoint.open(conn)?, "early")?
-        let all: Vec<str> = []
+        let (all, theirs): (Vec<str>, iroh.Conn) = ([], conn)
         let _ = both(a, b, 5_000, { at, e =>
-            if at == b && e is .Early { .. } { all.push("early") }
+            if at == b && e is .Early { conn: c, .. } {
+                all.push("early")
+                theirs = c
+            }
             if at == b && e is .Connected { .. } { all.push("connected") }
             if at == b && e is .Closed { why, .. } { all.push(std.text.show(why)) }
             at == b && e is .Closed { .. }
         })?
         assert all == ["early", std.text.show(iroh.Close.Lost { why: iroh.TOO_MANY.clone() })]
+        assert both(a, b, 200, { at, _ => at == b })? == .None
+        let log = std.bytes.Bytes.new()
+        assert iroh.Endpoint.read_qlog(theirs, mut log)? && log.len() > 0
     }
 }

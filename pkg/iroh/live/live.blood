@@ -766,7 +766,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
 
 /// Line `i`, which is no connection yet, took a packet: passes its events on at once. Its answer goes with the others', once all that came with it is read.
 fn End.begin(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    if !e.pass_on(i, now) { return e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" })) }
+    if e.pass_on(i, now) is .Some(why) { return e.drop_line(i, .Some(iroh.Close.Lost { why })) }
     e.lines[i].heard = true
     e.lines[i].begins = true
 }
@@ -840,11 +840,7 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
 /// After line `i` took a packet or a timer: passes its events on, sends its answers, drops it when over.
 /// `broken` is why QUIC gave up on it, if it did.
 fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    if !e.pass_on(i, now) {
-        // It proved to be someone else than the relay said. When it only came second, nobody hears of this.
-        e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" }))
-        return
-    }
+    if e.pass_on(i, now) is .Some(why) { return e.drop_line(i, .Some(iroh.Close.Lost { why })) }
     e.lines[i].begins = false
     settle(mut e, i, now)
     e.flush(i, now)
@@ -875,30 +871,30 @@ fn holder_of(key: [u8; 32], named: Option<iroh.EndpointId>) -> Option<iroh.Endpo
     if id.to_bytes() != key || id.is_weak() { .None } else { .Some(id) }
 }
 
-/// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
-/// another way of the same dial was faster.
-priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// It proved to be someone else than the relay said, or than we dialled.
+priv const NOT_IT: str = "the peer is not who it should be"
+
+/// Turns QUIC's events into ours. Why the line has to go, if it does: the peer's proven key is not the expected one, the peer has too many
+/// connections, or another way of the same dial was faster, of which nobody hears.
+priv fn End.pass_on(mut e: End, i: u64, now: u64) -> Option<str> needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let conn = iroh.Conn { raw: e.lines[i].raw }
     loop {
         let .Some(event) = e.lines[i].quic.next_event() else {
             if e.lines[i].up && !e.lines[i].incoming { e.keep_tickets(i) }
-            return true
+            return .None
         }
         match event {
             .HandshakeCompleted => {
-                let .Some(key) = e.lines[i].quic.peer_raw_key() else { return false }
-                let .Some(peer) = holder_of(key, e.lines[i].peer) else { return false }
+                let .Some(key) = e.lines[i].quic.peer_raw_key() else { return .Some(NOT_IT.clone()) }
+                let .Some(peer) = holder_of(key, e.lines[i].peer) else { return .Some(NOT_IT.clone()) }
                 if e.find(e.lines[i].raw) is .Some(first) {
                     e.came_second(i, first, now)
-                    return false
+                    return .Some(NOT_IT.clone())
                 }
                 if e.lines[i].incoming && !e.has_place(peer) {
                     e.hush(i, now, iroh.TOO_MANY)
                     e.counts.refused += 1
-                    // What it sent early is no longer the app's to answer.
-                    if e.lines[i].early { e.events.push(.Closed { conn, why: .Lost { why: iroh.TOO_MANY.clone() } }) }
-                    e.lines[i].early = false
-                    return false
+                    return .Some(iroh.TOO_MANY.clone())
                 }
                 e.lines[i].peer = .Some(peer)
                 e.lines[i].up = true
