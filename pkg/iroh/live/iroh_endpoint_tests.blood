@@ -312,12 +312,12 @@ test "a relay that wants a token says so, and takes whoever brings it later" {
     }
 }
 
-/// Why an endpoint does not get in at a relay that answers its login with `status` and names `version`, or none for "".
-priv fn turned_away(upgrades: bool, version: str) -> str needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError, std.Malformed, std.NotFound } {
+/// Why an endpoint does not get in at a relay that answers its login with `no`, or takes it for "", and names `version`, or none for "".
+priv fn turned_away(no: str, version: str, is_old: bool = false) -> str needs { iroh.Endpoint, std.sys.Net } fails { iroh.Error, std.sys.IoError, std.Malformed, std.NotFound } {
     let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move door)
     std.sys.Net.set_nonblocking(door, true)?
-    let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}" }) })?
+    let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: "http://127.0.0.1:${std.sys.Net.local_port(door)?}", is_old }) })?
     defer iroh.Endpoint.close(a) ?? ()
     let guests: Vec<std.os.Fd> = Vec.new_linear()
     defer std.Vec.drain_with(move guests) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -327,15 +327,15 @@ priv fn turned_away(upgrades: bool, version: str) -> str needs { iroh.Endpoint, 
             if e is .RelayFailed { why, .. } { return why.clone() }
             if e is .Address(_) { return "it let us in" }
         }
-        if guests.is_empty_linear() {
-            let came = try std.sys.Net.accept_nonblocking(door)
-            if move came is .Ok(fd) {
-                guests.push_linear(move fd)
-                std.sys.Net.set_nonblocking(guests[0], true)?
-            }
-            continue
+        // It comes again with each older version.
+        let came = try std.sys.Net.accept_nonblocking(door)
+        if move came is .Ok(fd) {
+            guests.push_linear(move fd)
+            std.sys.Net.set_nonblocking(guests[guests.len_linear() - 1], true)?
         }
-        let _ = std.sys.Net.recv_upto(guests[0], mut asked, 65_536) catch { std.sys.IoError { .. } => 0 }
+        if guests.is_empty_linear() { continue }
+        let last = guests.len_linear() - 1
+        let _ = std.sys.Net.recv_upto(guests[last], mut asked, 65_536) catch { std.sys.IoError { .. } => 0 }
         let text = asked.to_str()?
         if !text.ends_with("\r\n\r\n") { continue }
         let key = ""
@@ -343,16 +343,20 @@ priv fn turned_away(upgrades: bool, version: str) -> str needs { iroh.Endpoint, 
         asked.clear()
         let named = if version == "" { "" } else { "Sec-WebSocket-Protocol: $version\r\n" }
         let answer = std.bytes.Bytes.new()
-        if upgrades { let _ = http.write_websocket_upgrade(mut answer, key, named, b"") } else { answer.push_str("HTTP/1.1 426 Upgrade Required\r\n${named}Content-Length: 0\r\n\r\n") }
-        let _ = std.sys.Net.send(guests[0], answer)?
+        if no == "" { let _ = http.write_websocket_upgrade(mut answer, key, named, b"") } else { answer.push_str("HTTP/1.1 $no\r\n${named}Content-Length: 0\r\n\r\n") }
+        let _ = std.sys.Net.send(guests[last], answer)?
     }
     fail std.NotFound {}
 }
 
 test "a relay that speaks no version of ours is reported, also when it lets us in with another" {
     provide { std.sys.Host, bquic.native.Native, Live } {
-        for version in ["iroh-relay-v2", ""] { assert turned_away(false, version)? == "the relay refused the connection (HTTP 426): it does not speak version 3 of the relay protocol, and Relay.is_old allows older ones" }
-        assert turned_away(true, "iroh-relay-v2")? == "the relay refused the connection (HTTP 101)"
+        let old = "426 Upgrade Required"
+        for version in ["iroh-relay-v2", ""] { assert turned_away(old, version)? == "the relay refused the connection (HTTP 426): it does not speak version 3 of the relay protocol, and Relay.is_old allows older ones" }
+        // It would not help, or is not sure to.
+        assert turned_away(old, "", true)? == "the relay refused the connection (HTTP 426)"
+        assert turned_away("400 Bad Request", "")? == "the relay refused the connection (HTTP 400)"
+        assert turned_away("", "iroh-relay-v2")? == "the relay refused the connection (HTTP 101)"
     }
 }
 
