@@ -429,7 +429,13 @@ test "whoever sends early and has all its connections already is gone again for 
         assert heard_of_dial(a, b)?.0 == ["connected"]
         let conn = iroh.Endpoint.connect_with(a, to, at_once())?
         say(iroh.Endpoint.open(conn)?, "early")?
-        let all = told(a, b, 1_000, "")?
-        assert all.filter({ x => x.starts_with("b>") }) == ["b> early", "b> opened", "b> closed"]
+        let all: Vec<str> = []
+        let _ = both(a, b, 5_000, { at, e =>
+            if at == b && e is .Early { .. } { all.push("early") }
+            if at == b && e is .Connected { .. } { all.push("connected") }
+            if at == b && e is .Closed { why, .. } { all.push(std.text.show(why)) }
+            at == b && e is .Closed { .. }
+        })?
+        assert all == ["early", std.text.show(iroh.Close.Lost { why: iroh.TOO_MANY.clone() })]
     }
 }
