@@ -473,3 +473,27 @@ test "only IP addresses, or only the relay, may be said, but nothing at all is n
         assert Endpoint.peer(a, id)? is .Some(p) && !p.addresses.is_empty() && !p.addresses.any({ x => x.relay is .Some(_) && x.source != "" })
     }
 }
+
+test "in memory a peer has so many connections at most, too, and so have all together" {
+    provide { std.sys.Poll.Live, Endpoint.Test } {
+        let few = listening()
+        few.max_connections = 3
+        few.max_connections_each = 2
+        let (a, b, c) = (bound(1, listening())?, bound(2, few)?, bound(3, listening())?)
+        let first = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        let _ = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        for _ in 0..2 { assert Endpoint.next(a, 0)? is .Some(.Connected { .. }) && Endpoint.next(b, 0)? is .Some(.Connected { .. }) }
+        let third = Endpoint.connect(a, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(a, 0)? is .Some(.Connected { .. })
+        assert Endpoint.next(a, 0)? == .Some(Event.Closed { conn: third, why: .ByPeer { code: 0, reason: TOO_MANY.clone() } })
+        assert Endpoint.next(b, 0)? == .None && Endpoint.counters(b)?.refused == 1 && Endpoint.counters(a)?.failed == 0
+        let _ = Endpoint.connect(c, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(c, 0)? is .Some(.Connected { .. }) && Endpoint.next(b, 0)? is .Some(.Connected { .. })
+        // All are taken, until one ends.
+        assert dial_fails(c, Endpoint.address(b)?, ALPN)? == "timed out"
+        Endpoint.close_conn(first, 0, "")?
+        let _ = Endpoint.connect(c, Endpoint.address(b)?, ALPN)?
+        assert Endpoint.next(c, 0)? is .Some(.Connected { .. })
+        assert (try bound(4, Config { max_connections: 65_537, ..listening() })) is .Err(.Invalid { .. })
+    }
+}

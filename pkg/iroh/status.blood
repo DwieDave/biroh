@@ -141,6 +141,7 @@ pub struct FrameCount {
 pub struct Counters {
     pub dialled: u64 = 0
     pub accepted: u64 = 0
+    /// Callers that proved their id and had to go, by `max_connections` or `max_connections_each`.
     pub refused: u64 = 0
     pub failed: u64 = 0
     /// Connections that found a direct path.

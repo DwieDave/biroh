@@ -69,6 +69,10 @@ One dial may knock several times, once for each of your addresses and once throu
 
 **Strangers on an open relay can still fill its half.** Ids cost nothing on a relay that lets in anybody. A stranger with many of them can take every place that is for the relay, and new callers there are refused until you answer or ignore some. Use a relay that asks who comes if that matters to you.
 
+**How many may be connected.** Others can have `max_connections` connections open to an endpoint at once, 1,024 unless you change it, and one peer `max_connections_each` of them, 64. Handshakes have places of their own beside these. One more connection of a peer that has its share is closed once its id is proved, and the peer's app gets `Closed` with code 0 and `too many connections`. When all are taken, whoever comes gets no answer until one ends. `refused` in `counters` says how many had to go.
+
+**An id costs nothing,** so the share of one peer holds back a peer that forgets to close, and not somebody who makes a new id for each connection. If you know who may connect, close everybody else at their `Event.Connected`, before you do anything for them. Their place is free again at once.
+
 With `give_tokens` a caller that came directly gets two tokens after the handshake. With one of them it needn't prove its address the next time. Each works once, for two weeks at most, and only until your endpoint closes.
 
 ## Addresses and networks
@@ -162,7 +166,7 @@ For iOS 17.4 or later, on arm64, and for its simulator. CI builds and links [an 
 
 ## Memory after many callers
 
-An endpoint keeps the room that it once needed for connections open at the same time. At most 1,024 can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
+An endpoint keeps the room that it once needed for connections open at the same time. At most `max_connections` can be open, so it stops growing there. With `give_tokens` it also remembers up to 65,536 used tokens, about 2 MB. The number of callers that came and went doesn't matter.
 
 On macOS the resident size (RSS) stays near its peak, because the system leaves freed pages with the process. Look at the footprint instead, which `footprint` and `vmmap --summary` show.
 

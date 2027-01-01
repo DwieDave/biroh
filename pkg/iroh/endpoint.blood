@@ -247,6 +247,11 @@ pub struct Config {
     /// newcomer is. Callers on the relay and those that come directly are sure of half each. Up to 64 may be at addresses that nobody proved,
     /// so with 64 or fewer strangers can take every place.
     pub max_waiting: u64 = 1_024
+    /// How many connections others may have open to us at once, 0 to 65,536. Who comes when there are as many gets no answer.
+    pub max_connections: u64 = 1_024
+    /// How many of them one peer may have, by its id. One more is closed as soon as the peer has proved who it is, with code 0 and the reason
+    /// `TOO_MANY`. Anybody can make as many ids as it likes, so an app that knows its peers still has to close the others.
+    pub max_connections_each: u64 = 64
     /// More lookup servers, asked and told beside `lookup`.
     pub lookups: Vec<Lookup> = []
     /// The app looks up peers too: a dial that knows no more than an id also asks with `Seek`, and waits for the answer as long as it takes.
@@ -268,6 +273,9 @@ pub struct Config {
     /// when how much was sent, but nothing of what was sent, and no keys.
     pub qlog: bool = false
 }
+
+/// Why an endpoint takes no more connections, of one peer or of all.
+pub const TOO_MANY: str = "too many connections"
 
 /// What `export_key` refuses, on every layer.
 pub fn check_key(label: str, context: [u8], len: u64) fails { Error } {
@@ -302,6 +310,7 @@ pub fn Config.check(c: Config) fails { Error } {
     if c.max_paths < 1 || c.max_paths > 8 { fail .Invalid { why: "max_paths must be 1 to 8" } }
     if c.max_stream_window < 1_250_000 || c.max_stream_window > 1_000_000_000 { fail .Invalid { why: "max_stream_window must be 1250000 to 1000000000" } }
     if c.max_streams > 65_536 || c.max_one_way_streams > 65_536 { fail .Invalid { why: "max_streams and max_one_way_streams must be 0 to 65536" } }
+    if c.max_connections > 65_536 || c.max_connections_each > 65_536 { fail .Invalid { why: "max_connections and max_connections_each must be 0 to 65536" } }
     if c.max_unread is .Some(n) && (n < 1_250_000 || n > 1_000_000_000_000) { fail .Invalid { why: "max_unread must be 1250000 to 1000000000000" } }
     if c.idle_ms < 1_000 || c.idle_ms > 600_000 { fail .Invalid { why: "idle_ms must be 1000 to 600000" } }
     if c.keep_alive_ms >= c.idle_ms { fail .Invalid { why: "keep_alive_ms must be less than idle_ms" } }
