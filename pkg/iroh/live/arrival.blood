@@ -63,7 +63,7 @@ priv fn Door.find(d: Door, raw: u64) -> Option<u64> { d.waiting.find_index({ w =
 fn End.at_door(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Option<iroh.EndpointId>, via: u64, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64) -> bool
     needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
-    if !e.door.asks { return e.comes_by_token(packet, head, from, near, far, mut count, now) }
+    if !e.door.asks { return false }
     // note: walks over all that wait, and over the answers, for each such packet.
     if e.door.waiting.find_index({ w => w.who.dcid() == head.dcid }) is .Some(found) {
         let k = found
@@ -106,21 +106,40 @@ priv fn Door.look_at(mut d: Door, mut who: bquic.Caller, now: u64) -> bquic.Proo
     proof
 }
 
-/// Without `ask_first`: a caller with a token of ours has a place among those that are where they say. False: it is one like any other.
-priv fn End.comes_by_token(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, from: Option<iroh.EndpointId>, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, now: u64) -> bool
+/// Asks whoever sent this first packet to prove its address. Nothing is kept of it.
+fn End.send_retry(mut e: End, packet: [u8], near: std.sys.SocketAddr, far: std.sys.SocketAddr, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    let retry = std.bytes.Bytes.new()
+    if (try bquic.write_retry(e.door.rules.secret, packet, far, YEAR_2020 + now, mut retry)) is .Ok(_) { let _ = send_udp(mut e, far, retry.view_of(), .Some(near)) }
+}
+
+/// Without `ask_first`: takes the first packet of a caller that shows a token. One of our Retry, or one that we gave it before, gets it a
+/// place among those that are where they say. With one of a Retry that is too old it is refused, and with one for another address it gets
+/// no answer. With any other it is a caller like those without.
+fn End.take_direct_token(mut e: End, packet: [u8], head: bquic.wire.PacketHeader, near: std.sys.SocketAddr, far: std.sys.SocketAddr, count: u64, now: u64)
     needs { bquic.native.Native, std.sys.Net, std.sys.Random }
 {
-    if !e.door.gives || from != .None || head.token_len == 0 || !(head.kind is .Initial) || packet.len() < bquic.MIN_INITIAL_UDP_PAYLOAD || !e.has_room(.None, far, true) { return false }
     let called = try bquic.Caller.new(packet, .NotEct, near, far, now)
-    let .Ok(who) = move called else { return false }
-    let _ = e.door.look_at(mut who, now)
-    if !who.is_proven() { return false }
-    let dcid = who.dcid()
+    let .Ok(who) = move called else { return }
+    let proof = who.check(e.door.rules, YEAR_2020 + now) ?? .Nothing
+    if proof == .Stale { return e.refuse_old(move who, now) }
+    let free = e.has_room(.None, far, true)
+    // It takes no second Retry, and asks again by itself.
+    if proof == .Retried && !free { return }
+    if free && e.door.gives && proof is .Token { id, until_ns } && (e.door.used.take(id, until_ns, YEAR_2020 + now) ?? false) { who.trust() }
+    let proven = who.is_proven()
+    if !proven && !e.has_room(.None, far, false) { return e.send_retry(packet, near, far, now) }
     let made = try who.accept(e.tls, e.transport, now)
-    let .Ok(c) = move made else { return true }
-    count += 1
-    e.accept(move c, dcid, .None, 0, near, far, true, count, now)
-    true
+    if move made is .Ok(c) { e.accept(move c, head.dcid, .None, 0, near, far, proven, count, now) }
+}
+
+/// Refuses a caller whose token of a Retry is too old: it takes no other, and would wait until its time is up.
+priv fn End.refuse_old(mut e: End, move who: bquic.Caller, now: u64) needs { bquic.native.Native, std.sys.Net } {
+    // An early dial shows its token from all of its addresses. A refusal at one that it is not for would end the whole dial.
+    let ever = bquic.TokenRules { retry_ms: std.u64.MAX, ..e.door.rules }
+    if (who.check(ever, YEAR_2020 + now) ?? .Nothing) != .Retried { return }
+    let out = std.bytes.Bytes.new()
+    let _ = who.refuse(mut out, bquic.INVALID_TOKEN)
+    let _ = send_udp(mut e, who.remote_addr(), out.view_of(), .Some(who.local_addr()))
 }
 
 /// Gives the caller of line `i`, whose handshake is over, tokens for the next time. Through the relay there is no address to prove.

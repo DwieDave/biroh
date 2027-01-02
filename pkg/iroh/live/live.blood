@@ -135,8 +135,6 @@ linear struct End {
     tls: bquic.ServerTlsCtx,
     /// Our key for every call we make, or none before the first.
     caller: Vec<bquic.RawKeyCtx>,
-    /// What our Retry packets are made with.
-    retry: [u8; 32],
     /// Whoever waits holds this and not the state. Others wake them first, so nobody holds it for long.
     poller: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>,
     waker: std.sys.Waker,
@@ -334,7 +332,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let settings = transport(config)
     settings.reset_key = .Some(reset_key(seed))
     let e = End {
-        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, caller: Vec.new_linear(), retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
+        raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, caller: Vec.new_linear(), resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
         ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
@@ -748,19 +746,12 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
     count += 1
     // The relay knows who sent it. Everyone else may have made up the address, until a Retry reached them there.
     let known = from != .None
-    if !known && head.token_len > 0 {
-        if !e.has_room(from, far, true) { return }
-        let back = try bquic.Connection.server_after_retry(e.retry, e.tls, packet, e.transport, near, far, now)
-        if move back is .Ok(c) { return e.accept(move c, head.dcid, from, via, near, far, true, count, now) }
-    }
+    if !known && head.token_len > 0 { return e.take_direct_token(packet, head, near, far, count, now) }
     if e.has_room(from, far, known) {
         let (a, b) = if known { (made_up(0), made_up(count)) } else { (near, far) }
         let made = try bquic.Connection.server_with_tls(e.tls, packet, e.transport, a, b, now)
         if move made is .Ok(c) { e.accept(move c, head.dcid, from, via, a, far, known, count, now) }
-    } else if !known {
-        let retry = std.bytes.Bytes.new()
-        if (try bquic.write_retry(e.retry, packet, far, now, mut retry)) is .Ok(_) { let _ = send_udp(mut e, far, retry.view_of(), .Some(near)) }
-    }
+    } else if !known { e.send_retry(packet, near, far, now) }
 }
 
 /// Line `i`, which is no connection yet, took a packet: passes its events on at once. Its answer goes with the others', once all that came with it is read.
