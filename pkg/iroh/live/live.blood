@@ -6,8 +6,6 @@ namespace iroh.live
 
 /// How long a handshake may take, as long as QUIC itself waits.
 priv const TRY_NS: u64 = 10 * SECOND
-/// Connections others may have open to us at once.
-priv const MAX_LINES: u64 = 1024
 /// Those whose handshake is not done yet have their own places, so that they never take a connection's: so many
 /// directly, and as many on the relay. When all are taken, whoever waits longest goes.
 priv const MAX_HALF: u64 = 256
@@ -174,6 +172,9 @@ linear struct End {
     /// Our relay, if its host tells it by QUIC.
     teller: Option<iroh.Relay>,
     lines: Vec<Line>,
+    /// `Config.max_connections` and `max_connections_each`.
+    most_lines: u64,
+    most_each: u64,
     /// Connections that we have closed, oldest first. QUIC says so again to a peer that still sends, ever more rarely, and is done after
     /// three timeouts or when the peer has said goodbye, too.
     leaving: Vec<Line>,
@@ -336,7 +337,7 @@ priv fn end_bind(key: iroh.SecretKey, config: iroh.Config, raw: u64) -> End
     let e = End {
         raw, external, lost, watch: Watch { at: if config.watch_network { 0 } else { NEVER }, v6: if had is .Some(h) { v6_of(h.out_v6) } else { our_v6() }, had }, news: move news, port_rules: if config.port_mapping { .Some(iroh.portmap.Rules {}) } else { .None }, mapper: Vec.new_linear(), key: iroh.SecretKey.from_bytes(seed), id: key.id(), alpns: config.alpns.clone(), transport: settings, exchange: config.key_exchange, tls: move tls, caller: Vec.new_linear(), retry, resets: bquic.Resets.new(reset_key(seed), RESETS, 0), door: Door.new(config, retry),
         poller: std.sync.Shared.new_mutex<std.sys.Poller>(move poller), waker: move waker, waiting: false, socks: move socks, fits: [],
-        ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
+        ours, proxy: config.proxy.clone(), survey: Survey {}, gauges: Vec.new_linear(), trusted: move trusted, servers, finder: Finder { own: config.own_lookup, about: config.about.clone(), names: config.name_servers.clone() }, seeks: [], talks: Vec.new_linear(), home: links.len_linear(), linked: 1, links: move links, gone: Vec.new_linear(), owns: Vec.new_linear(), relay_up: false, reflectors: [], mirror: .None, teller: .None, lines: Vec.new_linear(), most_lines: config.max_connections, most_each: config.max_connections_each, leaving: Vec.new_linear(), ended: [], dials: [], most_tickets: config.tickets, events: [], burst: [], rests: [], used: 0, more: false, flood: false,
     }
     e.reflect_at(only)
     e.watch.told = local_addrs(e)
@@ -765,7 +766,7 @@ fn End.receive(mut e: End, packet: [u8], from: Option<iroh.EndpointId>, via: u64
 
 /// Line `i`, which is no connection yet, took a packet: passes its events on at once. Its answer goes with the others', once all that came with it is read.
 fn End.begin(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    if !e.pass_on(i, now) { return e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" })) }
+    if e.pass_on(i, now) is .Some(why) { return e.drop_line(i, .Some(iroh.Close.Lost { why })) }
     e.lines[i].heard = true
     e.lines[i].begins = true
 }
@@ -789,7 +790,19 @@ fn End.has_room(e: End, from: Option<iroh.EndpointId>, far: std.sys.SocketAddr, 
         alike += 1
         if if from == .None { l.route is .Direct(at) && is_one_host(at, far) } else { l.route == .Relayed && l.peer == from } { same += 1 }
     }
-    open < MAX_LINES && same < MAX_OF_ONE && (proven || (half < MAX_HALF && alike < MAX_UNPROVEN))
+    open < e.most_lines && same < MAX_OF_ONE && (proven || (half < MAX_HALF && alike < MAX_UNPROVEN))
+}
+
+/// Whether `peer`, which has just proved its id, may have one more connection to us. Those that began when there was room are
+/// counted again here, as many can be under way at once.
+fn End.has_place(e: End, peer: iroh.EndpointId) -> bool {
+    let (open, same) = (0u64, 0u64)
+    for l in e.lines.view_linear() {
+        if !l.incoming || !l.up { continue }
+        open += 1
+        if l.peer == .Some(peer) { same += 1 }
+    }
+    open < e.most_lines && same < e.most_each
 }
 
 /// Has whoever waits longest go when all places for handshakes are taken, on the relay or directly.
@@ -827,11 +840,7 @@ fn End.accept(mut e: End, move c: bquic.Connection, first: bquic.wire.Connection
 /// After line `i` took a packet or a timer: passes its events on, sends its answers, drops it when over.
 /// `broken` is why QUIC gave up on it, if it did.
 fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
-    if !e.pass_on(i, now) {
-        // It proved to be someone else than the relay said. When it only came second, nobody hears of this.
-        e.drop_line(i, .Some(iroh.Close.Lost { why: "the peer is not who it should be" }))
-        return
-    }
+    if e.pass_on(i, now) is .Some(why) { return e.drop_line(i, .Some(iroh.Close.Lost { why })) }
     e.lines[i].begins = false
     settle(mut e, i, now)
     e.flush(i, now)
@@ -862,22 +871,30 @@ fn holder_of(key: [u8; 32], named: Option<iroh.EndpointId>) -> Option<iroh.Endpo
     if id.to_bytes() != key || id.is_weak() { .None } else { .Some(id) }
 }
 
-/// Turns QUIC's events into ours. False when the line has to go: the peer's proven key is not the expected one, or
-/// another way of the same dial was faster.
-priv fn End.pass_on(mut e: End, i: u64, now: u64) -> bool needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+/// It proved to be someone else than the relay said, or than we dialled.
+priv const NOT_IT: str = "the peer is not who it should be"
+
+/// Turns QUIC's events into ours. Why the line has to go, if it does: the peer's proven key is not the expected one, the peer has too many
+/// connections, or another way of the same dial was faster, of which nobody hears.
+priv fn End.pass_on(mut e: End, i: u64, now: u64) -> Option<str> needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let conn = iroh.Conn { raw: e.lines[i].raw }
     loop {
         let .Some(event) = e.lines[i].quic.next_event() else {
             if e.lines[i].up && !e.lines[i].incoming { e.keep_tickets(i) }
-            return true
+            return .None
         }
         match event {
             .HandshakeCompleted => {
-                let .Some(key) = e.lines[i].quic.peer_raw_key() else { return false }
-                let .Some(peer) = holder_of(key, e.lines[i].peer) else { return false }
+                let .Some(key) = e.lines[i].quic.peer_raw_key() else { return .Some(NOT_IT.clone()) }
+                let .Some(peer) = holder_of(key, e.lines[i].peer) else { return .Some(NOT_IT.clone()) }
                 if e.find(e.lines[i].raw) is .Some(first) {
                     e.came_second(i, first, now)
-                    return false
+                    return .Some(NOT_IT.clone())
+                }
+                if e.lines[i].incoming && !e.has_place(peer) {
+                    e.hush(i, now, iroh.TOO_MANY)
+                    e.counts.refused += 1
+                    return .Some(iroh.TOO_MANY.clone())
                 }
                 e.lines[i].peer = .Some(peer)
                 e.lines[i].up = true

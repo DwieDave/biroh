@@ -63,6 +63,7 @@ fn Network.answer_knock(mut n: Network, at: Binding, knock: Knock, answer: Answe
             let takes = alpns ?? n.ends[end].alpns
             check_alpns(takes)?
             if settings is .Some(s) { s.config(takes, 8_940).check()? }
+            if n.count(end, .None) >= n.ends[end].max_connections { fail .Invalid { why: TOO_MANY.clone() } }
             n.conns[i].ask = .None
             n.hide_knock(conn)
             n.meet(conn.other(), ask.alpns, takes, ask.early)

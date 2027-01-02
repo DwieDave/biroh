@@ -132,7 +132,7 @@ priv fn is_reached_after(count: u64) -> bool needs { std.sys.Host, bquic.native.
 test "first packets alone do not keep a device from being reached" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         assert is_reached_after(100)?
-        assert is_reached_after(MAX_LINES)?
+        assert is_reached_after(1_024)?
     }
 }
 
@@ -355,5 +355,104 @@ test "a turn takes in 256 packets at most, however many lie there, and loses non
         let r: Option<(Vec<u64>, bool)> = try callers_by_turn(mut e)
         end_close(move e, std.sys.Clock.now())
         assert r == .Some(([0, 1, 1, 1, 1], false))
+    }
+}
+
+priv fn holding(all: u64, each: u64) -> iroh.Config { iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], max_connections: all, max_connections_each: each } }
+
+/// Dials `b` from `a`. What `a` hears of it until both are quiet, and the connection.
+priv fn heard_of_dial(a: iroh.Binding, b: iroh.Binding) -> (Vec<str>, iroh.Conn) needs { iroh.Endpoint } fails { iroh.Error } {
+    let conn = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+    let all: Vec<str> = []
+    // The handshake of a busy machine takes longer than the quiet after it.
+    let _ = both(a, b, 5_000, { at, e =>
+        if at == a && e is .Connected { .. } { all.push("connected") } else if at == a && e is .Closed { why, .. } { all.push(std.text.show(why)) }
+        !all.is_empty()
+    })?
+    let _ = both(a, b, 200, { at, e =>
+        if at == a && e is .Closed { why, .. } { all.push(std.text.show(why)) }
+        false
+    })?
+    (all, conn)
+}
+
+test "a peer that has all its connections gets no more until it ends one, and others still get in" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (greedy, other, b) = (bind_as(0x33, holding(8, 8))?, bind_as(0x19, holding(8, 8))?, bind_as(0x77, holding(4, 2))?)
+        let (no, yes) = (["connected", std.text.show(iroh.Close.ByPeer { code: 0, reason: iroh.TOO_MANY.clone() })], ["connected"])
+        let (first, conn) = heard_of_dial(greedy, b)?
+        assert first == yes && heard_of_dial(greedy, b)?.0 == yes
+        for _ in 0..3 { assert heard_of_dial(greedy, b)?.0 == no }
+        assert heard_of_dial(other, b)?.0 == yes
+        assert iroh.Endpoint.counters(b)?.accepted == 3 && iroh.Endpoint.counters(b)?.refused == 3
+        iroh.Endpoint.close_conn(conn, 0, "")?
+        let _ = both(greedy, b, 2_000, { at, e => at == b && e is .Closed { .. } })?
+        assert heard_of_dial(greedy, b)?.0 == yes && heard_of_dial(greedy, b)?.0 == no
+        // And what we dial ourselves counts nowhere.
+        assert heard_of_dial(b, other)?.0 == yes
+    }
+}
+
+test "callers that come at the same moment are no more than there are places" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (one, two, b) = (bind_as(0x33, holding(8, 8))?, bind_as(0x19, holding(8, 8))?, bind_as(0x77, holding(1, 1))?)
+        // Both begin before either is there.
+        for a in [one, two] { let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)? }
+        let (up, over) = (0u64, 0u64)
+        for _ in 0..500 {
+            for at in [b, one, two] {
+                let e = iroh.Endpoint.next(at, 1)?
+                if at == b && e is .Some(.Connected { .. }) { up += 1 }
+                if at != b && e is .Some(.Closed { .. }) { over += 1 }
+            }
+            if over > 0 { break }
+        }
+        assert up == 1 && over == 1 && iroh.Endpoint.counters(b)?.refused == 1
+    }
+}
+
+test "an endpoint without places for others lets nobody in who knocks, and dials as always" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (bind_as(0x33, holding(8, 8))?, bind_as(0x77, iroh.Config { ask_first: true, ..holding(0, 8) })?)
+        let _ = iroh.Endpoint.connect(a, iroh.Endpoint.address(b)?, NET)?
+        let who = next_knock(a, b)?
+        assert (try iroh.Endpoint.answer_knock(b, who.knock, yes())) == .Err(iroh.Error.Invalid { why: iroh.TOO_MANY.clone() })
+        assert heard_of_dial(b, a)?.0 == ["connected"]
+    }
+}
+
+test "whoever comes when all places are taken does not even begin a handshake" {
+    provide { std.sys.Host, bquic.native.Native } {
+        for most in [0u64, 1] {
+            let e = end_with(holding(most, 8))?
+            let begins = End.has_room(e, .None, std.sys.SocketAddr.localhost(7), true)
+            end_close(move e, std.sys.Clock.now())
+            assert begins == (most == 1)
+        }
+    }
+}
+
+test "whoever sends early and has all its connections already is gone again for the app, too, and leaves its log" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let (a, b) = (taking(0x33, true)?, bind_as(0x77, iroh.Config { take_early: true, qlog: true, ..holding(8, 1) })?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        assert heard_of_dial(a, b)?.0 == ["connected"]
+        let conn = iroh.Endpoint.connect_with(a, to, at_once())?
+        say(iroh.Endpoint.open(conn)?, "early")?
+        let (all, theirs): (Vec<str>, iroh.Conn) = ([], conn)
+        let _ = both(a, b, 5_000, { at, e =>
+            if at == b && e is .Early { conn: c, .. } {
+                all.push("early")
+                theirs = c
+            }
+            if at == b && e is .Connected { .. } { all.push("connected") }
+            if at == b && e is .Closed { why, .. } { all.push(std.text.show(why)) }
+            at == b && e is .Closed { .. }
+        })?
+        assert all == ["early", std.text.show(iroh.Close.Lost { why: iroh.TOO_MANY.clone() })]
+        assert both(a, b, 200, { at, _ => at == b })? == .None
+        let log = std.bytes.Bytes.new()
+        assert iroh.Endpoint.read_qlog(theirs, mut log)? && log.len() > 0
     }
 }

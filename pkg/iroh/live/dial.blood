@@ -178,9 +178,9 @@ fn End.came_second(mut e: End, i: u64, first: u64, now: u64) needs { bquic.nativ
 }
 
 /// Tells the peer that nothing comes of way `i`, so that it does not wait for the rest of the handshake.
-fn End.hush(mut e: End, i: u64, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
+fn End.hush(mut e: End, i: u64, now: u64, why: str = "") needs { bquic.native.Native, std.sys.Net, std.sys.Random } {
     let packet = std.bytes.Bytes.new()
-    let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
+    let n = e.lines[i].quic.close(0, why, mut packet, now) ?? 0
     if n > 0 { let _ = e.send(i, packet.view_of()) }
 }
 
