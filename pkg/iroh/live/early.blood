@@ -5,7 +5,7 @@
 namespace iroh.live
 
 /// What the dial `raw` was told, for as long as it is no connection.
-struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [], direct: Vec<std.sys.SocketAddr> = [] }
+struct Plan { raw: u64, alpns: Vec<str>, transport: bquic.TransportConfig, relays: Vec<str> = [], direct: Vec<std.sys.SocketAddr> = [], capped: bool = false }
 
 /// For one more connection to `peer` that speaks `alpn`. No key is proved again with it, so whoever has it can pass for us, and for
 /// the peer, for as long as it counts. With ours that ends two hours after the last handshake without one.
@@ -76,6 +76,8 @@ priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) -> bool needs
     let punch = punch_new(false)?
     let how = plan.transport.clone()
     how.early_data = true
+    // As in iroh, an outgoing dial lasts for its idle timeout, not a fixed handshake limit.
+    how.handshake_timeout_ms = 0
     let kept = e.take_token(t.peer, .None)
     let token = if kept is .Some(k) { k.token.clone() } else { std.bytes.Bytes.new() }
     let c = bquic.Connection.client_returning(tls, "", how, made_up(0), made_up(raw), now, t.secret, token) catch { q => fail of_quic(q) }
@@ -85,9 +87,10 @@ priv fn End.start_early(mut e: End, t: Ticket, raw: u64, now: u64) -> bool needs
         if move kept is .Some(k) { e.door.tokens.push(move k) }
         return false
     }
+    let until = e.dial_until(raw, now)
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(t.peer), route: .Relayed, via: 0, near: made_up(0), incoming: false, proven: false, up: false, alpn: t.alpn.clone(),
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most: plan.transport.datagram_receive_buffer, early: true, wide: .Some([]),
+        until, cids: [], heard: false, read: 0, first: .None, punch, mail_most: plan.transport.datagram_receive_buffer, early: true, wide: .Some([]),
     })
     let i = e.lines.len_linear() - 1
     e.lines[i].cids = e.lines[i].quic.local_scids()

@@ -63,7 +63,7 @@ With `ask_first` nobody gets a connection before your app says so. Every caller 
 
 One dial may knock several times, once for each of your addresses and once through the relay. It is enough to accept one.
 
-**Answer soon.** After 10 seconds biroh gives up a knock without a word to the caller, and biroh's own callers have given up by then too. That is too short to ask a person. Let the caller in and ask then, or refuse and call back later.
+**Answer soon.** After 10 seconds biroh gives up a knock without a word to the caller. That is too short to ask a person. Let the caller in and ask then, or refuse and call back later. A caller that was ignored or left unanswered knocks again after 10 seconds, because the door remembers an answer only that long.
 
 **When too many wait.** At most `max_waiting` callers wait, 1,024 unless you change it, and together they hold 16 MiB at most. When it is full, the oldest knock of whoever holds the most is refused to make room for somebody who holds less. If nobody holds more than the newcomer, the newcomer is refused. Callers through the relay are sure of half, and so are callers that come directly. Somebody whose address isn't proved pushes nobody out and has to prove it first. Up to 64 of those may wait, so keep `max_waiting` above 64.
 

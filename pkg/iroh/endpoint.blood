@@ -214,7 +214,7 @@ pub struct Config {
     /// How much of one connection may wait to be read, all streams together, at least 1,250,000 bytes. Without it as much as all
     /// streams may hold, so that those nobody reads never stop the others.
     pub max_unread: Option<u64> = .None
-    /// A connection on which nothing comes for so long is lost, 1,000 to 600,000 ms. The shorter of both sides' counts.
+    /// A connection on which nothing comes for so long is lost, 1,000 to 600,000 ms. The shorter of both sides' counts. Also limits how long a dial waits.
     pub idle_ms: u64 = 30_000
     /// When nothing came for so long we ask whether the peer is still there, less than `idle_ms`. 0: never, and a quiet connection
     /// ends. As often as iroh asks. Each time wakes the device: with a phone that runs on its battery, more is less. Connections with

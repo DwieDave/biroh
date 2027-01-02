@@ -22,6 +22,25 @@ priv fn end_connect(mut e: End, to: iroh.EndpointAddr, alpn: str, raw: u64, now:
     end_connect_with(mut e, to, iroh.Dial { alpns: [alpn.clone()] }, raw, now)?
 }
 
+/// When a way of dial `raw` is given up: its idle timeout, and at least `TRY_NS`. After a refusal, `TRY_NS`.
+fn End.dial_until(e: End, raw: u64, now: u64) -> u64 {
+    let ms = if e.plan(raw) is .Some(p) { if p.capped { 0 } else { p.transport.max_idle_timeout_ms } } else { e.transport.max_idle_timeout_ms }
+    now + std.num.max(ms * MILLI, TRY_NS)
+}
+
+/// Shortens the remaining ways of dial `raw` to `TRY_NS` from `now`, once one way was answered and refused.
+fn End.cap_dial(mut e: End, raw: u64, now: u64) {
+    if e.find(raw) is .Some(_) { return }
+    let cap = now + TRY_NS
+    for p in mut e.plans { if p.raw == raw { p.capped = true } }
+    for i in 0..e.lines.len_linear() {
+        if !e.lines[i].incoming && !e.lines[i].up && e.lines[i].raw == raw {
+            e.lines[i].until = std.num.min(e.lines[i].until, cap)
+        }
+    }
+    for d in mut e.dials { if d.raw == raw { d.until = std.num.min(d.until, cap) } }
+}
+
 /// Starts the ways to `to` that the dial `raw` does not have yet. Fails only with none begun.
 fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64) needs { bquic.native.Native, std.sys.Net, std.sys.Random } fails { iroh.Error } {
     for p in mut e.plans {
@@ -38,8 +57,9 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
         vias.push(via)
         fresh.push(via)
     }
+    let until = e.dial_until(raw, now)
     if e.early_dial(raw) is .Some(i) {
-        for via in fresh { if e.lines[i].via == 0 { e.lines[i].via = via } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS, beside: true }) } }
+        for via in fresh { if e.lines[i].via == 0 { e.lines[i].via = via } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until, beside: true }) } }
         return e.widen_early(i, to, now)?
     }
     let ways: Vec<Route> = []
@@ -53,7 +73,7 @@ fn End.add_ways(mut e: End, raw: u64, to: iroh.EndpointAddr, alpn: str, now: u64
     let behind = if vias.find_index({ v => e.is_linked(v) }) is .Some(k) { vias[k] } else { vias.get_cloned(0) ?? 0 }
     for i in 0..e.lines.len_linear() { if e.lines[i].raw == raw && e.lines[i].via == 0 { e.lines[i].via = behind } }
     if !ways.is_empty() { e.start(to.id, ways, behind, alpn, raw, now)? }
-    for via in fresh { if e.is_linked(via) { e.start(to.id, [.Relayed], via, alpn, raw, now)? } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until: now + TRY_NS }) } }
+    for via in fresh { if e.is_linked(via) { e.start(to.id, [.Relayed], via, alpn, raw, now)? } else { e.dials.push(Dial { raw, peer: to.id, alpn: alpn.clone(), via, until }) } }
 }
 
 priv fn keep_relays(mut had: Vec<str>, of: iroh.EndpointAddr) { for url in of.relays() { if had.len() < MAX_RELAYS && !had.contains(url) { had.push(url.clone()) } } }
@@ -157,14 +177,17 @@ priv fn End.dial(mut e: End, tls: bquic.ClientTlsCtx, peer: iroh.EndpointId, way
     // ticket and the others have none, unless there are more: nobody sees the same one twice.
     how.early_data = false
     how.resume = true
+    // As in iroh, an outgoing dial lasts for its idle timeout, not a fixed handshake limit.
+    how.handshake_timeout_ms = 0
     let ticket = if e.take_ticket(peer, alpns) is .Some(t) { t.secret } else { std.bytes.Bytes.new() }
     defer ticket.zeroize()
     let token = if e.take_token(peer, .Some(far)) is .Some(k) { k.token } else { std.bytes.Bytes.new() }
     let mail_most = how.datagram_receive_buffer
     let c = bquic.Connection.client_returning(tls, "", how, near, far, now, ticket, token) catch { q => fail of_quic(q) }
+    let until = e.dial_until(raw, now)
     e.lines.push_linear(Line {
         raw, quic: move c, peer: .Some(peer), route: way, via, near: made_up(0), incoming: false, proven: false, up: false, alpn: alpn.clone(),
-        until: now + TRY_NS, cids: [], heard: false, read: 0, first: .None, punch, mail_most,
+        until, cids: [], heard: false, read: 0, first: .None, punch, mail_most,
     })
     let i = e.lines.len_linear() - 1
     e.flush(i, now)

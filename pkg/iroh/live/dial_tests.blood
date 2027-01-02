@@ -743,3 +743,245 @@ test "a connection that goes from relay to relay gets around no pause, keeps fou
         assert said? == "fine"
     }
 }
+
+/// Steps both endpoints across `ms` of warped time in 500 ms hops (staying below QUIC's stop threshold)
+/// and returns the first event `want` takes.
+fn step_warped(a: iroh.Binding, b: iroh.Binding, ms: u64, want: |iroh.Binding, iroh.Event| -> bool) -> Option<iroh.Event>
+    needs { iroh.Endpoint, Warp } fails { iroh.Error }
+{
+    let step: u64 = 500
+    let done: u64 = 0
+    while done < ms {
+        let hop = std.num.min(step, ms - done)
+        Warp.skip_ms(hop)
+        done += hop
+        for _ in 0..8 {
+            for at in [a, b] {
+                if iroh.Endpoint.next(at, 0)? is .Some(event) { if want(at, event) { return .Some(event) } }
+            }
+        }
+    }
+    .None
+}
+
+test "a dial waits through twelve to twenty-seven seconds of silence and connects when the peer answers" {
+    provide { std.sys.Host, bquic.native.Native, Warped, Plug } { provide { WarpClock, CutNet } { provide { Live } {
+        for silent_ms in [12_000u64, 17_000, 22_000, 27_000] {
+            let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+            let to = iroh.Endpoint.address(b)?
+            Cable.cut(true)
+            let conn = iroh.Endpoint.connect(a, to, NET)?
+            assert step_warped(a, b, silent_ms, { at, e => at == a && (e is .Connected { .. } || e is .Closed { .. }) })? == .None
+            Cable.cut(false)
+            let up = step_warped(a, b, 15_000, { at, e => at == a && (e is .Connected { .. } || e is .Closed { .. }) })?
+            assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false, post_quantum: true })
+            let s = iroh.Endpoint.open(conn)?
+            say(s, "after silence")?
+            let theirs = step_warped(a, b, 2_000, { at, e => at == b && e is .Opened { .. } })?
+            let .Some(.Opened { stream: peer_s }) = theirs else { assert false }
+            assert hear(a, b, peer_s, 13, 2_000)? == "after silence"
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+        }
+    } } }
+}
+
+test "a silent dial follows idle_ms and can still be closed early" {
+    provide { std.sys.Host, bquic.native.Native, Warped, Plug } { provide { WarpClock, CutNet } { provide { Live } {
+        let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
+        let to = iroh.Endpoint.address(b)?
+        Cable.cut(true)
+        // Custom idle_ms of 4 s ends the silent dial after 4 s, not 10 s or 30 s.
+        let short = iroh.Endpoint.connect_with(a, to, iroh.Dial { alpns: [NET.clone()], settings: .Some(iroh.LineSettings { idle_ms: 4_000, keep_alive_ms: 1_000 }) })?
+        assert step_warped(a, b, 3_500, { at, e => at == a && e.is_of(short) })? == .None
+        assert step_warped(a, b, 2_000, { at, e => at == a && e.is_of(short) })? is .Some(.Closed { conn, why: .Lost { .. } }) && conn == short
+        // Default 30 s dial can be closed early at 1 s, and another ends at 30 s.
+        let early = iroh.Endpoint.connect(a, to, NET)?
+        let full = iroh.Endpoint.connect(a, to, NET)?
+        assert step_warped(a, b, 1_000, { at, e => at == a && (e.is_of(early) || e.is_of(full)) })? == .None
+        iroh.Endpoint.close_conn(early, 0, "")?
+        assert (try iroh.Endpoint.close_conn(early, 0, "")) == .Err(.NotOpen)
+        assert step_warped(a, b, 27_000, { at, e => at == a && e.is_of(full) })? == .None
+        assert step_warped(a, b, 5_000, { at, e => at == a && e.is_of(full) })? is .Some(.Closed { conn, why: .Lost { .. } }) && conn == full
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+priv fn incoming_stalls(mut e: End) -> bool needs { std.sys.Host, bquic.native.Native } fails { bquic.Error, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    let far = std.sys.SocketAddr.localhost(7001)
+    let first = hello_from(tls, far, now)?
+    let count: u64 = 1
+    let near = e.socks.view_linear()[0].near
+    for p in first { e.receive(p.view_of(), .None, 0, near, far, mut count, now) }
+    let accepted = e.lines.len_linear() == 1 && e.lines.view_linear()[0].incoming && !e.lines.view_linear()[0].up
+    // Step in 500 ms hops without any further client packets.
+    let t = now
+    let alive_at_9 = false
+    let gone_at_10 = false
+    for step in 1..22u64 {
+        t += 500 * MILLI
+        e.tend(mut poller, mut count, t)
+        if step == 19 { alive_at_9 = e.lines.len_linear() == 1 }
+        if step == 21 { gone_at_10 = e.lines.is_empty_linear() }
+    }
+    accepted && alive_at_9 && gone_at_10
+}
+
+test "an incoming handshake that stalls still ends after ten seconds" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let key = iroh.SecretKey.from_bytes([0x77u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let ok: Option<bool> = try incoming_stalls(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert ok == .Some(true)
+    }
+}
+
+test "a host that sends Initial PINGs cannot keep a dial open past idle_ms" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let port = std.sys.Net.local_port(fd)?
+        let a = on_udp(0x33)?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), direct: [std.sys.SocketAddr.localhost(port)] }, NET)?
+        let peer: Option<(std.sys.SocketAddr, bquic.wire.ConnectionId, bquic.wire.ConnectionId)> = .None
+        let pn: u64 = 0
+        let closed_at: Option<u64> = .None
+        let buf = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        for step in 0..70u64 {
+            let ms = step * 500
+            if step > 0 { Warp.skip_ms(500) }
+            for _ in 0..8 {
+                if iroh.Endpoint.next(a, 0)? is .Some(.Closed { conn: c, why: .Lost { .. } }) && c == conn && closed_at == .None { closed_at = .Some(ms) }
+                buf.clear()
+                if (try std.sys.Net.recv_from(fd, mut buf, 65_536)) is .Ok(info) {
+                    if (try bquic.wire.parse_packet_header(buf.view_of(), bquic.CID_LEN)) is .Ok(head) && head.kind is .Initial {
+                        if peer == .None { peer = .Some((info.addr, head.dcid, head.scid)) }
+                    }
+                }
+            }
+            if ms > 0 && ms % 5_000 == 0 && peer is .Some((from, dcid, scid)) {
+                out.clear()
+                let k = bquic.wire.Keys.initial(dcid, false)
+                let _ = bquic.wire.put_long_header(mut out, .Initial, scid, dcid, b"", pn, 1)
+                k.seal(0, pn, 1, 0, [0x01u8], b"", b"", mut out)
+                k.wipe()
+                pn += 1
+                let _ = try std.sys.Net.send_to(fd, from, out.view_of())
+            }
+            if closed_at.is_some() { break }
+        }
+        assert pn >= 5
+        assert closed_at is .Some(ms) && ms >= 29_500 && ms <= 31_500
+        iroh.Endpoint.close(a)?
+    } } }
+}
+
+test "a dial with a short idle_ms still gives its relay link ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let down = "http://127.0.0.1:1"
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: down.clone() }), idle_ms: 2_000, keep_alive_ms: 500 })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(down) }, NET)?
+        assert step_warped(a, a, 9_000, { _, e => e.is_of(conn) })? == .None
+        assert step_warped(a, a, 2_000, { _, e => e.is_of(conn) })? is .Some(.Closed { conn: c, why: .Lost { .. } }) && c == conn
+        iroh.Endpoint.close(a)?
+    } } }
+}
+
+test "a dial whose relay never comes up waits for idle_ms" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let down = "http://127.0.0.1:1"
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: down.clone() }) })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id: id_of(0x77), relay: .Some(down) }, NET)?
+        assert step_warped(a, a, 28_000, { _, e => e.is_of(conn) })? == .None
+        assert step_warped(a, a, 4_000, { _, e => e.is_of(conn) })? is .Some(.Closed { conn: c, why: .Lost { .. } }) && c == conn
+        iroh.Endpoint.close(a)?
+    } } }
+}
+
+test "a dial refused at one address while another is silent ends after ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let a = on_udp(0x33)?
+        let b = bind_as(0x77, iroh.Config { alpns: ["other/1"], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [iroh.Endpoint.address(b)?.direct[0], quiet_port()?] }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert step_warped(a, b, 9_000, { at, e => at == a && e.is_of(conn) })? == .None
+        assert step_warped(a, b, 2_500, { at, e => at == a && e.is_of(conn) })? is .Some(.Closed { conn: c, .. }) && c == conn
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "a dial that meets a wrong key at one address while another is silent ends after ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let (a, other) = (on_udp(0x33)?, on_udp(0x19)?)
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [iroh.Endpoint.address(other)?.direct[0], quiet_port()?] }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert step_warped(a, other, 9_000, { at, e => at == a && e.is_of(conn) })? == .None
+        assert step_warped(a, other, 2_500, { at, e => at == a && e.is_of(conn) })? is .Some(.Closed { conn: c, .. }) && c == conn
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(other)?
+    } } }
+}
+
+test "a relay way that starts after a refusal ends after ten seconds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.native.Native, Warped, Admission.Listed([id_of(0x33), id_of(0x77)], .None) } { provide { WarpClock } { provide { Live } {
+        let relay = RelayServer.bind(plain())?
+        defer relay.close()
+        let url = url_of(relay)
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], relay: .Some(iroh.Relay { url: url.clone() }), listen: [std.sys.SocketAddr.localhost(0)] })?
+        let b = bind_as(0x77, iroh.Config { alpns: ["other/1"], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let to = iroh.EndpointAddr { id: id_of(0x77), relay: .Some(url), direct: iroh.Endpoint.address(b)?.direct }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        // Direct address refuses while the relay link has not come up yet.
+        assert step_warped(a, b, 500, { at, e => at == a && e.is_of(conn) })? == .None
+        // Now the relay comes up and `start_by` begins the relayed way.
+        let linked = false
+        for _ in 0..400 {
+            relay.step(0)?
+            if iroh.Endpoint.next(a, 1)? is .Some(.Address(x)) && x.relay != .None {
+                linked = true
+                break
+            }
+            let _ = iroh.Endpoint.next(b, 0)?
+        }
+        assert linked
+        let closed: Option<u64> = .None
+        for step in 1..30u64 {
+            Warp.skip_ms(500)
+            for _ in 0..8 {
+                relay.step(0)?
+                if iroh.Endpoint.next(a, 0)? is .Some(.Closed { conn: c, .. }) && c == conn && closed == .None { closed = .Some(step * 500) }
+                let _ = iroh.Endpoint.next(b, 0)?
+            }
+            if closed.is_some() { break }
+        }
+        assert closed is .Some(ms) && ms >= 9_000 && ms <= 12_000
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
+
+test "an address added after a refusal ends after ten seconds" {
+    provide { std.sys.Host, bquic.native.Native, Warped } { provide { WarpClock } { provide { Live } {
+        let a = on_udp(0x33)?
+        let b = bind_as(0x77, iroh.Config { alpns: ["other/1"], listen: [std.sys.SocketAddr.localhost(0)] })?
+        let to = iroh.EndpointAddr { id: id_of(0x77), direct: [iroh.Endpoint.address(b)?.direct[0], quiet_port()?] }
+        let conn = iroh.Endpoint.connect(a, to, NET)?
+        assert step_warped(a, b, 1_000, { at, e => at == a && e.is_of(conn) })? == .None
+        iroh.Endpoint.add_address(conn, iroh.EndpointAddr { id: id_of(0x77), direct: [quiet_port()?] })?
+        assert step_warped(a, b, 9_000, { at, e => at == a && e.is_of(conn) })? == .None
+        assert step_warped(a, b, 2_500, { at, e => at == a && e.is_of(conn) })? is .Some(.Closed { conn: c, .. }) && c == conn
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}
