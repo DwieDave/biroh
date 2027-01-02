@@ -552,7 +552,8 @@ priv fn Link.receive(mut l: Link, key: iroh.SecretKey, now: u64, mut notes: Vec<
             http.WsError.BadUpgrade { status, .. } => {
                 // What relays answer to a version they do not know.
                 l.older = l.is_old && l.version > 1 && (status == 400 || status == 426)
-                fail Broken { why: "the relay refused the connection (HTTP $status)" }
+                // Never by ourselves: whoever can answer in the relay's place could have us sign a login that counts at every relay that takes the older ones.
+                fail Broken { why: "the relay refused the connection (HTTP $status)${if status == 426 && !l.is_old { ": it does not speak version 3 of the relay protocol, and Relay.is_old allows older ones" } else { "" }}" }
             },
             e => fail Broken { why: std.text.show(e) },
         }
