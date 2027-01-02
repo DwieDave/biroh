@@ -357,3 +357,304 @@ test "a turn takes in 256 packets at most, however many lie there, and loses non
         assert r == .Some(([0, 1, 1, 1, 1], false))
     }
 }
+
+/// Fills the unproven slots for `127.0.0.1` so the next caller from that host receives a Retry packet.
+priv fn fill_unproven_local(mut e: End, tls: bquic.ClientTlsCtx, near: std.sys.SocketAddr, mut count: u64, now: u64) needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error } {
+    let packet = std.bytes.Bytes.new()
+    for k in 0..MAX_OF_ONE {
+        let other = std.sys.SocketAddr.localhost(6200 + k.to_u16())
+        let s = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), other, near, now)?
+        defer s.destroy()
+        packet.clear()
+        let _ = s.write_packet(mut packet, now)?
+        End.receive(mut e, packet.view_of(), .None, 0, near, other, mut count, now)
+    }
+    let _ = Quiet.all_sent()
+}
+
+/// Drives a client and server `End` over `QuietNet` until the client finishes its handshake or closes.
+priv fn drive_quiet(mut e: End, mut c: bquic.Connection, near: std.sys.SocketAddr, far: std.sys.SocketAddr, mut count: u64, start: u64) -> bool
+    needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error }
+{
+    let (packet, now) = (std.bytes.Bytes.new(), start)
+    for _ in 0..32u64 {
+        let moved = false
+        loop {
+            packet.clear()
+            if c.write_packet(mut packet, now)? == 0 { break }
+            moved = true
+            End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now)
+        }
+        for i in 0..e.lines.len_linear() { if e.lines[i].begins { e.after(i, .None, now) } }
+        for reply in Quiet.all_sent() {
+            moved = true
+            c.read_packet(reply.view_of(), far, near, now)?
+        }
+        while c.next_event() is .Some(ev) { if ev is .HandshakeCompleted { return true } }
+        if c.is_closed() || c.is_draining() { return false }
+        if !moved { return false }
+        now += MILLI
+    }
+    false
+}
+
+/// Sends a client through a Retry, then delivers its retried Initial after `wait_ns` from `deliver_from`.
+/// Returns (lines created on the server, close code heard by the client).
+priv fn stale_retry_check(mut e: End, wait_ns: u64, from_other_port: bool) -> (u64, Option<u64>)
+    needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error, std.sys.IoError }
+{
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let (near, far, now) = (e.socks.view_linear()[0].near, std.sys.SocketAddr.localhost(6100), std.sys.Clock.now())
+    let (count, packet): (u64, std.bytes.Bytes) = (0, std.bytes.Bytes.new())
+    fill_unproven_local(mut e, tls, near, mut count, now)?
+    let how = transport(iroh.Config { alpns: [] })
+    how.handshake_timeout_ms = 0
+    let c = bquic.Connection.client_with_tls(tls, "", how, far, near, now)?
+    defer c.destroy()
+    let _ = c.write_packet(mut packet, now)?
+    End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now)
+    let sent = Quiet.all_sent()
+    assert sent.len() == 1
+    let retry_head = bquic.wire.parse_packet_header(sent[0].view_of(), CID_LEN) catch { _ => fail bquic.Error.ProtocolError { detail: "bad retry" } }
+    assert retry_head.kind is .Retry
+    c.read_packet(sent[0].view_of(), far, near, now + MILLI)?
+    packet.clear()
+    assert c.write_packet(mut packet, now + 2 * MILLI)? > 0
+    // Clear the unproven lines so the server would accept a fresh Initial without Retry if it fell through.
+    let later = now + wait_ns
+    if wait_ns >= TRY_NS {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        e.tend(mut poller, mut count, later)
+    } else {
+        while !e.lines.is_empty_linear() { e.drop_line(0, .None) }
+    }
+    let _ = Quiet.all_sent()
+    assert e.lines.len_linear() == 0
+    let deliver_from = if from_other_port { std.sys.SocketAddr.localhost(6101) } else { far }
+    End.receive(mut e, packet.view_of(), .None, 0, near, deliver_from, mut count, later)
+    let lines = e.lines.len_linear()
+    if lines > 0 { e.after(0, .None, later) }
+    for reply in Quiet.all_sent() { c.read_packet(reply.view_of(), far, near, later + MILLI)? }
+    let code: Option<u64> = match c.close_info() {
+        .Some(info) => if !info.is_application { .Some(info.code) } else { .None },
+        .None => .None,
+    }
+    (lines, code)
+}
+
+test "a token of a Retry is good for 15 s, then refused, and one for another address gets no answer" {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
+        for (wait_ns, wrong_port, lines, heard) in [(14 * SECOND, false, 1u64, Option<u64>.None), (16 * SECOND, false, 0, .Some(bquic.INVALID_TOKEN)), (MILLI, true, 0, .None)] {
+            let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+            defer key.wipe()
+            let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+            let r: Option<(u64, Option<u64>)> = try stale_retry_check(mut e, wait_ns, wrong_port)
+            end_close(move e, std.sys.Clock.now())
+            assert r == .Some((lines, heard))
+        }
+    } }
+}
+
+/// A valid Retry token completes a handshake while unproven slots are full, and an unknown token is treated as unproven.
+priv fn retry_and_unknown_tokens(mut e: End) -> (bool, bool, bool)
+    needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error }
+{
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let (near, now) = (e.socks.view_linear()[0].near, std.sys.Clock.now())
+    let count: u64 = 0
+    // Unknown token when server has unproven room: completes directly.
+    let foreign = bquic.address_token(bquic.TokenRules { secret: [9; 32] }, std.sys.SocketAddr.localhost(6110), 1_600_000_000_000_000_000 + now)?
+    let c1 = bquic.Connection.client_returning(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6110), near, now, b"", foreign.view_of())?
+    defer c1.destroy()
+    let foreign_with_room = drive_quiet(mut e, mut c1, near, std.sys.SocketAddr.localhost(6110), mut count, now)?
+    // Fill unproven slots; a caller without a token gets a Retry and succeeds with its valid Retry token.
+    fill_unproven_local(mut e, tls, near, mut count, now + 100 * MILLI)?
+    let c2 = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6111), near, now + 100 * MILLI)?
+    defer c2.destroy()
+    let valid_retry = drive_quiet(mut e, mut c2, near, std.sys.SocketAddr.localhost(6111), mut count, now + 100 * MILLI)?
+    // Unknown token while unproven slots are full: gets a Retry, answers it, and succeeds.
+    let c3 = bquic.Connection.client_returning(tls, "", transport(iroh.Config { alpns: [] }), std.sys.SocketAddr.localhost(6112), near, now + 200 * MILLI, b"", foreign.view_of())?
+    defer c3.destroy()
+    let foreign_when_full = drive_quiet(mut e, mut c3, near, std.sys.SocketAddr.localhost(6112), mut count, now + 200 * MILLI)?
+    (foreign_with_room, valid_retry, foreign_when_full)
+}
+
+test "a valid Retry token and an unknown token from elsewhere both complete their handshakes" {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let r: Option<(bool, bool, bool)> = try retry_and_unknown_tokens(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((true, true, true))
+    } }
+}
+
+/// A caller answers a Retry while its host has all places for those that proved their address, and again once one is free. How many more
+/// lines there are after each, and how many answers the first got.
+priv fn comes_back_to_no_place(mut e: End) -> (u64, u64, u64) needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let (near, far, now) = (e.socks.view_linear()[0].near, std.sys.SocketAddr.localhost(6100), std.sys.Clock.now())
+    let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+    defer c.destroy()
+    let (first, retry) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let _ = c.write_packet(mut first, now)?
+    let _ = bquic.write_retry(e.door.rules.secret, first.view_of(), far, YEAR_2020 + now, mut retry)?
+    c.read_packet(retry.view_of(), far, near, now + MILLI)?
+    let again = std.bytes.Bytes.new()
+    let _ = c.write_packet(mut again, now + 2 * MILLI)?
+    let port: u16 = 7000
+    while End.has_room(e, .None, far, true) {
+        port += 1
+        let other = std.sys.SocketAddr.localhost(port)
+        let hello = hello_from(tls, other, now)?[0].clone()
+        let head = bquic.wire.parse_packet_header(hello, CID_LEN) catch { _ => fail bquic.Error.ProtocolError { detail: "" } }
+        End.accept(mut e, bquic.Connection.server_with_tls(e.tls, hello, e.transport, near, other, now)?, head.dcid, .None, 0, near, other, true, port.to_u64(), now)
+    }
+    let (full, _) = (e.lines.len_linear(), Quiet.all_sent())
+    hear_from(mut e, [again.clone()], .None, far, now + 3 * MILLI)
+    let (more, answers) = (e.lines.len_linear() - full, Quiet.all_sent().len())
+    e.drop_line(0, .None)
+    hear_from(mut e, [again.clone()], .None, far, now + 4 * MILLI)
+    (more, answers, e.lines.len_linear() + 1 - full)
+}
+
+test "who answers a Retry while its host has no place left starts no handshake until there is one" {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
+        let e = end_with(calling())?
+        let r: Option<(u64, u64, u64)> = try comes_back_to_no_place(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some((0, 0, 1))
+    } }
+}
+
+/// Counts the first packets with a token that it loses.
+priv shareable service Loss { fn loses(packet: [u8]) -> bool; fn lost() -> u64; }
+
+priv fn drop_count(move n: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex<u64>(move n) }
+
+/// Two: as many as a first message takes.
+priv layer Loss.OfTwo: Loss {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer drop_count(move n)
+    fn loses(packet: [u8]) -> bool {
+        let .Ok(head) = try bquic.wire.parse_packet_header(packet, CID_LEN) else { return false }
+        if !(head.kind is .Initial) || head.token_len == 0 { return false }
+        std.sync.Shared.with_mutex(n) { mut k =>
+            if k < 2 { k += 1; true } else { false }
+        }
+    }
+    fn lost() -> u64 { std.sync.Shared.with_mutex(n) { mut k => k } }
+}
+
+/// What `Loss` says is lost on its way to IPv4, or to IPv6.
+priv layer LossyNet(v4: bool): std.sys.Net needs { std.sys.Net, Loss } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if (addr.ip() is .V4(_)) == v4 && Loss.loses(bytes) { bytes.len() } else { std.sys.Net.send_to(fd, addr, bytes)? }
+    }
+    ..
+}
+
+/// Takes all places for strangers on this machine at address `far` of `b`.
+priv fn take_places(b: iroh.Binding, far: std.sys.SocketAddr) needs { std.sys.Host, bquic.native.Native, iroh.Endpoint } fails { iroh.Error, bquic.Error, std.sys.IoError } {
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), iroh.Endpoint.address(b)?.id.to_bytes())?
+    defer tls.close()
+    let near = if far.ip() is .V4(_) { std.sys.SocketAddr.localhost(0) } else { std.sys.SocketAddr.localhost_v6(0) }
+    let fd = std.sys.bind_udp(near)?
+    defer std.sys.Net.close_quiet(move fd)
+    for _ in 0..2 * MAX_OF_ONE {
+        for p in hello_from(tls, near, std.sys.Clock.now())? { let _ = std.sys.Net.send_to(fd, far, p.view_of())? }
+        let _ = iroh.Endpoint.next(b, 2)?
+    }
+}
+
+test "an early dial to two addresses outlives a Retry, whichever of them its answer does not reach" {
+    for v4 in [true, false] {
+        provide { std.sys.Host, bquic.native.Native, Loss.OfTwo } { provide { LossyNet(v4) } { provide { Live } {
+            let config = both_families(false)?
+            config.take_early = true
+            let (a, b) = (bind_as(0x33, both_families(false)?)?, bind_as(0x77, config)?)
+            let to = iroh.Endpoint.address(b)?
+            be_known(a, b, to)?
+            for far in to.direct { take_places(b, far)? }
+            let _ = iroh.Endpoint.connect_with(a, to, at_once())?
+            let all = told(a, b, 5_000, "a> connected $NET")?
+            assert Loss.lost() == 2 && all.contains("a> connected $NET")
+            iroh.Endpoint.close(a)?
+            iroh.Endpoint.close(b)?
+        } } }
+    }
+}
+
+/// One host calls without answering a Retry, and then answering it, and says no more. How many places it has of each kind, and whether
+/// another host still gets a connection.
+priv fn proven_flood_from_one_host(mut e: End) -> (u64, u64, bool)
+    needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error, std.Malformed }
+{
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let (near, now) = (e.socks.view_linear()[0].near, std.sys.Clock.now())
+    let (count, packet): (u64, std.bytes.Bytes) = (0, std.bytes.Bytes.new())
+    fill_unproven_local(mut e, tls, near, mut count, now)?
+    let unproven = e.lines.len_linear()
+    for k in 0..96u64 {
+        let far = std.sys.SocketAddr.localhost(7000 + k.to_u16())
+        let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+        defer c.destroy()
+        packet.clear()
+        let _ = c.write_packet(mut packet, now)?
+        End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now)
+        let replies = Quiet.all_sent()
+        if replies.is_empty() { continue }
+        c.read_packet(replies[0].view_of(), far, near, now + MILLI)?
+        packet.clear()
+        if c.write_packet(mut packet, now + 2 * MILLI)? > 0 {
+            End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now + 2 * MILLI)
+        }
+        let _ = Quiet.all_sent()
+    }
+    let proven: u64 = 0
+    for l in e.lines.view_linear() { if l.incoming && !l.up && l.proven { proven += 1 } }
+    // Another host still has room and completes its handshake.
+    let other = std.sys.SocketAddr.parse("192.0.2.1:7000")?
+    assert End.has_room(e, .None, other, false) && End.has_room(e, .None, other, true)
+    let guest = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), other, near, now + 10 * MILLI)?
+    defer guest.destroy()
+    let reached = drive_quiet(mut e, mut guest, near, other, mut count, now + 10 * MILLI)?
+    (unproven, proven, reached)
+}
+
+test "a flood from one address, even answering Retries, cannot fill the server or keep another host out" {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let r: Option<(u64, u64, bool)> = try proven_flood_from_one_host(mut e)
+        end_close(move e, std.sys.Clock.now())
+        // As numbers, so that a limit that changes is seen here.
+        assert r == .Some((16, 64, true))
+    } }
+}
+
+/// How many places one endpoint on the relay gets with 80 first packets.
+priv fn places_on_relay(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for _ in 0..80 { hear_from(mut e, [hello_from(tls, made_up(1), now)?[0].clone()], .Some(id_of(1)), made_up(1), now) }
+    e.lines.len_linear()
+}
+
+test "one endpoint on the relay has 16 places" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(calling())?
+        let r: Option<u64> = try places_on_relay(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some(16)
+    }
+}
