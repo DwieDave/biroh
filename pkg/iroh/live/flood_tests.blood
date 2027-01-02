@@ -590,3 +590,71 @@ test "an early dial to two addresses outlives a Retry, whichever of them its ans
         } } }
     }
 }
+
+/// One host calls without answering a Retry, and then answering it, and says no more. How many places it has of each kind, and whether
+/// another host still gets a connection.
+priv fn proven_flood_from_one_host(mut e: End) -> (u64, u64, bool)
+    needs { std.sys.Host, bquic.native.Native, Quiet } fails { bquic.Error, std.Malformed }
+{
+    let tls = bquic.ClientTlsCtx.with_raw_key(raw_config([5u8; 32], [NET.clone()]), e.key.id().to_bytes())?
+    defer tls.close()
+    let (near, now) = (e.socks.view_linear()[0].near, std.sys.Clock.now())
+    let (count, packet): (u64, std.bytes.Bytes) = (0, std.bytes.Bytes.new())
+    fill_unproven_local(mut e, tls, near, mut count, now)?
+    let unproven = e.lines.len_linear()
+    for k in 0..96u64 {
+        let far = std.sys.SocketAddr.localhost(7000 + k.to_u16())
+        let c = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), far, near, now)?
+        defer c.destroy()
+        packet.clear()
+        let _ = c.write_packet(mut packet, now)?
+        End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now)
+        let replies = Quiet.all_sent()
+        if replies.is_empty() { continue }
+        c.read_packet(replies[0].view_of(), far, near, now + MILLI)?
+        packet.clear()
+        if c.write_packet(mut packet, now + 2 * MILLI)? > 0 {
+            End.receive(mut e, packet.view_of(), .None, 0, near, far, mut count, now + 2 * MILLI)
+        }
+        let _ = Quiet.all_sent()
+    }
+    let proven: u64 = 0
+    for l in e.lines.view_linear() { if l.incoming && !l.up && l.proven { proven += 1 } }
+    // Another host still has room and completes its handshake.
+    let other = std.sys.SocketAddr.parse("192.0.2.1:7000")?
+    assert End.has_room(e, .None, other, false) && End.has_room(e, .None, other, true)
+    let guest = bquic.Connection.client_with_tls(tls, "", transport(iroh.Config { alpns: [] }), other, near, now + 10 * MILLI)?
+    defer guest.destroy()
+    let reached = drive_quiet(mut e, mut guest, near, other, mut count, now + 10 * MILLI)?
+    (unproven, proven, reached)
+}
+
+test "a flood from one address, even answering Retries, cannot fill the server or keep another host out" {
+    provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
+        let key = iroh.SecretKey.from_bytes([0x33u8; 32])
+        defer key.wipe()
+        let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
+        let r: Option<(u64, u64, bool)> = try proven_flood_from_one_host(mut e)
+        end_close(move e, std.sys.Clock.now())
+        // As numbers, so that a limit that changes is seen here.
+        assert r == .Some((16, 64, true))
+    } }
+}
+
+/// How many places one endpoint on the relay gets with 80 first packets.
+priv fn places_on_relay(mut e: End) -> u64 needs { std.sys.Host, bquic.native.Native } fails { bquic.Error } {
+    let tls = caller_tls(e)?
+    defer tls.close()
+    let now = std.sys.Clock.now()
+    for _ in 0..80 { hear_from(mut e, [hello_from(tls, made_up(1), now)?[0].clone()], .Some(id_of(1)), made_up(1), now) }
+    e.lines.len_linear()
+}
+
+test "one endpoint on the relay has 16 places" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(calling())?
+        let r: Option<u64> = try places_on_relay(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some(16)
+    }
+}

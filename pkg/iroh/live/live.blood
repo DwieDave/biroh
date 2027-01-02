@@ -15,6 +15,8 @@ priv const MAX_HALF: u64 = 256
 priv const MAX_UNPROVEN: u64 = 64
 /// And those of one host, or of one endpoint on the relay.
 const MAX_OF_ONE: u64 = 16
+/// But those of one host that proved its address, counted apart: many callers may share one.
+const MAX_PROVEN_OF_ONE: u64 = 64
 /// Who had no packet for so long gives back the room for them. Not sooner: it is made anew, all of its half a megabyte,
 /// before the next packet comes in or goes out, and a key would wait for that.
 const QUIET_ROOM_NS: u64 = 5_000_000_000
@@ -780,7 +782,7 @@ fn End.has_room(e: End, from: Option<iroh.EndpointId>, far: std.sys.SocketAddr, 
         alike += 1
         if if from == .None { l.route is .Direct(at) && is_one_host(at, far) } else { l.route == .Relayed && l.peer == from } { same += 1 }
     }
-    open < MAX_LINES && same < MAX_OF_ONE && (proven || (half < MAX_HALF && alike < MAX_UNPROVEN))
+    open < MAX_LINES && same < (if proven && from == .None { MAX_PROVEN_OF_ONE } else { MAX_OF_ONE }) && (proven || (half < MAX_HALF && alike < MAX_UNPROVEN))
 }
 
 /// Has whoever waits longest go when all places for handshakes are taken, on the relay or directly.
