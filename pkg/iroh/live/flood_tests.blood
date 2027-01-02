@@ -444,15 +444,15 @@ priv fn stale_retry_check(mut e: End, wait_ns: u64, from_other_port: bool) -> (u
     (lines, code)
 }
 
-test "a token of a Retry that is too old is refused, one for another address gets no answer, and neither starts a handshake" {
+test "a token of a Retry is good for 15 s, then refused, and one for another address gets no answer" {
     provide { std.sys.Host, bquic.native.Native, Quiet.Kept } { provide { QuietNet } {
-        for (wait_ns, wrong_port, heard) in [(20 * SECOND, false, Option<u64>.Some(bquic.INVALID_TOKEN)), (MILLI, true, .None)] {
+        for (wait_ns, wrong_port, lines, heard) in [(14 * SECOND, false, 1u64, Option<u64>.None), (16 * SECOND, false, 0, .Some(bquic.INVALID_TOKEN)), (MILLI, true, 0, .None)] {
             let key = iroh.SecretKey.from_bytes([0x33u8; 32])
             defer key.wipe()
             let e = end_bind(key, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)] }, 1)?
             let r: Option<(u64, Option<u64>)> = try stale_retry_check(mut e, wait_ns, wrong_port)
             end_close(move e, std.sys.Clock.now())
-            assert r == .Some((0, heard))
+            assert r == .Some((lines, heard))
         }
     } }
 }
