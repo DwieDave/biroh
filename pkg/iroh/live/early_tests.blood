@@ -345,3 +345,31 @@ test "an external address says where, whole" {
         assert (try config.check()) is .Err(.Invalid { .. })
     }
 }
+
+test "an early dial waits through twelve seconds of silence and connects when the peer answers" {
+    provide { std.sys.Host, bquic.native.Native, Warped, Plug } { provide { WarpClock, CutNet } { provide { Live } {
+        let (a, b) = (taking(0x33, false)?, taking(0x77, true)?)
+        let to = iroh.Endpoint.address(b)?
+        be_known(a, b, to)?
+        Cable.cut(true)
+        let conn = iroh.Endpoint.connect_with(a, to, at_once())?
+        let stream = iroh.Endpoint.open(conn)?
+        say(stream, "early")?
+        assert step_warped(a, b, 12_000, { at, e => at == a && (e is .Connected { .. } || e is .Closed { .. }) })? == .None
+        Cable.cut(false)
+        let up = step_warped(a, b, 15_000, { at, e => at == a && (e is .Connected { .. } || e is .Closed { .. }) })?
+        assert up == .Some(.Connected { conn, peer: id_of(0x77), alpn: NET.clone(), incoming: false, post_quantum: true })
+        let theirs: Option<iroh.Stream> = .None
+        for _ in 0..200 {
+            if iroh.Endpoint.next(b, 5)? is .Some(.Opened { stream: s }) {
+                theirs = .Some(s)
+                break
+            }
+            let _ = iroh.Endpoint.next(a, 5)?
+        }
+        let .Some(s) = theirs else { fail std.NotFound {} }
+        assert hear(a, b, s, 5, 5_000)? == "early"
+        iroh.Endpoint.close(a)?
+        iroh.Endpoint.close(b)?
+    } } }
+}

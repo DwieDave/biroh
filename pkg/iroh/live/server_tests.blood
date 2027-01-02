@@ -8,6 +8,7 @@ priv const TEST_CA_SHA256: str = "f5c8b7ac5c3210689629ff75ae6e9397cf9a675b282bb5
 /// Lets a test move the clock on.
 priv shareable service Warp {
     fn skip(seconds: u64);
+    fn skip_ms(ms: u64);
     fn by() -> u64;
 }
 
@@ -17,6 +18,7 @@ priv layer Warped: Warp {
     let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer unwarp(move state)
     fn skip(seconds: u64) { std.sync.Shared.with_mutex(state) { mut s => s += seconds * SECOND } }
+    fn skip_ms(ms: u64) { std.sync.Shared.with_mutex(state) { mut s => s += ms * MILLI } }
     fn by() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s } }
 }
 

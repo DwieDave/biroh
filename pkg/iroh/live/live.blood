@@ -4,7 +4,7 @@
 /// for a direct path and moves there, and moves back when that dies (`direct.blood`).
 namespace iroh.live
 
-/// How long a handshake may take, as long as QUIC itself waits.
+/// How long an incoming handshake, a knock or a lookup may take.
 priv const TRY_NS: u64 = 10 * SECOND
 /// Connections others may have open to us at once.
 priv const MAX_LINES: u64 = 1024
@@ -847,7 +847,9 @@ fn End.after(mut e: End, i: u64, broken: Option<str>, now: u64) needs { bquic.na
         let n = e.lines[i].quic.close(0, "", mut packet, now) ?? 0
         if n > 0 { let _ = e.send(i, packet.view_of()) }
     }
+    let (raw, cap) = (e.lines[i].raw, !e.lines[i].incoming && !e.lines[i].up && why != .Lost { why: "timed out" })
     e.drop_line(i, .Some(why))
+    if cap { e.cap_dial(raw, now) }
 }
 
 /// Tells the app to look at a stream, once until it hears of it. `next` hands out one event a round, and a stream that never ends
