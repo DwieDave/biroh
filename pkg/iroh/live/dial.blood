@@ -13,6 +13,8 @@ struct Dial { raw: u64, peer: iroh.EndpointId, alpn: str, via: u64, until: u64, 
 priv const MAX_WAYS: u64 = 16
 /// Nor more of its relays.
 priv const MAX_RELAYS: u64 = 4
+/// How a way ends on which nobody answered.
+priv const TIMED_OUT: iroh.Close = .Lost { why: "timed out" }
 /// How long the link to a peer's relay stays when no connection needs it, as in iroh.
 priv const KEEP_NS: u64 = 60 * SECOND
 
@@ -206,11 +208,24 @@ fn End.has_way(e: End, raw: u64) -> bool { e.lines.view_linear().any({ l => l.ra
 /// Whether the dial `raw` is not over: it has a way, or somebody may still name one.
 fn End.is_trying(e: End, raw: u64) -> bool { e.has_way(raw) || e.seeks.any({ s => s.raw == raw }) }
 
+/// A way of the dial `raw` was refused, and others go on. Should they all end in silence, the app hears of this, too: somebody was there.
+fn End.keep_refusal(mut e: End, raw: u64, route: Route, why: iroh.Close) {
+    let said = iroh.tidy(match why { .Lost { why: w } => w.clone(), .NoProtocol => "no such protocol", .ByPeer { reason, .. } => reason.clone() })
+    // A silence, or a goodbye without a word, does not take the place of what was said before.
+    if why == TIMED_OUT || said == "" { return }
+    for p in mut e.plans { if p.raw == raw { p.refused = match route { .Direct(at) => "at ${at.text()}: $said", .Relayed => "through the relay: $said" } } }
+}
+
+/// `why`, which is no word of anybody's, and after it where the dial `raw` was refused. Whoever did that has not proved that it is the peer.
+fn End.with_refusal(e: End, raw: u64, why: str) -> str {
+    if e.plans.find_index({ p => p.raw == raw && p.refused != "" }) is .Some(k) { "$why (${e.plans[k].refused})" } else { why.clone() }
+}
+
 /// Tells the app that nothing came of the dial `raw`, unless something still may.
 fn End.lose_dial(mut e: End, raw: u64, why: str) {
     if e.is_trying(raw) { return }
     e.counts.failed += 1
-    e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: why.clone() } })
+    e.events.push(.Closed { conn: iroh.Conn { raw }, why: .Lost { why: e.with_refusal(raw, why) } })
 }
 
 /// The link to the relay a peer names, which is opened if need be. 0 when that is not for us.

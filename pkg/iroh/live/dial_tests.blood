@@ -45,6 +45,59 @@ test "a dial that leads nowhere ends once" {
     }
 }
 
+/// What the app hears of three dials. The first is refused at one of four places: what it hears then, and once the others said nothing, one
+/// of them with a goodbye. The second is refused, too, and the link to the peer's relay never comes up. The third is refused on the relay.
+priv fn refused_and_silent(mut e: End) -> Vec<iroh.Event> needs { std.sys.Host, bquic.native.Native } fails { iroh.Error, std.Malformed } {
+    let (one, now) = (std.sys.SocketAddr.parse("127.0.0.1:7001")?, std.sys.Clock.now())
+    let all: Vec<std.sys.SocketAddr> = [one]
+    for port in 7_002..7_005 { all.push(std.sys.SocketAddr.parse("127.0.0.1:$port")?) }
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: all }, NET, 5, now)?
+    e.drop_line(0, .Some(.NoProtocol))
+    if !e.events.is_empty() { return e.events.clone() }
+    for why in [iroh.Close.Lost { why: "\r\n" }, TIMED_OUT, TIMED_OUT] { e.drop_line(0, .Some(why.clone())) }
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), relay: .Some("http://127.0.0.1:1"), direct: [one] }, NET, 6, now)?
+    e.drop_line(0, .Some(.Lost { why: "the peer holds another key" }))
+    e.end_ways(now + TRY_NS)
+    let _ = end_connect(mut e, iroh.EndpointAddr { id: id_of(0x19), direct: [one] }, NET, 7, now)?
+    e.keep_refusal(7, .Relayed, .ByPeer { code: 3, reason: "go away" })
+    e.drop_line(0, .Some(TIMED_OUT))
+    e.events.clone()
+}
+
+test "a dial that is refused at one address and hears nothing at the others tells both" {
+    provide { std.sys.Host, bquic.native.Native } {
+        let e = end_with(iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], relay: .Some(iroh.Relay { url: "http://127.0.0.1:1" }) })?
+        let r: Option<Vec<iroh.Event>> = try refused_and_silent(mut e)
+        end_close(move e, std.sys.Clock.now())
+        assert r == .Some([
+            iroh.Event.Closed { conn: iroh.Conn { raw: 5 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: no such protocol)" } }
+            iroh.Event.Closed { conn: iroh.Conn { raw: 6 }, why: .Lost { why: "timed out (at 127.0.0.1:7001: the peer holds another key)" } }
+            iroh.Event.Closed { conn: iroh.Conn { raw: 7 }, why: .Lost { why: "timed out (through the relay: go away)" } }
+        ])
+    }
+}
+
+test "a goodbye without a word that can be shown is told by its code" {
+    for (reason, why) in [("", "connection error 10"), ("\r\n", "connection error 10"), ("no\r\n", "no")] {
+        assert end_of(bquic.CloseInfo { is_application: false, code: 10, frame_type: 0, reason: reason.clone() }) == .Lost { why: why.clone() }
+    }
+}
+
+@tag("iroh")
+test "whoever wants post-quantum keys alone hears that iroh has none, also when another of its addresses is silent" {
+    provide { std.sys.Host, bquic.native.Native, Live } {
+        let child = spawn(peer_path()?, ["serve", "--classic"])?
+        defer child.abort()
+        let seen = std.bytes.Bytes.new()
+        let id = iroh.EndpointId.parse(said(mut child, mut seen, "id")?)?
+        let there = said(mut child, mut seen, "addr")?
+        let a = bind_as(0x33, iroh.Config { alpns: [NET.clone()], listen: [std.sys.SocketAddr.localhost(0)], key_exchange: .PostQuantumOnly })?
+        let conn = iroh.Endpoint.connect(a, iroh.EndpointAddr { id, direct: [std.sys.SocketAddr.parse(there)?, quiet_port()?] }, NET)?
+        assert wait_for(a, { e => e.is_of(conn) })? == .Closed { conn, why: .Lost { why: "timed out (at $there: peer is incompatible: NoKxGroupsInCommon)" } }
+        iroh.Endpoint.close(a)?
+    }
+}
+
 test "a dial that is closed is over, and the peer never hears of a connection" {
     provide { std.sys.Host, bquic.native.Native, Live } {
         let (a, b) = (on_udp(0x33)?, on_udp(0x77)?)
